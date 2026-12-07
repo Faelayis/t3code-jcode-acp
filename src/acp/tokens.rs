@@ -139,6 +139,10 @@ pub struct TokenTracker {
     tool_meta_by_id: HashMap<String, ToolMetaEntry>,
     /// Most recent `usage_update.used` context size observed per ACP session.
     last_usage_used_by_session: HashMap<String, f64>,
+    /// Most recent `usage_update.size` context window limit observed per ACP session.
+    last_usage_size_by_session: HashMap<String, f64>,
+    /// Most recent `session/prompt` `result.usage` captured via `agy-shim` sideband per ACP session.
+    sideband_usage_by_session: HashMap<String, Value>,
     /// FIFO queue of completed `toolCallId`s awaiting attribution from the next `usage_update` delta.
     pending_tools_by_session: HashMap<String, Vec<String>>,
     /// Active `session/prompt` turn metadata keyed by serialized JSON-RPC request ID.
@@ -163,6 +167,8 @@ impl TokenTracker {
             tokens_config_path,
             tool_meta_by_id: HashMap::new(),
             last_usage_used_by_session: HashMap::new(),
+            last_usage_size_by_session: HashMap::new(),
+            sideband_usage_by_session: HashMap::new(),
             pending_tools_by_session: HashMap::new(),
             prompt_turn_meta: HashMap::new(),
             compaction_seq: 0,
@@ -172,9 +178,26 @@ impl TokenTracker {
     /// Drops per-session usage history, pending tool queues, and active prompt turn metadata on `session/close`.
     pub fn clear_session(&mut self, session_id: &str) {
         self.last_usage_used_by_session.remove(session_id);
+        self.last_usage_size_by_session.remove(session_id);
+        self.sideband_usage_by_session.remove(session_id);
         self.pending_tools_by_session.remove(session_id);
         self.prompt_turn_meta
             .retain(|_, meta| meta.session_id != session_id);
+    }
+
+    /// Records real `session/prompt` `result.usage` captured via `agy-shim` sideband for the active
+    /// Antigravity turn so `handle_prompt_completion` can render billable token counts when J-Code
+    /// omits `result.usage`.
+    pub fn record_sideband_prompt_usage(&mut self, session_id: &str, usage: Value) {
+        if !session_id.is_empty() && usage.is_object() {
+            self.sideband_usage_by_session
+                .insert(session_id.to_string(), usage);
+        }
+    }
+
+    /// Returns `true` when `agy-shim` sideband `result.usage` is already buffered for `session_id`.
+    pub fn has_sideband_prompt_usage(&self, session_id: &str) -> bool {
+        self.sideband_usage_by_session.contains_key(session_id)
     }
 
     /// Snapshots the session's current `usage_update.used` baseline when an outbound `session/prompt` starts.
@@ -182,6 +205,7 @@ impl TokenTracker {
         let Some(key) = id_key(req_id) else {
             return;
         };
+        self.sideband_usage_by_session.remove(session_id);
         let start_used = self.last_usage_used_by_session.get(session_id).copied();
         self.prompt_turn_meta.insert(
             key,
@@ -195,12 +219,14 @@ impl TokenTracker {
 
     /// Formats an italicized per-turn token summary footer when a `session/prompt` ends with `"end_turn"`.
     ///
-    /// Consumes the matching `TurnTokenMeta` entry, verifies `TokensConfig.footer` is enabled and
-    /// `inputTokens` / `outputTokens` are non-zero, and returns `(session_id, "\n\n_..._")` with
-    /// input (plus cached read tokens), output, positive `+ctx` growth, and completed tool count.
+    /// Consumes the matching `TurnTokenMeta` entry, verifies `TokensConfig.footer` is enabled, and
+    /// formats billable `inputTokens`/`outputTokens` (from J-Code's `result.usage` or `agy-shim`'s
+    /// sideband `prompt_usage`), or falls back to real `usage_update` context occupancy/delta +
+    /// completed tool count when the provider omits billable `result.usage`.
     pub fn handle_prompt_completion(&mut self, parsed: &Value) -> Option<(String, String)> {
         let key = parsed.get("id").and_then(id_key)?;
         let turn_meta = self.prompt_turn_meta.remove(&key)?;
+        let sideband_usage = self.sideband_usage_by_session.remove(&turn_meta.session_id);
         let result = parsed.get("result")?.as_object()?;
         if result.get("stopReason").and_then(|v| v.as_str()) != Some("end_turn") {
             return None;
@@ -208,41 +234,84 @@ impl TokenTracker {
         if !read_tokens_config(&self.tokens_config_path).footer {
             return None;
         }
-        let u = result.get("usage")?.as_object()?;
-        let in_tok = u.get("inputTokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let out_tok = u
-            .get("outputTokens")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let cached_tok = u
-            .get("cachedReadTokens")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        if in_tok == 0.0 && out_tok == 0.0 {
+
+        let extract_usage_nums = |u: &serde_json::Map<String, Value>| -> (f64, f64, f64) {
+            let in_tok = u.get("inputTokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let out_tok = u
+                .get("outputTokens")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let cached_tok = u
+                .get("cachedReadTokens")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            (in_tok, out_tok, cached_tok)
+        };
+
+        let (in_tok, out_tok, cached_tok) = result
+            .get("usage")
+            .and_then(|v| v.as_object())
+            .map(&extract_usage_nums)
+            .filter(|(i, o, _)| *i > 0.0 || *o > 0.0)
+            .or_else(|| {
+                sideband_usage
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .map(&extract_usage_nums)
+                    .filter(|(i, o, _)| *i > 0.0 || *o > 0.0)
+            })
+            .unwrap_or((0.0, 0.0, 0.0));
+
+        let end_used = self
+            .last_usage_used_by_session
+            .get(&turn_meta.session_id)
+            .copied();
+        let ctx_size = self
+            .last_usage_size_by_session
+            .get(&turn_meta.session_id)
+            .copied();
+        let tool_count = turn_meta.tool_ids.len();
+
+        let mut parts = Vec::new();
+        if in_tok > 0.0 || out_tok > 0.0 {
+            if cached_tok > 0.0 {
+                parts.push(format!(
+                    "{} in ({} cached)",
+                    format_compact_num(in_tok),
+                    format_compact_num(cached_tok)
+                ));
+            } else {
+                parts.push(format!("{} in", format_compact_num(in_tok)));
+            }
+            parts.push(format!("{} out", format_compact_num(out_tok)));
+            if let (Some(start), Some(end)) = (turn_meta.start_used, end_used)
+                && end > start
+            {
+                parts.push(format!("+{} ctx", format_compact_num(end - start)));
+            }
+        } else if let Some(end) = end_used
+            && end > 0.0
+        {
+            if let Some(start) = turn_meta.start_used
+                && end > start
+            {
+                parts.push(format!("+{} ctx", format_compact_num(end - start)));
+            }
+            if let Some(size) = ctx_size
+                && size > 0.0
+            {
+                parts.push(format!(
+                    "{}/{} ctx",
+                    format_compact_num(end),
+                    format_compact_num(size)
+                ));
+            } else {
+                parts.push(format!("{} ctx", format_compact_num(end)));
+            }
+        } else {
             return None;
         }
 
-        let mut parts = Vec::new();
-        if cached_tok > 0.0 {
-            parts.push(format!(
-                "{} in ({} cached)",
-                format_compact_num(in_tok),
-                format_compact_num(cached_tok)
-            ));
-        } else {
-            parts.push(format!("{} in", format_compact_num(in_tok)));
-        }
-        parts.push(format!("{} out", format_compact_num(out_tok)));
-        if let (Some(start), Some(end)) = (
-            turn_meta.start_used,
-            self.last_usage_used_by_session
-                .get(&turn_meta.session_id)
-                .copied(),
-        ) && end > start
-        {
-            parts.push(format!("+{} ctx", format_compact_num(end - start)));
-        }
-        let tool_count = turn_meta.tool_ids.len();
         if tool_count > 0 {
             parts.push(format!(
                 "{tool_count} {}",
@@ -366,6 +435,14 @@ impl TokenTracker {
                 .and_then(|v| v.as_f64())
                 .filter(|n| n.is_finite())
         {
+            if let Some(size) = upd
+                .get("size")
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite() && *n > 0.0)
+            {
+                self.last_usage_size_by_session
+                    .insert(session_id.clone(), size);
+            }
             let prev = self
                 .last_usage_used_by_session
                 .insert(session_id.clone(), used);

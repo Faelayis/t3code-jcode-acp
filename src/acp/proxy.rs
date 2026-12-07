@@ -66,6 +66,7 @@ use crate::acp::types::{
     PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_OPTION_CHOICES,
     T3ReasoningSpec,
 };
+use crate::bridge::agy_shim::AGY_EVENT_TAP_ENV;
 use crate::bridge::elicitation::{
     ElicitationRelayRequest, ElicitationRelayResponse, MAX_ELICITATION_LINE_BYTES,
     client_supports_form_elicitation, read_bounded_line_async,
@@ -523,6 +524,8 @@ struct ProxyState {
     session_ag_account: ActiveAccountState,
     /// In-flight `session/prompt` payloads buffered during a pending Antigravity runtime respawn.
     in_flight_prompts: HashMap<String, InFlightPrompt>,
+    /// Active `(req_id_key, session_id)` prompt turns used to route `agy-shim` sideband events.
+    active_prompt_sessions: Vec<(String, String)>,
     /// Sessions whose Antigravity runtime was reset and whose next prompt gets one broken-pipe retry.
     pending_ag_runtime_respawn_sessions: HashSet<String>,
 
@@ -556,6 +559,84 @@ impl ProxyState {
 
     /// Emits a synthetic ACP `session/update` `agent_message_chunk` text notification for `session_id`.
     ///
+    /// Translates J-Code extended-profile `_jcode/server_event` notifications into standard ACP
+    /// `session/update` notifications where applicable (`reasoning_delta` -> `agent_thought_chunk`).
+    fn translate_jcode_server_event(parsed: &Value) -> Option<Value> {
+        let params = parsed.get("params")?.as_object()?;
+        let session_id = params.get("sessionId").and_then(Value::as_str)?;
+        if session_id.is_empty() {
+            return None;
+        }
+        let event = params.get("event")?.as_object()?;
+        if event.get("type").and_then(Value::as_str) == Some("reasoning_delta") {
+            let text = event.get("text").and_then(Value::as_str)?;
+            if !text.is_empty() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {
+                                "type": "text",
+                                "text": text,
+                            }
+                        }
+                    }
+                }));
+            }
+        }
+        None
+    }
+
+    /// Resolves the active T3 Code `sessionId` for routing sideband events from `agy-shim`.
+    fn active_sideband_session_id(&self) -> Option<String> {
+        self.active_prompt_sessions
+            .iter()
+            .rev()
+            .find(|(req_key, _)| self.in_flight_prompts.contains_key(req_key))
+            .or_else(|| self.active_prompt_sessions.last())
+            .map(|(_, sid)| sid.clone())
+    }
+
+    /// Processes a sideband JSON payload tapped from `agy-shim` (`session_update` or `prompt_usage`)
+    /// and forwards live thinking, tool calls, plans, and usage updates to T3 Code.
+    fn handle_agy_tap_event(&mut self, tap_msg: Value) {
+        let Some(sid) = self.active_sideband_session_id() else {
+            return;
+        };
+        let Some(kind) = tap_msg.get("kind").and_then(Value::as_str) else {
+            return;
+        };
+        match kind {
+            "session_update" => {
+                let Some(update) = tap_msg.get("update").filter(|u| u.is_object()).cloned() else {
+                    return;
+                };
+                let wrapped = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": update,
+                    }
+                });
+                let (out_msg, extras) = self.token_tracker.apply_tool_inline_tokens(wrapped);
+                self.emit_json(&out_msg);
+                for extra in extras {
+                    self.emit_json(&extra);
+                }
+            }
+            "prompt_usage" => {
+                if let Some(usage) = tap_msg.get("usage").filter(|u| u.is_object()).cloned() {
+                    self.token_tracker.record_sideband_prompt_usage(&sid, usage);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Used to surface local slash-command output, turn token footers, and external Antigravity
     /// account-switch notices directly inside T3 Code's chat stream without invoking J-Code.
     fn emit_chat_chunk(&self, session_id: &str, text: &str) {
@@ -4073,6 +4154,52 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     ));
     child_env.push(("JCODE_AG_STATE_PATH".to_string(), ag_state_str));
 
+    // In isolated mode, bind an ephemeral loopback TCP listener so `agy-shim` can stream real
+    // `agy acp` updates (`agent_thought_chunk`, `tool_call*`, `plan*`, `usage_update`, and
+    // `result.usage`) that J-Code's Antigravity runtime otherwise drops.
+    let (tap_tx, mut tap_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mut tap_listener_task: Option<tokio::task::JoinHandle<()>> = None;
+    if isolated_socket_enabled
+        && let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await
+        && let Ok(local_addr) = listener.local_addr()
+    {
+        let tap_token = format!("{}{}", random_hex_8(), random_hex_8());
+        child_env.push((
+            AGY_EVENT_TAP_ENV.to_string(),
+            format!("{local_addr}:{tap_token}"),
+        ));
+        let tap_tx_accept = tap_tx.clone();
+        tap_listener_task = Some(tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let expected_token = tap_token.clone();
+                let tx = tap_tx_accept.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stream).lines();
+                    let Ok(Some(first_line)) = lines.next_line().await else {
+                        return;
+                    };
+                    let Ok(auth) = serde_json::from_str::<Value>(&first_line) else {
+                        return;
+                    };
+                    if auth.get("tapAuth").and_then(Value::as_str) != Some(expected_token.as_str())
+                    {
+                        return;
+                    }
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Ok(val) = serde_json::from_str::<Value>(&line)
+                            && tx.send(val).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
     // In isolated mode, pre-spawn a private temporary `jcode serve` daemon bound to our PID.
     let mut daemon_child_handle: Option<StdChild> = None;
     let mut daemon_pid: Option<u32> = None;
@@ -4235,6 +4362,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         pending_session_new_cwd_by_req_id: HashMap::new(),
         session_ag_account,
         in_flight_prompts: HashMap::new(),
+        active_prompt_sessions: Vec::new(),
         pending_ag_runtime_respawn_sessions: HashSet::new(),
         plan_tracker: PlanTracker::new(),
         token_tracker: TokenTracker::new(tokens_config_path),
@@ -4323,6 +4451,9 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 state
                                     .in_flight_prompts
                                     .retain(|_, entry| entry.session_id != cancel_sid);
+                                state
+                                    .active_prompt_sessions
+                                    .retain(|(_, sid)| sid != cancel_sid);
                                 state.cancel_pending_elicitations_for_session(cancel_sid);
                             }
 
@@ -4336,6 +4467,9 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 state
                                     .in_flight_prompts
                                     .retain(|_, entry| entry.session_id != close_sid);
+                                state
+                                    .active_prompt_sessions
+                                    .retain(|(_, sid)| sid != close_sid);
                                 state
                                     .pending_ag_runtime_respawn_sessions
                                     .remove(close_sid);
@@ -4359,6 +4493,10 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
+                                if !sid.is_empty() {
+                                    state.active_prompt_sessions.retain(|(k, _)| k != &id_key);
+                                    state.active_prompt_sessions.push((id_key.clone(), sid.clone()));
+                                }
                                 if state.pending_ag_runtime_respawn_sessions.contains(&sid)
                                     || state
                                         .current_provider_prefix()
@@ -4408,6 +4546,15 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             continue;
                         }
                         if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
+                            // Translate J-Code extended-profile `_jcode/server_event` notifications
+                            // (`reasoning_delta` -> `agent_thought_chunk`) and swallow raw extension frames.
+                            if parsed.get("method").and_then(Value::as_str) == Some("_jcode/server_event") {
+                                if let Some(thought_msg) = ProxyState::translate_jcode_server_event(&parsed) {
+                                    state.emit_json(&thought_msg);
+                                }
+                                continue;
+                            }
+
                             // Part 6a: Suppress unsupported reasoning_effort errors (restoring prior effort)
                             let id_key_opt = parsed.get("id").and_then(json_id_key);
                             if let Some(ref key) = id_key_opt
@@ -4471,12 +4618,62 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 state.pending_ag_runtime_respawn_sessions.remove(&entry.session_id);
                             }
 
-                            // Emit turn token footer (when enabled), rewrite outbound payload, annotate
-                            // tool-call token badges, and emit any derived `plan_update` notifications.
-                            if id_key_opt.is_some()
-                                && let Some((sid, footer)) = state.token_tracker.handle_prompt_completion(&parsed)
-                            {
-                                state.emit_chat_chunk(&sid, &footer);
+                            // Drain any queued `agy-shim` sideband events before completing a prompt turn;
+                            // on Antigravity `end_turn` without J-Code `result.usage`, wait briefly (<=40ms)
+                            // for trailing TCP `prompt_usage` / `usage_update` frames to beat the pipe race.
+                            if let Some(ref key) = id_key_opt {
+                                while let Ok(tap_msg) = tap_rx.try_recv() {
+                                    state.handle_agy_tap_event(tap_msg);
+                                }
+                                let active_sid = state
+                                    .active_prompt_sessions
+                                    .iter()
+                                    .rev()
+                                    .find(|(k, _)| k == key)
+                                    .map(|(_, sid)| sid.clone());
+                                let is_end_turn_without_usage = parsed
+                                    .get("result")
+                                    .and_then(|r| r.as_object())
+                                    .is_some_and(|r| {
+                                        r.get("stopReason").and_then(Value::as_str)
+                                            == Some("end_turn")
+                                            && r.get("usage")
+                                                .and_then(Value::as_object)
+                                                .is_none_or(|u| {
+                                                    u.get("inputTokens")
+                                                        .and_then(Value::as_f64)
+                                                        .unwrap_or(0.0)
+                                                        <= 0.0
+                                                        && u.get("outputTokens")
+                                                            .and_then(Value::as_f64)
+                                                            .unwrap_or(0.0)
+                                                            <= 0.0
+                                                })
+                                    });
+                                if let Some(ref sid) = active_sid
+                                    && tap_listener_task.is_some()
+                                    && is_end_turn_without_usage
+                                    && state
+                                        .current_provider_prefix()
+                                        .eq_ignore_ascii_case("antigravity")
+                                    && !state.token_tracker.has_sideband_prompt_usage(sid)
+                                {
+                                    let deadline =
+                                        tokio::time::Instant::now() + Duration::from_millis(40);
+                                    while !state.token_tracker.has_sideband_prompt_usage(sid) {
+                                        match tokio::time::timeout_at(deadline, tap_rx.recv()).await
+                                        {
+                                            Ok(Some(tap_msg)) => {
+                                                state.handle_agy_tap_event(tap_msg);
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                }
+                                state.active_prompt_sessions.retain(|(k, _)| k != key);
+                                if let Some((sid, footer)) = state.token_tracker.handle_prompt_completion(&parsed) {
+                                    state.emit_chat_chunk(&sid, &footer);
+                                }
                             }
 
                             let transformed = state.transform_outbound(parsed);
@@ -4506,6 +4703,11 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                 state.dispatch_elicitation_request(incoming);
             }
 
+            // Sideband stream: `agy-shim` -> proxy -> T3 Code stdout (real thinking, tools, plans, usage).
+            Some(tap_msg) = tap_rx.recv() => {
+                state.handle_agy_tap_event(tap_msg);
+            }
+
             // Interrupt signal: terminate `jcode acp` before running guard cleanup below.
             _ = tokio::signal::ctrl_c() => {
                 let _ = child.kill().await;
@@ -4526,6 +4728,10 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     if let Some(handle) = elicitation_listener_task {
         handle.abort();
     }
+    if let Some(task) = tap_listener_task {
+        task.abort();
+    }
+    drop(tap_tx);
     drop(state);
     let _ = tokio::time::timeout(Duration::from_millis(200), stdout_writer_task).await;
     if let Ok(mut g) = cleanup_guard.lock() {

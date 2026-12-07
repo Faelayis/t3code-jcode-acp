@@ -46,9 +46,175 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+/// Environment variable carrying the per-instance loopback sideband event tap endpoint
+/// (`127.0.0.1:<port>:<token>`) from the ACP proxy to `agy-shim`.
+pub const AGY_EVENT_TAP_ENV: &str = "T3CODE_JCODE_AGY_EVENT_TAP";
+
+/// Bounded channel capacity for best-effort sideband event forwarding so `agy-shim` stdout never
+/// blocks waiting on the proxy.
+const AGY_TAP_CHANNEL_CAPACITY: usize = 512;
+
+/// Parsed loopback sideband event tap target (`127.0.0.1:<port>` + per-instance auth token).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyEventTapConfig {
+    /// Loopback TCP address of the ACP proxy's sideband listener.
+    pub addr: SocketAddr,
+    /// Per-instance authentication token echoed in the initial handshake line.
+    pub token: String,
+}
+
+/// Parses `T3CODE_JCODE_AGY_EVENT_TAP` (`127.0.0.1:<port>:<token>`), restricting connections
+/// strictly to loopback addresses.
+pub fn parse_agy_event_tap_env(raw: &str) -> Option<AgyEventTapConfig> {
+    let trimmed = raw.trim();
+    let (addr_part, token_part) = trimmed.rsplit_once(':')?;
+    let token = token_part.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let addr: SocketAddr = addr_part.trim().parse().ok()?;
+    if !addr.ip().is_loopback() {
+        return None;
+    }
+    Some(AgyEventTapConfig {
+        addr,
+        token: token.to_string(),
+    })
+}
+
+/// Serializes a non-null JSON-RPC `id` into a stable lookup key for matching `session/prompt`
+/// responses in `agy-shim`.
+fn tap_json_id_key(id: &Value) -> Option<String> {
+    if id.is_null() {
+        None
+    } else {
+        Some(serde_json::to_string(id).unwrap_or_default())
+    }
+}
+
+/// Records inbound `session/prompt` request IDs sent from J-Code to `agy acp` so `agy-shim` can
+/// extract `result.usage` from the matching JSON-RPC response.
+pub fn track_inbound_prompt_request(line: &str, pending_prompt_ids: &mut HashSet<String>) {
+    if !line.contains("\"session/prompt\"") {
+        return;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    if msg.get("method").and_then(Value::as_str) != Some("session/prompt") {
+        return;
+    }
+    if let Some(key) = msg.get("id").and_then(tap_json_id_key) {
+        pending_prompt_ids.insert(key);
+    }
+}
+
+/// Extracts a sideband JSON payload from an `agy acp` stdout line for events that J-Code's
+/// Antigravity runtime drops (`session/update` notifications and `session/prompt` `result.usage`).
+///
+/// Uses a denylist so future ACP UI updates pass through automatically while excluding message
+/// deltas/replays (already forwarded by J-Code) and `agy`-owned session control updates that would
+/// overwrite J-Code's unified menus and commands in T3 Code.
+pub fn extract_agy_tap_event(
+    line: &str,
+    pending_prompt_ids: &mut HashSet<String>,
+) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.contains("\"session/update\"") {
+        let msg: Value = serde_json::from_str(trimmed).ok()?;
+        if msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && let Some(update) = msg.get("params").and_then(|p| p.get("update"))
+            && let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str)
+            && !matches!(
+                kind,
+                "agent_message_chunk"
+                    | "agent_message"
+                    | "user_message_chunk"
+                    | "user_message"
+                    | "available_commands_update"
+                    | "config_option_update"
+                    | "current_mode_update"
+                    | "session_info_update"
+            )
+        {
+            return serde_json::to_string(&json!({
+                "kind": "session_update",
+                "update": update,
+            }))
+            .ok();
+        }
+        return None;
+    }
+
+    if !pending_prompt_ids.is_empty()
+        && (trimmed.contains("\"result\"") || trimmed.contains("\"error\""))
+    {
+        let msg: Value = serde_json::from_str(trimmed).ok()?;
+        let key = msg.get("id").and_then(tap_json_id_key)?;
+        if !pending_prompt_ids.remove(&key) {
+            return None;
+        }
+        if let Some(usage) = msg
+            .get("result")
+            .and_then(|r| r.get("usage"))
+            .filter(|u| u.is_object())
+        {
+            return serde_json::to_string(&json!({
+                "kind": "prompt_usage",
+                "usage": usage,
+            }))
+            .ok();
+        }
+    }
+
+    None
+}
+
+/// Spawns a best-effort background TCP sender for `agy-shim` sideband events.
+///
+/// Returns a bounded `SyncSender` so stdout forwarding can call `try_send` without ever blocking
+/// `agy acp` -> J-Code I/O even if the proxy closes or lags.
+fn spawn_agy_event_tap_sender(
+    cfg: AgyEventTapConfig,
+) -> (mpsc::SyncSender<String>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<String>(AGY_TAP_CHANNEL_CAPACITY);
+    let handle = std::thread::spawn(move || {
+        let Ok(mut stream) = TcpStream::connect_timeout(&cfg.addr, Duration::from_secs(2)) else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let handshake = match serde_json::to_string(&json!({ "tapAuth": cfg.token })) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if stream.write_all(handshake.as_bytes()).is_err()
+            || stream.write_all(b"\n").is_err()
+            || stream.flush().is_err()
+        {
+            return;
+        }
+        for line in rx {
+            if stream.write_all(line.as_bytes()).is_err()
+                || stream.write_all(b"\n").is_err()
+                || stream.flush().is_err()
+            {
+                break;
+            }
+        }
+    });
+    (tx, handle)
+}
 
 /// Minimal view of `<jcode_dir>/antigravity_oauth.json` used to match a native OAuth email
 /// against discovered T3 Antigravity profile directories.
@@ -616,6 +782,16 @@ pub fn run_cli(args: &[String]) -> i32 {
     if should_proxy_stdin {
         let child_stdin_shared = Arc::new(Mutex::new(child.stdin.take()));
         let child_stdout = child.stdout.take();
+        let tap_cfg = non_empty_env(AGY_EVENT_TAP_ENV).and_then(|v| parse_agy_event_tap_env(&v));
+        let (tap_tx, tap_thread) = match tap_cfg {
+            Some(cfg) => {
+                let (tx, handle) = spawn_agy_event_tap_sender(cfg);
+                (Some(tx), Some(handle))
+            }
+            None => (None, None),
+        };
+        let pending_prompt_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let pending_ids_for_stdout = Arc::clone(&pending_prompt_ids);
         let child_stdin_for_stdout = Arc::clone(&child_stdin_shared);
         let paths_for_stdout = paths.clone();
 
@@ -683,11 +859,21 @@ pub fn run_cli(args: &[String]) -> i32 {
                             }
                         }
                     }
+                    // Enqueue sideband tap before forwarding to J-Code so `prompt_usage` /
+                    // trailing `session/update` frames lead J-Code's `session/prompt` reply.
+                    if let Some(ref tx) = tap_tx
+                        && let Ok(line) = std::str::from_utf8(&buf)
+                        && let Ok(mut pending) = pending_ids_for_stdout.lock()
+                        && let Some(tap_line) = extract_agy_tap_event(line, &mut pending)
+                    {
+                        let _ = tx.try_send(tap_line);
+                    }
                     if stdout.write_all(&buf).is_err() || stdout.flush().is_err() {
                         break;
                     }
                     buf.clear();
                 }
+                drop(tap_tx);
             })
         });
 
@@ -695,6 +881,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         // on `initialize` and `t3-code` / extra MCP servers on `session/new|load|resume|fork`.
         let profile_for_rewrite = active_profile_dir.clone();
         let paths_for_rewrite = paths.clone();
+        let pending_ids_for_stdin = Arc::clone(&pending_prompt_ids);
         let child_stdin_for_stdin = Arc::clone(&child_stdin_shared);
         let stdin_thread = std::thread::spawn(move || {
             let stdin = std::io::stdin();
@@ -706,6 +893,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if !trimmed.trim().is_empty() {
+                    if let Ok(mut pending) = pending_ids_for_stdin.lock() {
+                        track_inbound_prompt_request(trimmed, &mut pending);
+                    }
                     let with_caps =
                         maybe_rewrite_initialize_capabilities_line(trimmed, &paths_for_rewrite);
                     let rewritten = maybe_rewrite_session_mcp_line(
@@ -738,6 +928,9 @@ pub fn run_cli(args: &[String]) -> i32 {
 
         let status = child.wait();
         if let Some(h) = stdout_thread {
+            let _ = h.join();
+        }
+        if let Some(h) = tap_thread {
             let _ = h.join();
         }
         drop(stdin_thread);

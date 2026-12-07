@@ -1037,6 +1037,195 @@ fn t3code_jcode_acp_sha256(s: &str) -> String {
 }
 
 #[test]
+fn agy_shim_sideband_tap_parsing_and_event_extraction() {
+    use std::collections::HashSet;
+    use t3code_jcode_acp::bridge::agy_shim::{
+        extract_agy_tap_event, parse_agy_event_tap_env, track_inbound_prompt_request,
+    };
+
+    // Valid loopback config
+    let cfg = parse_agy_event_tap_env("127.0.0.1:41234:abc123").expect("valid loopback tap");
+    assert_eq!(cfg.addr.port(), 41234);
+    assert_eq!(cfg.token, "abc123");
+
+    // Reject non-loopback and missing token
+    assert!(parse_agy_event_tap_env("192.168.1.50:41234:abc123").is_none());
+    assert!(parse_agy_event_tap_env("127.0.0.1:41234:").is_none());
+    assert!(parse_agy_event_tap_env("not-an-addr").is_none());
+
+    let mut pending = HashSet::new();
+    track_inbound_prompt_request(
+        r#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"ag-1","prompt":[]}}"#,
+        &mut pending,
+    );
+    assert!(pending.contains("7"));
+
+    // Taps thought chunks, tool calls, plans, and usage updates
+    let thought = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Analyzing..."}}}}"#,
+        &mut pending,
+    )
+    .expect("should tap agent_thought_chunk");
+    let thought_val: Value = serde_json::from_str(&thought).unwrap();
+    assert_eq!(thought_val["kind"], "session_update");
+    assert_eq!(
+        thought_val["update"]["sessionUpdate"],
+        "agent_thought_chunk"
+    );
+
+    let tool = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"Read file","status":"in_progress"}}}"#,
+        &mut pending,
+    )
+    .expect("should tap tool_call");
+    let tool_val: Value = serde_json::from_str(&tool).unwrap();
+    assert_eq!(tool_val["update"]["toolCallId"], "tc-1");
+
+    let usage = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"usage_update","used":42000,"size":1000000}}}"#,
+        &mut pending,
+    )
+    .expect("should tap usage_update");
+    let usage_val: Value = serde_json::from_str(&usage).unwrap();
+    assert_eq!(usage_val["update"]["used"], 42000);
+
+    // Denylist: future/unknown UI updates pass through automatically
+    let custom = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"future_ui_event","detail":"ok"}}}"#,
+        &mut pending,
+    )
+    .expect("denylist should forward future non-blocked sessionUpdate kinds");
+    let custom_val: Value = serde_json::from_str(&custom).unwrap();
+    assert_eq!(custom_val["update"]["sessionUpdate"], "future_ui_event");
+
+    // Must exclude message deltas/replays and agy-owned session control updates
+    for blocked in [
+        "agent_message_chunk",
+        "agent_message",
+        "user_message_chunk",
+        "user_message",
+        "available_commands_update",
+        "config_option_update",
+        "current_mode_update",
+        "session_info_update",
+    ] {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag-1","update":{{"sessionUpdate":"{blocked}"}}}}}}"#
+        );
+        assert!(
+            extract_agy_tap_event(&line, &mut pending).is_none(),
+            "should block {blocked}"
+        );
+    }
+
+    // Taps result.usage from matching session/prompt response and clears pending ID
+    let prompt_resp = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn","usage":{"inputTokens":12400,"outputTokens":620,"cachedReadTokens":8000}}}"#,
+        &mut pending,
+    )
+    .expect("should tap prompt result.usage");
+    let resp_val: Value = serde_json::from_str(&prompt_resp).unwrap();
+    assert_eq!(resp_val["kind"], "prompt_usage");
+    assert_eq!(resp_val["usage"]["inputTokens"], 12400);
+    assert!(!pending.contains("7"));
+}
+
+#[test]
+fn token_tracker_sideband_usage_and_context_fallback_footer() {
+    use t3code_jcode_acp::acp::tokens::TokenTracker;
+
+    let tmp = make_temp_dir("t3j-token-footer");
+    let cfg_path = tmp.join("tokens-config.json");
+    let mut tracker = TokenTracker::new(cfg_path);
+
+    // Seed baseline usage_update before turn 1
+    let (u0, _) = tracker.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "usage_update", "used": 10000, "size": 1000000 }
+        }
+    }));
+    assert_eq!(u0["params"]["update"]["used"], 10000);
+
+    // Turn 1: jcode omits result.usage, but agy-shim sideband provided real prompt_usage
+    tracker.record_prompt_start(&json!(1), "s1");
+    let _ = tracker.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t1",
+                "title": "Read file",
+                "status": "completed",
+                "rawInput": { "path": "src/main.rs" }
+            }
+        }
+    }));
+    let _ = tracker.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "usage_update", "used": 12500, "size": 1000000 }
+        }
+    }));
+    tracker.record_sideband_prompt_usage(
+        "s1",
+        json!({ "inputTokens": 12400, "outputTokens": 620, "cachedReadTokens": 8000 }),
+    );
+    let (sid, footer) = tracker
+        .handle_prompt_completion(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "stopReason": "end_turn" }
+        }))
+        .expect("should emit footer from sideband prompt_usage");
+    assert_eq!(sid, "s1");
+    assert_eq!(
+        footer,
+        "\n\n_12k in (8.0k cached) · 620 out · +2.5k ctx · 1 tool_"
+    );
+
+    // Turn 2: neither jcode nor agy-shim returned result.usage, only real usage_update
+    tracker.record_prompt_start(&json!(2), "s1");
+    let _ = tracker.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "usage_update", "used": 15000, "size": 1000000 }
+        }
+    }));
+    let (sid2, footer2) = tracker
+        .handle_prompt_completion(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "stopReason": "end_turn" }
+        }))
+        .expect("should emit context fallback footer from real usage_update");
+    assert_eq!(sid2, "s1");
+    assert_eq!(footer2, "\n\n_+2.5k ctx · 15k/1000k ctx_");
+
+    // Turn 3 on fresh session with zero usage data returns None
+    tracker.record_prompt_start(&json!(3), "s2");
+    assert!(
+        tracker
+            .handle_prompt_completion(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "result": { "stopReason": "end_turn" }
+            }))
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn elicitation_schema_helpers_and_antigravity_normalization() {
     assert!(client_supports_form_elicitation(&json!({
         "clientCapabilities": { "elicitation": { "form": {} } }
