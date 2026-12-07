@@ -20,7 +20,7 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 
 ## Tooling & Code Standards
 
-1. **Zero native C/CMake/OpenSSL/SQLite build dependencies**: Keep TLS on `reqwest 0.12` (`rustls-tls` using `ring`), compression pure-Rust (`flate2`, `tar`, `zip` with `deflate` only), and zero SQLite crates so Windows MSVC and Pi 5 ARM64 compile without external C build toolchains.
+1. **Zero native C/CMake/OpenSSL/SQLite build dependencies**: Keep TLS on `reqwest 0.12` (`rustls-tls` using `ring`), compression pure-Rust (`flate2`, `tar`, `zip` with `deflate` only), and zero SQLite crates so Windows MSVC and Linux ARM64 compile without external C build toolchains.
 2. **Clippy & Formatting**: Maintain zero warnings under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. Never use `unwrap()` on untrusted external input/JSON/IO paths in library or runtime code.
 3. **Critical Invariants**:
    - **Windows `.cmd`/`.bat` rejection**: `resolve_setup_commands` must reject Windows `.cmd`/`.bat` shims (`is_windows_batch_shim`) and fall back to explicit binary path.

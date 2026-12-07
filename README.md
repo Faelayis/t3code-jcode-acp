@@ -4,100 +4,129 @@
 [![Release](https://github.com/Faelayis/t3code-jcode-acp/actions/workflows/release.yml/badge.svg)](https://github.com/Faelayis/t3code-jcode-acp/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Native Rust multi-call binary bridging **J-Code (`jcode`)** into **T3 Code** over ACP stdio JSON-RPC, with unified multi-provider catalog merging, per-model `Provider` and `Account` menus, Streamable HTTP/SSE MCP multiplexing, and an isolated `agy-shim` profile wrapper.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    T3["T3 Code UI & Server"] <-->|"ACP JSON-RPC (stdio)"| ACP["t3code-jcode-acp<br/>Catalog · Skills · Plan · Tokens"]
-    ACP <-->|"Isolated socket (per thread)"| JCODE["jcode serve + jcode acp<br/>Rust Agent Harness (54+ providers)"]
-    T3 <-->|"Streamable HTTP + SSE"| BRIDGE["t3code-jcode-acp mcp-bridge<br/>t3-code + Upstream MCPs"]
-    JCODE <-->|"stdio MCP"| BRIDGE
-    JCODE -->|"JCODE_ANTIGRAVITY_CLI"| SHIM["agy-shim (~/.jcode/bin/agy-shim)<br/>argv[0] multi-call · --gemini-dir & MCP injection"]
-    SHIM <-->|"ACP + injected MCP"| AGY["agy acp (Antigravity Profile)"]
-```
-
-One static Rust executable (`t3code-jcode-acp`) handles every role via `argv[0]` dispatch (`agy-shim`, `t3code-jcode-mcp-bridge`, `t3code-jcode-switch-ag`) or subcommand (`install`, `mcp-bridge`, `switch-ag`, `agy-shim`), eliminating Node.js/Bun runtime overhead and per-thread V8/JSC memory footprint.
+Single static Rust binary bridging **J-Code** into **T3 Code** over ACP stdio JSON-RPC — with unified multi-provider models, per-model `Provider`/`Account` menus, Streamable HTTP/SSE MCP multiplexing, and an isolated `agy-shim` wrapper.
 
 ## Install
 
-**Linux / macOS / Raspberry Pi (ARM64 & x64):**
-
+**Linux / macOS (x64 & ARM64)**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Faelayis/t3code-jcode-acp/main/install.sh | bash
 t3code-jcode-acp install
 ```
 
-Pin a specific release tag with `T3CODE_JCODE_ACP_VERSION=v0.1.0`, or run the `cargo-dist` release script directly:
-`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Faelayis/t3code-jcode-acp/releases/latest/download/t3code-jcode-acp-installer.sh | sh`
-
-**Windows (PowerShell):**
-
+**Windows (PowerShell)**
 ```powershell
 irm https://raw.githubusercontent.com/Faelayis/t3code-jcode-acp/main/install.ps1 | iex
 t3code-jcode-acp install
 ```
 
-Or run the `cargo-dist` release script directly:
-`powershell -ExecutionPolicy Bypass -c "irm https://github.com/Faelayis/t3code-jcode-acp/releases/latest/download/t3code-jcode-acp-installer.ps1 | iex"`
-
-**npm / Bun:**
-
+**npm / Bun / GitHub Packages**
 ```sh
-npm install -g t3code-jcode-acp
-# or: bun add -g t3code-jcode-acp
+npm install -g t3code-jcode-acp                                               # npmjs (or: bun add -g t3code-jcode-acp)
+npm install -g @faelayis/t3code-jcode-acp --registry=https://npm.pkg.github.com  # GitHub Packages
 t3code-jcode-acp install
 ```
 
-**From Source (Cargo):**
-
+**Cargo (from source)**
 ```sh
 cargo install --git https://github.com/Faelayis/t3code-jcode-acp.git
 t3code-jcode-acp install
 ```
 
-Supported release targets built automatically via `cargo-dist`:
-- `x86_64-pc-windows-msvc` (`.zip`)
-- `aarch64-unknown-linux-gnu` (`.tar.gz`, Raspberry Pi 5 / ARM64)
-- `x86_64-unknown-linux-gnu` (`.tar.gz`)
-- `aarch64-apple-darwin` (`.tar.gz`)
-- `x86_64-apple-darwin` (`.tar.gz`)
+> Prebuilt targets: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`. Set `T3CODE_JCODE_ACP_VERSION=vX.Y.Z` to pin a release with `install.sh` / `install.ps1`.
 
-## CLI Reference
+## Uninstall
 
-| Command | Description | Key Flags |
+Remove T3 Code provider wiring, `t3-code` MCP entry, `agy-shim`, and model caches:
+
+```sh
+t3code-jcode-acp uninstall          # add --purge to also remove config/state, or --dry-run to preview
+```
+
+Then remove the binary based on how you installed it:
+
+```sh
+# Linux / macOS (install.sh)
+rm -f "${CARGO_HOME:-$HOME/.cargo}/bin/t3code-jcode-acp"
+
+# Windows PowerShell (install.ps1)
+Remove-Item "$env:USERPROFILE\.cargo\bin\t3code-jcode-acp.exe"
+
+# npm / Bun / GitHub Packages / Cargo
+npm uninstall -g t3code-jcode-acp   # or: bun remove -g t3code-jcode-acp / npm uninstall -g @faelayis/t3code-jcode-acp / cargo uninstall t3code-jcode-acp
+```
+
+## Benchmark — J-Code Harness vs. T3 Code Direct Providers
+
+Running through **`t3code-jcode-acp`** gives T3 Code the upstream [J-Code](https://github.com/1jehuang/jcode) Rust agent harness instead of locking each thread to a single vendor CLI:
+
+| Dimension | T3 Code Direct Providers (`Claude Code`, `Codex`, `OpenCode`, `pi`, `Antigravity`) | `t3code-jcode-acp` (J-Code Harness) |
 | --- | --- | --- |
-| `t3code-jcode-acp` | Start ACP JSON-RPC stdio proxy (used by T3 Code). | — |
-| `install` / `setup` | Wire `providerInstances.jcode`, `~/.jcode/mcp.json`, and multi-call `~/.jcode/bin/agy-shim(.exe)`. | `--source=auto\|t3\|jcode`, `--models-dev`, `--no-models-dev`, `--use-binary-path`, `--quiet` |
-| `uninstall` / `remove` | Remove T3 provider entry, `t3-code` MCP entry, `agy-shim`, and ACP caches. | `--purge`, `--dry-run`, `--quiet`, `--help` |
-| `config` | Manage `~/.jcode/acp-config.json` (source, provider allow/block/order, `models.dev`). | `show\|list\|status`, `source`, `enable`, `disable`, `only`, `order`, `models-dev <on\|off\|refresh>`, `reset` |
-| `doctor` | Inspect binary, PATH, T3 settings, `jcode`/`agy` detection, accounts, and caches. | — |
-| `clear` | Clear ACP model catalog, T3 model options, and `models.dev` caches. | — |
-| `update` | Self-update native binary from GitHub Releases (verifies `.sha256`) and re-run `install`. | `--check`, `--force`, `--tag=<vX.Y.Z>`, `--no-setup`, `--help` |
-| `mcp-bridge` | Run Streamable HTTP/SSE + stdio MCP multiplexer for `t3-code`. | — |
-| `switch-ag` | Manual Antigravity account switcher (`list`, `limits`, `<alias\|email\|#\|jcode>`, `sync`). | `--live`, `--cache`, `--restart` |
-| `agy-shim` | Run T3-isolated `agy` CLI shim (also dispatched automatically when invoked as `agy-shim`). | `--resolve-profile` |
+| **Token Optimization** | Standard search/file reads frequently resend full file contents | Structure-aware `agentgrep` adaptively trims already-seen context |
+| **Prompt / KV Cache** | Driver-managed; cache misses happen silently | Built-in KV cache monitor tracks prefix reuse & flags cold-cache drops |
+| **Context & Compaction** | Fixed per-driver window/compaction defaults | Per-session `max_context_tokens` ceiling + `compaction_update` UI sync (`>=35%` drop) |
+| **Zero-Token Commands** | Status/account switches often require extra turns or new threads | 14 local commands (`/ag`, `/usage`, `/provider`, `/tokens`, `/skills`, `/doctor`, …) use **0 tokens** |
+| **Token Telemetry** | Turn-level totals only (varies by driver) | Hybrid inline per-tool token counters + turn summary footers |
+| **Model & Account Routing** | Locked to one vendor/account per thread | Switch **54+ providers**, models & Antigravity profiles mid-thread in one context |
+| **RAM per Extra Session** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `5.9 MB` (OpenCode) · `79.6 MB` (pi) · `169.3 MB` (Claude Code) · `194.1 MB` (Codex) | **`~3.3 MB`** (up to **58.8× less RAM**) |
+| **Time to First Input** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `596 ms` (pi) · `906 ms` (Codex) · `1,048 ms` (OpenCode) · `3,513 ms` (Claude Code) | **`19.1 ms`** (up to **183.9× faster**) |
 
-## In-Thread Slash Commands
+> **Wrapper overhead:** `t3code-jcode-acp` adds `10–12 MB` on disk and `7.8–14.4 MB` idle RSS (`2–18 ms` startup, zero Node/Bun runtime). *Trade-offs:* `jcode` ACP does not stream `agent_thought_chunk` yet, and T3's sidebar quota panel probes built-in drivers only (use `/usage` or `/ag`).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    T3["T3 Code"] <-->|"ACP stdio"| ACP["t3code-jcode-acp"]
+    ACP <-->|"Per-thread socket"| JCODE["jcode serve + acp"]
+    T3 <-->|"HTTP / SSE"| BRIDGE["mcp-bridge"]
+    JCODE <-->|"stdio MCP"| BRIDGE
+    JCODE -->|"JCODE_ANTIGRAVITY_CLI"| SHIM["agy-shim"]
+    SHIM <-->|"ACP + MCP"| AGY["agy acp"]
+```
+
+One multi-call executable dispatches by `argv[0]` (`agy-shim`, `t3code-jcode-mcp-bridge`, `t3code-jcode-switch-ag`) or subcommand.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `t3code-jcode-acp` | Run ACP stdio proxy (default entrypoint for T3 Code). |
+| `install` / `setup` | Configure T3 provider, `~/.jcode/mcp.json`, and `agy-shim`. |
+| `uninstall` / `remove` | Remove T3 provider, MCP entry, `agy-shim`, and caches (`--purge`, `--dry-run`). |
+| `config` | Manage `~/.jcode/acp-config.json` (`show`, `source`, `enable`, `disable`, `only`, `order`, `models-dev`, `reset`). |
+| `doctor` | Inspect binary, PATH, T3/J-Code wiring, accounts, and caches. |
+| `update` | Self-update binary from GitHub Releases (`.sha256` verified) and re-run `install`. |
+| `clear` | Clear ACP catalog, T3 model options, and `models.dev` caches. |
+| `switch-ag` | Manual Antigravity account switcher (`list`, `limits`, `<target>`, `sync`). |
+| `mcp-bridge` / `agy-shim` | Run MCP multiplexer or isolated `agy` profile shim directly. |
+
+<details>
+<summary><strong>In-Thread Slash Commands & Skills</strong></summary>
 
 - **Local zero-token commands:** `/ag [target|limits|live|sync]`, `/usage [all|<provider>]`, `/provider [list|source|enable|disable|only|reset]`, `/tokens [on|off|status]`, `/skills [project|all|<filter>]`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/close`
-- **Forwarded J-Code commands & skills:** `/compact`, `/memory`, `/swarm`, `/model`, `/models`, `/effort`, plus `$<skill>` discovery & execution rewrite across `.jcode`, `.agents`, `.claude`, `.codex`, `.gemini`, `.cursor`, `.opencode`, and Skillshare.
+- **Forwarded J-Code commands & skills:** `/compact`, `/memory`, `/swarm`, `/model`, `/models`, `/effort`, plus `$<skill>` discovery & rewrite across `.jcode`, `.agents`, `.claude`, `.codex`, `.gemini`, `.cursor`, `.opencode`, and Skillshare.
 
-## Environment Variables
+</details>
+
+<details>
+<summary><strong>Environment Variables</strong></summary>
 
 | Variable | Legacy Fallback | Purpose |
 | --- | --- | --- |
-| `T3CODE_JCODE_SHARED_DAEMON=1` | `JCODE_SHARED_DAEMON=1` | Share one global `jcode serve` daemon instead of per-thread isolation. |
-| `T3CODE_JCODE_BRIDGE_STATE_PATH` | `JCODE_T3_BRIDGE_STATE_PATH` | Per-thread state JSON linking `mcp-bridge` to T3's HTTP MCP endpoint. |
-| `T3CODE_JCODE_AG_STATE_PATH` | `JCODE_AG_STATE_PATH` | Per-thread Antigravity account state JSON. |
+| `T3CODE_JCODE_SHARED_DAEMON=1` | `JCODE_SHARED_DAEMON=1` | Share one global `jcode serve` daemon. |
+| `T3CODE_JCODE_BRIDGE_STATE_PATH` | `JCODE_T3_BRIDGE_STATE_PATH` | Per-thread bridge state JSON path. |
+| `T3CODE_JCODE_AG_STATE_PATH` | `JCODE_AG_STATE_PATH` | Per-thread Antigravity account state JSON path. |
 | `T3CODE_JCODE_AG_PROFILE_HASH` | `JCODE_AG_PROFILE_HASH` | Explicit T3 Antigravity profile hash override. |
 | `T3CODE_JCODE_ACCOUNT_SOURCE` | `JCODE_ACCOUNT_SOURCE` | Override `accountSource` (`auto` \| `t3` \| `jcode`). |
 | `T3CODE_JCODE_MODELS_DEV_OFFLINE=1` | `JCODE_MODELS_DEV_OFFLINE=1` | Disable `models.dev` background refresh. |
-| `JCODE_BIN` / `AGY_BIN` | — | Override `jcode` or `agy` executable path. |
+| `JCODE_BIN` / `AGY_BIN` | — | Override `jcode` or `agy` binary path. |
 | `T3_HOME` / `JCODE_HOME` | — | Override `~/.t3` or `~/.jcode` directories. |
 
-## Development
+</details>
+
+<details>
+<summary><strong>Development & Releases</strong></summary>
 
 ```sh
 cargo fmt --check
@@ -105,8 +134,12 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 dist generate --check
-dist plan
 ```
+
+- Release notes live in [CHANGELOG.md](CHANGELOG.md) and are automatically included in GitHub Releases.
+- Run the **Release** workflow via `workflow_dispatch` (`patch` / `minor` / `major`) to bump version, update changelog, build multi-OS binaries, and publish to **npmjs** (`t3code-jcode-acp`) and **[GitHub Packages](https://github.com/users/Faelayis/packages?repo_name=t3code-jcode-acp)** (`@faelayis/t3code-jcode-acp`).
+
+</details>
 
 ## License
 

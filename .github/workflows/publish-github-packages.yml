@@ -1,0 +1,69 @@
+name: Publish GitHub Packages
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  publish-github-packages:
+    runs-on: ubuntu-22.04
+    env:
+      PLAN: ${{ inputs.plan }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch npm packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: npm/
+          merge-multiple: true
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "20.x"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@faelayis"
+      - name: Repack scoped package and publish to GitHub Packages
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          owner="$(echo "$REPO" | cut -d/ -f1 | tr '[:upper:]' '[:lower:]')"
+          for release in $(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith("-npm-package.tar.gz")] | any)'); do
+            pkg="$(echo "$release" | jq '.artifacts[] | select(endswith("-npm-package.tar.gz"))' --raw-output)"
+            workdir="$(mktemp -d)"
+            tar -xzf "./npm/${pkg}" -C "$workdir"
+            PKG_DIR="$workdir/package" OWNER="$owner" REPO="$REPO" node -e '
+              const fs = require("fs");
+              const path = require("path");
+              const pkgDir = process.env.PKG_DIR;
+              const owner = process.env.OWNER;
+              const repo = process.env.REPO;
+              const pkgPath = path.join(pkgDir, "package.json");
+              const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+              const baseName = pkg.name.replace(/^@[^/]+\//, "");
+              pkg.name = `@${owner}/${baseName}`;
+              pkg.repository = { type: "git", url: `git+https://github.com/${repo}.git` };
+              pkg.publishConfig = { registry: "https://npm.pkg.github.com" };
+              fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+              const lockPath = path.join(pkgDir, "npm-shrinkwrap.json");
+              if (fs.existsSync(lockPath)) {
+                const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+                lock.name = pkg.name;
+                if (lock.packages && lock.packages[""]) {
+                  lock.packages[""].name = pkg.name;
+                }
+                fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
+              }
+            '
+            npm publish --access public "$workdir/package"
+            rm -rf "$workdir"
+          done
