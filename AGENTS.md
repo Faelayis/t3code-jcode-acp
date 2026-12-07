@@ -29,6 +29,12 @@ Guidance for AI coding agents and contributors working in this Rust repository.
    - **Keep host identifiers intact**: Keep `providerInstances.jcode`, `servers["t3-code"]`, `JCODE_ANTIGRAVITY_CLI`, `~/.jcode/*`, and fall back to legacy `JCODE_*` env vars when reading new `T3CODE_JCODE_*` env vars.
    - **Isolated per-thread daemons**: Keep temp sockets, bridge state, and account state scoped per instance (`T3CODE_JCODE_SHARED_DAEMON=1` opt-out) and clean up process trees + temp files on exit/EOF/signal.
 
+## Reference Submodules
+
+- `refs/t3code` (`pingdotgg/t3code`) and `refs/jcode` (`1jehuang/jcode`) are read-only upstream reference submodules configured with `update = none` in `.gitmodules` so CI (`actions/checkout` `submodules: recursive`) and routine clones skip them (0 bytes).
+- To populate them locally on a dev machine: `git submodule update --init --checkout --depth=1`.
+- Never edit files inside `refs/` or add compile/CI dependencies on them.
+
 ## Verification
 
 ```sh

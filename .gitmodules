@@ -1,0 +1,8 @@
+[submodule "refs/t3code"]
+	path = refs/t3code
+	url = https://github.com/pingdotgg/t3code.git
+	update = none
+[submodule "refs/jcode"]
+	path = refs/jcode
+	url = https://github.com/1jehuang/jcode.git
+	update = none
