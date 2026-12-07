@@ -82,14 +82,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun scripts/bump-release.ts --bump "${{ inputs.version_type }}"
+          bun .github/scripts/bump-release.ts --bump "${{ inputs.version_type }}"
       - name: Generate changelog
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git-cliff --config cliff.toml --unreleased --tag "${{ steps.bump.outputs.tag }}" --prepend CHANGELOG.md
+          git-cliff --config .github/cliff.toml --unreleased --tag "${{ steps.bump.outputs.tag }}" --prepend CHANGELOG.md
       - name: Preview dry-run plan
         if: ${{ inputs.dry_run == true }}
         shell: bash

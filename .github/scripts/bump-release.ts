@@ -128,7 +128,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       bumpRaw = arg.slice("--bump=".length);
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun scripts/bump-release.ts --bump <patch|minor|major> [--dry-run]"
+        "Usage: bun .github/scripts/bump-release.ts --bump <patch|minor|major> [--dry-run]"
       );
       process.exit(0);
     } else {
@@ -146,7 +146,7 @@ function parseArgs(argv: string[]): ParsedArgs {
 function main(): void {
   const args = parseArgs(process.argv.slice(2));
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const rootDir = path.resolve(scriptDir, "..");
+  const rootDir = path.resolve(scriptDir, "..", "..");
   const cargoToml = path.join(rootDir, "Cargo.toml");
 
   const oldVersion = readCargoVersion(cargoToml);
