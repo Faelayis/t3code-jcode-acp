@@ -61,7 +61,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 ## 9. Thinking Stream
 
 - **Standalone J-Code (`⚠️`)**: Streams thinking blocks in TUI, but `jcode acp` does not emit `agent_thought_chunk` yet.
-- **T3 + `t3code-jcode-acp` (`⚠️`)**: Streams live thinking, tool calls, plans, and usage updates on Antigravity via `agy-shim`'s loopback sideband tap (isolated mode), and translates J-Code `_jcode/server_event` `reasoning_delta` to `agent_thought_chunk` on other providers when `acp.profile = "extended"` is enabled in J-Code (`Reasoning Effort` menu selection always forwards to the model).
+- **T3 + `t3code-jcode-acp` (`✅`)**: Enables `JCODE_ACP_PROFILE=extended` by default to translate J-Code `_jcode/server_event` (`reasoning_delta` → `agent_thought_chunk`, real `compaction`, `kv_cache_miss` footer warnings) across all providers while filtering raw status banners, and mirrors Antigravity live updates via `agy-shim`'s loopback sideband tap (set `JCODE_ACP_PROFILE=standard` to opt out).
 - See [Thinking Stream](feature-compatibility.md#ui).
 
 ## 10. Sidebar Quota Panel

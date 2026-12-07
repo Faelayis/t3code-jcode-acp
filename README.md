@@ -137,7 +137,7 @@ Running through **`t3code-jcode-acp`** gives [T3 Code](https://t3.codes) the ups
 | **RAM per Extra Session** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `5.9 MB` (OpenCode) · `79.6 MB` (pi) · `169.3 MB` (Claude Code) · `194.1 MB` (Codex) | **`~3.3 MB`** (up to **58.8× less RAM**) |
 | **Time to First Input** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `596 ms` (pi) · `906 ms` (Codex) · `1,048 ms` (OpenCode) · `3,513 ms` (Claude Code) | **`19.1 ms`** (up to **183.9× faster**) |
 
-> **Wrapper overhead:** `t3code-jcode-acp` adds `10–12 MB` on disk and `7.8–14.4 MB` idle RSS (`2–18 ms` startup, zero Node/Bun runtime). *Trade-offs:* Thinking streams live on Antigravity (via `agy-shim` sideband) and on other providers when J-Code sets `acp.profile = "extended"`, and T3's sidebar quota panel probes built-in drivers only (use `/usage` or `/ag`).
+> **Wrapper overhead:** `t3code-jcode-acp` adds `10–12 MB` on disk and `7.8–14.4 MB` idle RSS (`2–18 ms` startup, zero Node/Bun runtime). *Trade-offs:* T3's sidebar quota panel probes built-in drivers only (use `/usage` or `/ag`).
 
 ## Feature Comparison & Compatibility
 
@@ -155,7 +155,7 @@ Running through **`t3code-jcode-acp`** gives [T3 Code](https://t3.codes) the ups
 | [**Commands & `$skills`**](docs/feature-compatibility.md#ai) | ⚠️<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> | ✅<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> | ✅<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> |
 | [**Subagents & Swarm**](docs/feature-compatibility.md#subagent) | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> |
 | [**Isolated J-Code Daemon**](docs/feature-compatibility.md#j-code) | ❌ | ✅<sup>[8](docs/compatibility-notes.md#8-isolated-daemon-and-harness)</sup> | ✅<sup>[8](docs/compatibility-notes.md#8-isolated-daemon-and-harness)</sup> |
-| [**Thinking Stream**](docs/feature-compatibility.md#ui) | ✅ | ⚠️<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> | ⚠️<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> |
+| [**Thinking Stream**](docs/feature-compatibility.md#ui) | ✅ | ⚠️<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> | ✅<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> |
 | [**Sidebar Quota Panel**](docs/feature-compatibility.md#ui) | ✅<sup>[10](docs/compatibility-notes.md#10-sidebar-quota-panel)</sup> | — | ⚠️<sup>[10](docs/compatibility-notes.md#10-sidebar-quota-panel)</sup> |
 
 ## Documentation

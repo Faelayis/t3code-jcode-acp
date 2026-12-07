@@ -402,7 +402,7 @@ fn plan_and_token_trackers_emit_expected_updates() {
         }
     }));
     let (_sid, txt): (String, String) = footer.unwrap();
-    assert!(txt.contains("2.0k in (1.2k cached) · 150 out"));
+    assert!(txt.contains("2.0k in (1.2k cached, 60%) · 150 out"));
 
     let _ = fs::remove_dir_all(tmp);
 }

@@ -143,6 +143,8 @@ pub struct TokenTracker {
     last_usage_size_by_session: HashMap<String, f64>,
     /// Most recent `session/prompt` `result.usage` captured via `agy-shim` sideband per ACP session.
     sideband_usage_by_session: HashMap<String, Value>,
+    /// Most recent J-Code KV cache miss reason observed in the active turn per ACP session.
+    kv_cache_miss_by_session: HashMap<String, String>,
     /// FIFO queue of completed `toolCallId`s awaiting attribution from the next `usage_update` delta.
     pending_tools_by_session: HashMap<String, Vec<String>>,
     /// Active `session/prompt` turn metadata keyed by serialized JSON-RPC request ID.
@@ -169,6 +171,7 @@ impl TokenTracker {
             last_usage_used_by_session: HashMap::new(),
             last_usage_size_by_session: HashMap::new(),
             sideband_usage_by_session: HashMap::new(),
+            kv_cache_miss_by_session: HashMap::new(),
             pending_tools_by_session: HashMap::new(),
             prompt_turn_meta: HashMap::new(),
             compaction_seq: 0,
@@ -180,6 +183,7 @@ impl TokenTracker {
         self.last_usage_used_by_session.remove(session_id);
         self.last_usage_size_by_session.remove(session_id);
         self.sideband_usage_by_session.remove(session_id);
+        self.kv_cache_miss_by_session.remove(session_id);
         self.pending_tools_by_session.remove(session_id);
         self.prompt_turn_meta
             .retain(|_, meta| meta.session_id != session_id);
@@ -200,12 +204,63 @@ impl TokenTracker {
         self.sideband_usage_by_session.contains_key(session_id)
     }
 
+    /// Records a J-Code `kv_cache_miss` reason for the active turn so the turn footer surfaces
+    /// cold-cache drops alongside cache hit percentage.
+    pub fn record_kv_cache_miss(&mut self, session_id: &str, reason: &str) {
+        let trimmed = reason.trim();
+        if !session_id.is_empty() && !trimmed.is_empty() {
+            self.kv_cache_miss_by_session
+                .insert(session_id.to_string(), trimmed.to_string());
+        }
+    }
+
+    /// Builds a real ACP `compaction_update` notification from J-Code's `ServerEvent::Compaction`
+    /// and updates `last_usage_used_by_session` so the `usage_update` drop heuristic does not
+    /// emit a duplicate card.
+    pub fn emit_real_compaction(
+        &mut self,
+        session_id: &str,
+        trigger: &str,
+        pre_tokens: Option<u64>,
+        post_tokens: Option<u64>,
+    ) -> Value {
+        self.pending_tools_by_session
+            .insert(session_id.to_string(), Vec::new());
+        if let Some(post) = post_tokens {
+            self.last_usage_used_by_session
+                .insert(session_id.to_string(), post as f64);
+        }
+        self.compaction_seq += 1;
+        let summary_text = match (pre_tokens, post_tokens) {
+            (Some(pre), Some(post)) if pre > 0 => format!(
+                "Context compacted ({trigger}): {} → {}",
+                format_token_count(pre as f64),
+                format_token_count(post as f64)
+            ),
+            _ => format!("Context compacted ({trigger})"),
+        };
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": format!("jcode-compact-{}", self.compaction_seq),
+                    "status": "completed",
+                    "summary": [{ "type": "text", "text": summary_text }]
+                }
+            }
+        })
+    }
+
     /// Snapshots the session's current `usage_update.used` baseline when an outbound `session/prompt` starts.
     pub fn record_prompt_start(&mut self, req_id: &Value, session_id: &str) {
         let Some(key) = id_key(req_id) else {
             return;
         };
         self.sideband_usage_by_session.remove(session_id);
+        self.kv_cache_miss_by_session.remove(session_id);
         let start_used = self.last_usage_used_by_session.get(session_id).copied();
         self.prompt_turn_meta.insert(
             key,
@@ -227,6 +282,7 @@ impl TokenTracker {
         let key = parsed.get("id").and_then(id_key)?;
         let turn_meta = self.prompt_turn_meta.remove(&key)?;
         let sideband_usage = self.sideband_usage_by_session.remove(&turn_meta.session_id);
+        let kv_cache_miss = self.kv_cache_miss_by_session.remove(&turn_meta.session_id);
         let result = parsed.get("result")?.as_object()?;
         if result.get("stopReason").and_then(|v| v.as_str()) != Some("end_turn") {
             return None;
@@ -275,8 +331,14 @@ impl TokenTracker {
         let mut parts = Vec::new();
         if in_tok > 0.0 || out_tok > 0.0 {
             if cached_tok > 0.0 {
+                let total_in = if cached_tok > in_tok {
+                    in_tok + cached_tok
+                } else {
+                    in_tok
+                };
+                let pct = ((cached_tok / total_in) * 100.0).round().clamp(1.0, 100.0) as u64;
                 parts.push(format!(
-                    "{} in ({} cached)",
+                    "{} in ({} cached, {pct}%)",
                     format_compact_num(in_tok),
                     format_compact_num(cached_tok)
                 ));
@@ -317,6 +379,9 @@ impl TokenTracker {
                 "{tool_count} {}",
                 if tool_count == 1 { "tool" } else { "tools" }
             ));
+        }
+        if let Some(reason) = kv_cache_miss {
+            parts.push(format!("⚠ cache miss ({reason})"));
         }
         Some((turn_meta.session_id, format!("\n\n_{}_", parts.join(" · "))))
     }

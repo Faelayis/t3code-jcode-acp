@@ -99,10 +99,10 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
   - **Antigravity**: `agy-shim` advertises `clientCapabilities.elicitation.form` to `agy acp`, intercepts native `elicitation/create` requests, normalizes `title`/`description` for T3's form parser, and relays answers back to `agy acp`.
   - **Other J-Code providers**: `mcp-bridge` exposes a synthetic `ask_question` tool inside `t3-code` MCP whenever T3 Code advertises form elicitation support.
 
-### Thinking Stream — ⚠️ Antigravity + Extended Profile
+### Thinking Stream — ✅ Full
 
-- **Antigravity (isolated mode)**: `agy-shim` mirrors `agy acp` `session/update` notifications (thinking chunks, tool calls, plans, usage updates) and `session/prompt` `result.usage` over a per-instance loopback sideband tap so T3 Code renders live thinking, tool cards, and turn token footers instead of staying on "Thinking".
-- **Other providers**: Translates J-Code `_jcode/server_event` `reasoning_delta` into ACP `agent_thought_chunk` when `acp.profile = "extended"` is enabled in J-Code.
+- **All J-Code providers**: Sets `JCODE_ACP_PROFILE=extended` by default (opt out with `JCODE_ACP_PROFILE=standard`) and translates `_jcode/server_event` (`reasoning_delta` → `agent_thought_chunk`, real `compaction` → `compaction_update`, `kv_cache_miss` → footer warning) while suppressing raw `[Jcode ...]` text banners.
+- **Antigravity (isolated mode)**: `agy-shim` mirrors `agy acp` `session/update` notifications (thinking chunks, tool calls, plans, usage updates) and `session/prompt` `result.usage` over a per-instance loopback sideband tap so T3 Code renders live thinking, tool cards, and turn token footers (with cache hit `%`).
 - Selecting `Reasoning Effort` in T3 Code's menu always forwards the requested reasoning level to the underlying model.
 
 ### Sidebar Quota Panel — ⚠️ Workaround

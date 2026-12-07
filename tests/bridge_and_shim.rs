@@ -1187,7 +1187,37 @@ fn token_tracker_sideband_usage_and_context_fallback_footer() {
     assert_eq!(sid, "s1");
     assert_eq!(
         footer,
-        "\n\n_12k in (8.0k cached) · 620 out · +2.5k ctx · 1 tool_"
+        "\n\n_12k in (8.0k cached, 65%) · 620 out · +2.5k ctx · 1 tool_"
+    );
+
+    // KV cache miss + real compaction card (separate session so Turn 2/3 baselines stay intact)
+    tracker.record_prompt_start(&json!(99), "s-kv");
+    tracker.record_kv_cache_miss("s-kv", "prefix_changed");
+    let compact_msg =
+        tracker.emit_real_compaction("s-kv", "background", Some(120_000), Some(42_000));
+    assert_eq!(
+        compact_msg["params"]["update"]["sessionUpdate"],
+        "compaction_update"
+    );
+    assert!(
+        compact_msg["params"]["update"]["summary"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("120k tok → 42k tok")
+    );
+    let (_, miss_footer) = tracker
+        .handle_prompt_completion(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 4000, "outputTokens": 200, "cachedReadTokens": 1000 }
+            }
+        }))
+        .expect("should emit footer with cache miss warning");
+    assert_eq!(
+        miss_footer,
+        "\n\n_4.0k in (1.0k cached, 25%) · 200 out · ⚠ cache miss (prefix_changed)_"
     );
 
     // Turn 2: neither jcode nor agy-shim returned result.usage, only real usage_update

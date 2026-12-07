@@ -557,37 +557,102 @@ impl ProxyState {
         }
     }
 
-    /// Emits a synthetic ACP `session/update` `agent_message_chunk` text notification for `session_id`.
-    ///
-    /// Translates J-Code extended-profile `_jcode/server_event` notifications into standard ACP
-    /// `session/update` notifications where applicable (`reasoning_delta` -> `agent_thought_chunk`).
-    fn translate_jcode_server_event(parsed: &Value) -> Option<Value> {
-        let params = parsed.get("params")?.as_object()?;
-        let session_id = params.get("sessionId").and_then(Value::as_str)?;
+    /// Translates J-Code extended-profile `_jcode/server_event` notifications (including
+    /// `turn_event`-wrapped payloads) into standard ACP `session/update` notifications or
+    /// `TokenTracker` telemetry (`reasoning_delta` -> `agent_thought_chunk`, `compaction` ->
+    /// `compaction_update`, `kv_cache_miss` -> turn footer warning).
+    fn handle_jcode_server_event(&mut self, parsed: &Value) {
+        let Some(params) = parsed.get("params").and_then(Value::as_object) else {
+            return;
+        };
+        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            return;
+        };
         if session_id.is_empty() {
-            return None;
+            return;
         }
-        let event = params.get("event")?.as_object()?;
-        if event.get("type").and_then(Value::as_str) == Some("reasoning_delta") {
-            let text = event.get("text").and_then(Value::as_str)?;
-            if !text.is_empty() {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": {
-                        "sessionId": session_id,
-                        "update": {
-                            "sessionUpdate": "agent_thought_chunk",
-                            "content": {
-                                "type": "text",
-                                "text": text,
+        let Some(mut event) = params.get("event").and_then(Value::as_object) else {
+            return;
+        };
+        while event.get("type").and_then(Value::as_str) == Some("turn_event") {
+            let Some(inner) = event.get("event").and_then(Value::as_object) else {
+                return;
+            };
+            event = inner;
+        }
+        match event.get("type").and_then(Value::as_str) {
+            Some("reasoning_delta") => {
+                if let Some(text) = event.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.emit_json(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {
+                                    "type": "text",
+                                    "text": text,
+                                }
                             }
                         }
-                    }
-                }));
+                    }));
+                }
             }
+            Some("compaction") => {
+                let trigger = event
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .unwrap_or("background");
+                let pre_tokens = event.get("pre_tokens").and_then(Value::as_u64);
+                let post_tokens = event.get("post_tokens").and_then(Value::as_u64);
+                let msg = self.token_tracker.emit_real_compaction(
+                    session_id,
+                    trigger,
+                    pre_tokens,
+                    post_tokens,
+                );
+                self.emit_json(&msg);
+            }
+            Some("kv_cache_miss") => {
+                let reason = event
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                self.token_tracker.record_kv_cache_miss(session_id, reason);
+            }
+            _ => {}
         }
-        None
+    }
+
+    /// Returns `true` for raw `extended`-profile status banners emitted by J-Code's `event_mapper`
+    /// (`[Jcode compacted context: ...]` / `[Jcode MCP status: ...]`) that would clutter T3 chat.
+    fn is_jcode_extended_noise_chunk(parsed: &Value) -> bool {
+        if parsed.get("method").and_then(Value::as_str) != Some("session/update") {
+            return false;
+        }
+        let Some(upd) = parsed
+            .get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        if upd.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+            return false;
+        }
+        let Some(text) = upd
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        let trimmed = text.trim();
+        (trimmed.starts_with("[Jcode compacted context:") && trimmed.ends_with(']'))
+            || (trimmed.starts_with("[Jcode MCP status:") && trimmed.ends_with(']'))
     }
 
     /// Resolves the active T3 Code `sessionId` for routing sideband events from `agy-shim`.
@@ -4153,6 +4218,12 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         ag_state_str.clone(),
     ));
     child_env.push(("JCODE_AG_STATE_PATH".to_string(), ag_state_str));
+    // Enable J-Code extended ACP profile by default so all providers emit `_jcode/server_event`
+    // (`reasoning_delta` -> `agent_thought_chunk`, `compaction`, `kv_cache_miss`); callers may
+    // still override via `JCODE_ACP_PROFILE=standard`.
+    if non_empty_env("JCODE_ACP_PROFILE").is_none() {
+        child_env.push(("JCODE_ACP_PROFILE".to_string(), "extended".to_string()));
+    }
 
     // In isolated mode, bind an ephemeral loopback TCP listener so `agy-shim` can stream real
     // `agy acp` updates (`agent_thought_chunk`, `tool_call*`, `plan*`, `usage_update`, and
@@ -4547,11 +4618,12 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                         }
                         if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
                             // Translate J-Code extended-profile `_jcode/server_event` notifications
-                            // (`reasoning_delta` -> `agent_thought_chunk`) and swallow raw extension frames.
+                            // (`reasoning_delta`, `compaction`, `kv_cache_miss`) and swallow raw frames.
                             if parsed.get("method").and_then(Value::as_str) == Some("_jcode/server_event") {
-                                if let Some(thought_msg) = ProxyState::translate_jcode_server_event(&parsed) {
-                                    state.emit_json(&thought_msg);
-                                }
+                                state.handle_jcode_server_event(&parsed);
+                                continue;
+                            }
+                            if ProxyState::is_jcode_extended_noise_chunk(&parsed) {
                                 continue;
                             }
 
