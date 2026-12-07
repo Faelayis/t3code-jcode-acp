@@ -7,6 +7,7 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 - **Crate / Binary**: `t3code-jcode-acp` (MIT, Rust 2024 edition, `rust-version = "1.85"`)
 - **Single multi-call binary**: `src/main.rs` dispatches by `argv[0]` stem (`agy-shim`, `t3code-jcode-mcp-bridge`, `t3code-jcode-switch-ag`) or subcommand (`install`/`setup`, `uninstall`/`remove`, `config`, `doctor`, `clear`, `update`, `mcp-bridge`, `switch-ag`, `agy-shim`; default = ACP stdio proxy).
 - **Release packaging**: `cargo-dist` configured in `dist-workspace.toml` -> `.github/workflows/release.yml`.
+- **Documentation**: [docs/README.md](docs/README.md) (architecture, commands/config, accounts/compatibility, development/releases).
 
 ## Module Structure
 
@@ -32,7 +33,7 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 ## Reference Submodules
 
 - `refs/t3code` (`pingdotgg/t3code`) and `refs/jcode` (`1jehuang/jcode`) are read-only upstream reference submodules configured with `update = none` in `.gitmodules` so CI (`actions/checkout` `submodules: recursive`) and routine clones skip them (0 bytes).
-- To populate them locally on a dev machine: `git submodule update --init --checkout --depth=1`.
+- To populate them locally on a dev machine: `git submodule update --init --checkout --depth=1` (see [refs/README.md](refs/README.md) for update and deinit commands).
 - Never edit files inside `refs/` or add compile/CI dependencies on them.
 - Source compatibility contracts carry inline `// Ref: refs/...` comments validated by `tests/refs_compatibility.rs` (unconditional behavioral assertions on PRs without `refs/`; strict drift and path verification when `T3CODE_JCODE_REQUIRE_REFS=1`).
 

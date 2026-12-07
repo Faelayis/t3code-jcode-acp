@@ -307,17 +307,26 @@ jobs:
           text = re.sub(r"> `uninstall\.sh` / `uninstall\.ps1`[^\n]*\r?\n\r?\n", "", text)
           text = re.sub(r"# Linux / macOS \(Shell installer\)[\s\S]*?(?=# npm / Bun)", "", text)
           text = re.sub(r"(?:\r?\n)+# Cargo\r?\ncargo uninstall t3code-jcode-acp(?=\r?\n)", "", text)
-          text = re.sub(r"## Architecture\r?\n[\s\S]*?(?=## Commands\r?\n)", "", text)
+          repo_blob = "https://github.com/Faelayis/t3code-jcode-acp/blob/main/"
+          text = re.sub(
+              r"\]\(((?:docs|refs)/[^)#\s]+(?:#[^)\s]+)?|CHANGELOG\.md|LICENSE)\)",
+              rf"]({repo_blob}\1)",
+              text,
+          )
           for forbidden in (
               "Cargo (from source)",
               "Windows (PowerShell)",
               "Linux / macOS",
               "cargo uninstall",
               "## Architecture",
+              "```mermaid",
+              "](docs/",
+              "](refs/",
           ):
               assert forbidden not in text, f"Unexpected section left in npm README: {forbidden}"
           assert "npm install -g t3code-jcode-acp" in text
           assert "npm uninstall -g @faelayis/t3code-jcode-acp" in text
+          assert f"{repo_blob}docs/" in text
           p.write_text(text, encoding="utf-8")
           PY
       - id: cargo-dist
