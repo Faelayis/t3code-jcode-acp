@@ -102,7 +102,7 @@ Running through **`t3code-jcode-acp`** gives T3 Code the upstream [J-Code](https
 | **Context & Compaction** | Fixed per-driver window/compaction defaults | Per-session `max_context_tokens` ceiling + `compaction_update` UI sync (`>=35%` drop) |
 | **Zero-Token Commands** | Status/account switches often require extra turns or new threads | 14 local commands (`/ag`, `/usage`, `/provider`, `/tokens`, `/skills`, `/doctor`, …) use **0 tokens** |
 | **Token Telemetry** | Turn-level totals only (varies by driver) | Hybrid inline per-tool token counters + turn summary footers |
-| **Model & Account Routing** | Locked to one vendor/account per thread | Switch **54+ providers**, models & Antigravity profiles mid-thread in one context |
+| **Model & Account Routing** | Locked to one vendor/account per thread | Switch **55+ providers**, models & Antigravity profiles mid-thread in one context |
 | **RAM per Extra Session** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `5.9 MB` (OpenCode) · `79.6 MB` (pi) · `169.3 MB` (Claude Code) · `194.1 MB` (Codex) | **`~3.3 MB`** (up to **58.8× less RAM**) |
 | **Time to First Input** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `596 ms` (pi) · `906 ms` (Codex) · `1,048 ms` (OpenCode) · `3,513 ms` (Claude Code) | **`19.1 ms`** (up to **183.9× faster**) |
 
@@ -114,9 +114,9 @@ Major upstream milestones and breaking changes:
 
 | Component | Supported | Tested | Breaking Changes / Notes |
 | --- | --- | --- | --- |
-| **`t3code-jcode-acp`** | `0.1.x+` (Rust) | `0.1.0` | Replaces legacy TS `@faelayis/jcode-t3code-acp` (`0.1.x–0.4.x`, needed Bun `>=1.2` / Node `>=22.5`). Zero runtime deps; manual-only Antigravity switching. |
-| **T3 Code** | `>= 0.1.14` | `0.1.15-nightly` | `0.1.14+` introduced custom local `acpRegistry`, Streamable HTTP MCP (`T3_ACP_MCP_ENDPOINT`), Windows `.cmd`/`.bat` rejection, and `antigravity/<hash>` profiles. `< 0.1.14` unsupported. |
-| **J-Code (`jcode`)** | `>= 1.4.0` | `1.4.0` *(upstream `1.5.0`)* | **`1.4.0` breaking change:** Antigravity switched from `antigravity_oauth.json` to `agy acp` (`JCODE_ANTIGRAVITY_CLI` / `agy-shim`) + ACP images/recovery. `<= 1.3.x` breaks `agy-shim` isolation. |
+| **`t3code-jcode-acp`** | `0.1.x+` (Rust) | `0.1.2` | Replaces legacy TS `@faelayis/jcode-t3code-acp` (`0.1.x–0.4.x`, needed Bun `>=1.2` / Node `>=22.5`). Zero runtime deps; manual-only Antigravity switching. |
+| **T3 Code** | `>= 0.1.14` | `0.1.15-nightly` | `0.1.14+` introduced custom local `acpRegistry`, `T3CODE_HOME` (`T3_HOME` fallback), managed `agy` runtime, Windows `.cmd`/`.bat` rejection, MCP Gateway (`/mcp/up/<name>`), Streamable HTTP MCP `2025-06-18` + `DELETE`, JSONC `settings.json`, `acp-auth-*` caches, `session/resume`/`session/fork`, and `antigravity/<hash>` profiles. `< 0.1.14` unsupported. |
+| **J-Code (`jcode`)** | `>= 1.4.0` | `1.5.0` *(verified against `refs/jcode` `1.5.0`)* | **`1.4.0` breaking change:** Antigravity switched from `antigravity_oauth.json` to `agy acp` (`JCODE_ANTIGRAVITY_CLI` / `agy-shim`) + ACP images/recovery. Also supports `session/close`, `session/set_reasoning_effort`, multiline skill frontmatter, leading-space escapes (`" $skill"`, `" /cmd"`), and isolated `--temporary-server --owner-pid` daemons. `<= 1.3.x` breaks `agy-shim` isolation. |
 | **Antigravity (`agy`)** | `>= 1.5.22` *(optional)* | `1.5.25` | Required only for Antigravity models (`agy acp`, `--gemini-dir` isolation, `agy usage --json` live quota). |
 
 ## Architecture
@@ -142,8 +142,8 @@ One multi-call executable dispatches by `argv[0]` (`agy-shim`, `t3code-jcode-mcp
 | `uninstall` / `remove` | Remove T3 provider, MCP entry, `agy-shim`, and caches (`--purge`, `--dry-run`). |
 | `config` | Manage `~/.jcode/acp-config.json` (`show`, `source`, `enable`, `disable`, `only`, `order`, `models-dev`, `reset`). |
 | `doctor` | Inspect binary, PATH, T3/J-Code wiring, accounts, and caches. |
-| `update` | Self-update binary from GitHub Releases (`.sha256` verified) and re-run `install`. |
-| `clear` | Clear ACP catalog, T3 model options, and `models.dev` caches. |
+| `update` | Self-update standalone binary from GitHub Releases (`.sha256` verified) and re-run `install`; prints package-manager upgrade commands when installed via npm/Bun/pnpm/Yarn/Volta/mise/Cargo (`--self` to override). |
+| `clear` | Clear ACP catalog, T3 model options, `acp-auth-*`, and `models.dev` caches. |
 | `switch-ag` | Manual Antigravity account switcher (`list`, `limits`, `<target>`, `sync`). |
 | `mcp-bridge` / `agy-shim` | Run MCP multiplexer or isolated `agy` profile shim directly. |
 
@@ -163,18 +163,23 @@ One multi-call executable dispatches by `argv[0]` (`agy-shim`, `t3code-jcode-mcp
 | `T3CODE_JCODE_ACCOUNT_SOURCE` | `JCODE_ACCOUNT_SOURCE` | Override `accountSource` (`auto` \| `t3` \| `jcode`). |
 | `T3CODE_JCODE_MODELS_DEV_OFFLINE=1` | `JCODE_MODELS_DEV_OFFLINE=1` | Disable `models.dev` background refresh. |
 | `JCODE_BIN` / `AGY_BIN` | — | Override `jcode` or `agy` binary path. |
-| `T3_HOME` / `JCODE_HOME` | — | Override `~/.t3` or `~/.jcode` directories. |
+| `T3CODE_HOME` | `T3_HOME` | Override `~/.t3` directory (supports `~` expansion). |
+| `JCODE_HOME` | — | Override `~/.jcode` directory (supports `~` expansion). |
+| `T3CODE_JCODE_REQUIRE_REFS=1` | — | Fail `refs_compatibility` tests if `refs/` submodules are missing. |
 
 ## Development & Releases
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo build --example mock_cli
 cargo test
 cargo build --release
 dist generate --check
 ```
 
+- When verifying upstream source drift locally with optional submodules (`git submodule update --init --checkout --depth=1`), run `T3CODE_JCODE_REQUIRE_REFS=1 cargo test --test refs_compatibility` (on CI/PRs without populated `refs/`, `refs_compatibility` still executes all behavioral contracts and skips only submodule string checks).
+- GitHub Actions `ci.yml` (`push` to `main` and `pull_request`) and `release.yml` (`pull_request`) use `paths:` filters so runs trigger only on relevant changes.
 - Release notes in [CHANGELOG.md](CHANGELOG.md) are generated by `git-cliff` ([.github/cliff.toml](.github/cliff.toml)) and embedded into GitHub Releases by `cargo-dist`.
 - Run the **Release** workflow via `workflow_dispatch` (`patch` / `minor` / `major`) to bump version, update changelog, build multi-OS binaries, and publish to **npmjs** (`t3code-jcode-acp`), **[GitHub Packages](https://github.com/users/Faelayis/packages?repo_name=t3code-jcode-acp)** (`@faelayis/t3code-jcode-acp`), and **GitHub Pages** (`install.sh` / `install.ps1`, `uninstall.sh` / `uninstall.ps1`).
 

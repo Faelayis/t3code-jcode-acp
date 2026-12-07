@@ -1,6 +1,4 @@
 /target
-/tests/
-/examples/
 *.tmp.*
 *.old.*
 .DS_Store

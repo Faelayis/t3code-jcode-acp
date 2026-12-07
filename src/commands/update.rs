@@ -1,27 +1,354 @@
+//! Self-updater (`t3code-jcode-acp update`): detects package-manager installs
+//! (npm/Bun/pnpm/Yarn/Volta/mise/Cargo) to suggest native upgrade commands unless `--self` is set,
+//! otherwise downloads GitHub Releases archives, verifies `.sha256`, extracts purely in Rust,
+//! swaps binaries atomically, and re-runs `install`.
+
 use crate::core::paths::{
-    atomic_write_bytes, env_with_fallback, non_empty_env, package_version, sha256_hex,
+    atomic_write_bytes, env_with_fallback, non_empty_env, package_version, resolve_home_dir,
+    sha256_hex,
 };
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+/// GitHub `owner/repo` slug queried for release metadata and `cargo install --git` hints.
 const REPO_SLUG: &str = "Faelayis/t3code-jcode-acp";
+/// Base executable and unscoped npm package name.
 const BIN_NAME: &str = "t3code-jcode-acp";
 
+/// JavaScript/Node-ecosystem package manager detected from global installation layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsPackageManager {
+    /// Global `npm` installation (`.../node_modules/...`).
+    Npm,
+    /// Global `bun` installation (`/.bun/install/global/`).
+    Bun,
+    /// Global `pnpm` store layout (`/.pnpm/` or `/pnpm/global/`).
+    Pnpm,
+    /// Global `yarn` installation (`/yarn/global/` or `/yarn/data/global/`).
+    Yarn,
+    /// `volta` toolchain shim/package directory (`/.volta/`).
+    Volta,
+    /// `mise` npm backend install directory (`/mise/installs/npm-`).
+    Mise,
+}
+
+impl JsPackageManager {
+    /// Returns the lowercase CLI command name for this package manager.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JsPackageManager::Npm => "npm",
+            JsPackageManager::Bun => "bun",
+            JsPackageManager::Pnpm => "pnpm",
+            JsPackageManager::Yarn => "yarn",
+            JsPackageManager::Volta => "volta",
+            JsPackageManager::Mise => "mise",
+        }
+    }
+}
+
+/// Package registry from which a JS-wrapped `t3code-jcode-acp` distribution was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsRegistry {
+    /// Default public npm registry (`https://registry.npmjs.org`).
+    Npmjs,
+    /// Scoped `@faelayis` package hosted on GitHub Packages (`https://npm.pkg.github.com`).
+    GitHubPackages,
+}
+
+/// Package-manager vs standalone install classification used to guard against overwriting PM-managed binaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallMethod {
+    /// Direct binary download (`cargo-dist` shell/PowerShell installer or manual placement).
+    Standalone,
+    /// Built and tracked by `cargo install` inside `<CARGO_HOME>/.crates2.json`.
+    Cargo,
+    /// Installed via a JavaScript package manager wrapping the prebuilt binary.
+    JsPackageManager {
+        /// Package manager that owns the global `node_modules` directory.
+        manager: JsPackageManager,
+        /// Unscoped (`t3code-jcode-acp`) or scoped (`@faelayis/t3code-jcode-acp`) package name.
+        package_name: String,
+        /// Upstream registry used to build accurate upgrade commands.
+        registry: JsRegistry,
+    },
+}
+
+impl InstallMethod {
+    /// Formats a short human-readable description shown by `doctor` and `update --check`.
+    pub fn label(&self) -> String {
+        match self {
+            InstallMethod::Standalone => "standalone".to_string(),
+            InstallMethod::Cargo => "cargo".to_string(),
+            InstallMethod::JsPackageManager {
+                manager,
+                package_name,
+                registry,
+            } => match registry {
+                JsRegistry::Npmjs => format!("{} ({package_name})", manager.as_str()),
+                JsRegistry::GitHubPackages => {
+                    format!("{} ({package_name}, GitHub Packages)", manager.as_str())
+                }
+            },
+        }
+    }
+
+    /// Returns `true` when overwriting the executable directly requires `--self`.
+    pub fn is_package_managed(&self) -> bool {
+        !matches!(self, InstallMethod::Standalone)
+    }
+
+    /// Builds recommended native upgrade commands for package-managed installs.
+    ///
+    /// Returns an empty list for `InstallMethod::Standalone`. When `target_version` is `Some`,
+    /// pins the Cargo `--tag v<ver>` or npm `<pkg>@<ver>` spec; otherwise upgrades to latest/HEAD.
+    /// Appends `t3code-jcode-acp install` unless `no_setup` is `true`.
+    pub fn upgrade_commands(&self, target_version: Option<&str>, no_setup: bool) -> Vec<String> {
+        let mut cmds = match self {
+            InstallMethod::Standalone => return Vec::new(),
+            InstallMethod::Cargo => {
+                let base = match target_version {
+                    Some(v) => format!(
+                        "cargo install --git https://github.com/{REPO_SLUG}.git --tag v{} --force",
+                        v.trim().trim_start_matches(['v', 'V'])
+                    ),
+                    None => {
+                        format!("cargo install --git https://github.com/{REPO_SLUG}.git --force")
+                    }
+                };
+                vec![base]
+            }
+            InstallMethod::JsPackageManager {
+                manager,
+                package_name,
+                registry,
+            } => {
+                let ver_suffix = match target_version {
+                    Some(v) => v.trim().trim_start_matches(['v', 'V']),
+                    None => "latest",
+                };
+                let spec = format!("{package_name}@{ver_suffix}");
+                // Direct npm/Bun/pnpm/Yarn commands take `--registry` for GitHub Packages;
+                // Volta and mise follow their own configured npm registry settings.
+                let reg_flag = match registry {
+                    JsRegistry::Npmjs => "",
+                    JsRegistry::GitHubPackages => " --registry=https://npm.pkg.github.com",
+                };
+                let cmd = match manager {
+                    JsPackageManager::Npm => format!("npm install -g {spec}{reg_flag}"),
+                    JsPackageManager::Bun => format!("bun add -g {spec}{reg_flag}"),
+                    JsPackageManager::Pnpm => format!("pnpm add -g {spec}{reg_flag}"),
+                    JsPackageManager::Yarn => format!("yarn global add {spec}{reg_flag}"),
+                    JsPackageManager::Volta => format!("volta install {spec}"),
+                    JsPackageManager::Mise => format!("mise use -g npm:{spec}"),
+                };
+                vec![cmd]
+            }
+        };
+        if !no_setup {
+            cmds.push(format!("{BIN_NAME} install"));
+        }
+        cmds
+    }
+}
+
+/// Inspects up to 4 ancestor directories of `exe_path` for a matching `package.json`.
+///
+/// Covers `cargo-dist` npm layouts such as `<pkg>/node_modules/.bin_real/t3code-jcode-acp(.exe)`.
+/// Returns `(package_name, registry)` when `"name"` matches `t3code-jcode-acp` or ends with
+/// `"/t3code-jcode-acp"`, classifying `@faelayis/` scopes or `publishConfig.registry` URLs
+/// referencing `npm.pkg.github.com` as `JsRegistry::GitHubPackages`.
+fn read_package_json_identity(exe_path: &Path) -> Option<(String, JsRegistry)> {
+    let scoped_suffix = format!("/{BIN_NAME}");
+    // Walk `skip(1)` (immediate parent) through depth 4 to cover `.bin_real` / platform subdirs.
+    for dir in exe_path.ancestors().skip(1).take(4) {
+        let pkg_path = dir.join("package.json");
+        let Ok(content) = fs::read_to_string(&pkg_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        let Some(name) = val.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if name == BIN_NAME || name.ends_with(&scoped_suffix) {
+            let registry_url = val
+                .get("publishConfig")
+                .and_then(|v| v.get("registry"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let registry =
+                if name.starts_with("@faelayis/") || registry_url.contains("npm.pkg.github.com") {
+                    JsRegistry::GitHubPackages
+                } else {
+                    JsRegistry::Npmjs
+                };
+            return Some((name.to_string(), registry));
+        }
+    }
+    None
+}
+
+/// Compares two directory paths after normalizing `/` separators and stripping trailing slashes.
+///
+/// Case-insensitive on Windows and case-sensitive on Unix platforms.
+fn dirs_match(a: &Path, b: &Path) -> bool {
+    let na = a.to_string_lossy().replace('\\', "/");
+    let nb = b.to_string_lossy().replace('\\', "/");
+    let ta = na.trim_end_matches('/');
+    let tb = nb.trim_end_matches('/');
+    if cfg!(windows) {
+        ta.eq_ignore_ascii_case(tb)
+    } else {
+        ta == tb
+    }
+}
+
+/// Classifies how `exe_path` was installed using explicit `cargo_home` and `receipt_path` inputs.
+///
+/// Detection order:
+/// 1. Nearby `package.json` or `/node_modules/` path segment -> `InstallMethod::JsPackageManager`
+///    (identifying Volta, mise, Bun, pnpm, Yarn, or npm and `@faelayis/` GitHub Packages scope).
+/// 2. Existing `cargo-dist` standalone receipt (`receipt_path`) -> `InstallMethod::Standalone`.
+///    Checked before `.crates2.json` because `cargo-dist` installs standalone binaries into
+///    `CARGO_HOME/bin`, where a stale Cargo receipt could otherwise cause misclassification.
+/// 3. Binary inside `<cargo_home>/bin` recorded in `<cargo_home>/.crates2.json` -> `InstallMethod::Cargo`.
+/// 4. Fallback -> `InstallMethod::Standalone`.
+pub fn detect_install_method(
+    exe_path: &Path,
+    cargo_home: Option<&Path>,
+    receipt_path: Option<&Path>,
+) -> InstallMethod {
+    let norm = exe_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let pkg_identity = read_package_json_identity(exe_path);
+
+    // 1. JS package-manager installation (via nearby `package.json` or `node_modules` path).
+    if pkg_identity.is_some() || norm.contains("/node_modules/") {
+        let (package_name, registry) = match pkg_identity {
+            Some(pair) => pair,
+            None => {
+                // Infer scoped GitHub Packages identity when `package.json` is absent (including pnpm `+` folders).
+                if norm.contains("/@faelayis/t3code-jcode-acp/")
+                    || norm.contains("/@faelayis+t3code-jcode-acp@")
+                {
+                    (format!("@faelayis/{BIN_NAME}"), JsRegistry::GitHubPackages)
+                } else {
+                    (BIN_NAME.to_string(), JsRegistry::Npmjs)
+                }
+            }
+        };
+
+        let manager = if norm.contains("/.volta/") || norm.contains("/volta/tools/image/packages/")
+        {
+            JsPackageManager::Volta
+        } else if norm.contains("/mise/installs/npm-")
+            || norm.contains("/.local/share/mise/installs/")
+        {
+            JsPackageManager::Mise
+        } else if norm.contains("/.bun/install/global/") || norm.contains("/bun/install/global/") {
+            JsPackageManager::Bun
+        } else if norm.contains("/.pnpm/")
+            || norm.contains("/pnpm/global/")
+            || norm.contains("/pnpm-global/")
+        {
+            JsPackageManager::Pnpm
+        } else if norm.contains("/yarn/global/")
+            || norm.contains("/yarn/data/global/")
+            || norm.contains("/.yarn/global/")
+        {
+            JsPackageManager::Yarn
+        } else {
+            JsPackageManager::Npm
+        };
+
+        return InstallMethod::JsPackageManager {
+            manager,
+            package_name,
+            registry,
+        };
+    }
+
+    // 2. Standalone `cargo-dist` installer receipt overrides Cargo `.crates2.json` detection
+    // because `install.sh` / `install.ps1` also place binaries under `$CARGO_HOME/bin`.
+    if receipt_path.is_some_and(|p| p.exists()) {
+        return InstallMethod::Standalone;
+    }
+
+    // 3. Cargo install: binary lives in `<CARGO_HOME>/bin` and appears in `.crates2.json`.
+    if let Some(ch) = cargo_home
+        && exe_path
+            .parent()
+            .is_some_and(|parent| dirs_match(parent, &ch.join("bin")))
+    {
+        let crates_path = ch.join(".crates2.json");
+        if let Ok(content) = fs::read_to_string(&crates_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
+            && val
+                .get("installs")
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| m.keys().any(|k| k.starts_with("t3code-jcode-acp ")))
+        {
+            return InstallMethod::Cargo;
+        }
+    }
+
+    InstallMethod::Standalone
+}
+
+/// Detects the installation method for `exe_path` using the current process's `CARGO_HOME`
+/// and platform-specific `cargo-dist` receipt path (`XDG_CONFIG_HOME` / `LOCALAPPDATA` on
+/// Windows, or `XDG_CONFIG_HOME` / `~/.config` on Unix).
+pub fn detect_current_install_method(exe_path: &Path) -> InstallMethod {
+    let cargo_home = non_empty_env("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(resolve_home_dir().join(".cargo")));
+    let receipt_path = if cfg!(windows) {
+        non_empty_env("XDG_CONFIG_HOME")
+            .or_else(|| non_empty_env("LOCALAPPDATA"))
+            .map(|base| {
+                PathBuf::from(base)
+                    .join(BIN_NAME)
+                    .join(format!("{BIN_NAME}-receipt.json"))
+            })
+    } else {
+        Some(
+            non_empty_env("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| resolve_home_dir().join(".config"))
+                .join(BIN_NAME)
+                .join(format!("{BIN_NAME}-receipt.json")),
+        )
+    };
+    detect_install_method(exe_path, cargo_home.as_deref(), receipt_path.as_deref())
+}
+
+/// Parsed CLI options for `t3code-jcode-acp update`.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOptions {
+    /// Only query the release and report version/asset/upgrade info without downloading (`--check` / `--dry-run`).
     pub check: bool,
+    /// Reinstall even when the installed version is `>=` the target GitHub Release (`--force` / `-f`).
     pub force: bool,
+    /// Allow overwriting a package-manager-managed binary directly from GitHub Releases (`--self` / `--force-binary`).
+    pub self_update: bool,
+    /// Skip re-running `t3code-jcode-acp install` after replacing the binary (`--no-setup`).
     pub no_setup: bool,
+    /// Specific release tag or version string (`--tag` / `--version`); `None` queries `latest`.
     pub tag: Option<String>,
+    /// Print CLI usage and exit immediately (`--help` / `-h`).
     pub help: bool,
 }
 
+/// Prints CLI usage and flags for `t3code-jcode-acp update` to stdout.
 pub fn print_update_help() {
     println!(
         "{BIN_NAME} update — Self-update native binary from GitHub Releases ({REPO_SLUG})
@@ -32,6 +359,7 @@ Usage:
 Options:
   --check, --dry-run   Check installed version vs GitHub Release without installing
   --force, -f          Reinstall even when already up to date
+  --self               Force self-updating binary even when managed by a package manager
   --no-setup           Skip re-running `{BIN_NAME} install` after updating
   --tag=<vX.Y.Z>       Install a specific GitHub Release tag (default: latest)
   --version=<X.Y.Z>    Alias for --tag
@@ -39,6 +367,11 @@ Options:
     );
 }
 
+/// Parses CLI arguments passed after `update` / `upgrade` into `UpdateOptions`.
+///
+/// Accepts `--check` / `--dry-run`, `--force` / `-f`, `--self` / `--force-binary`, `--no-setup`,
+/// `--tag=<val>` / `--tag <val>`, `--version=<val>` / `--version <val>`, and `--help` / `-h`.
+/// Returns an `Err` message if a flag value is missing/empty or an unrecognized argument appears.
 pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, String> {
     let mut opts = UpdateOptions::default();
     let mut i = 0;
@@ -48,6 +381,7 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, String> {
             "--help" | "-h" => opts.help = true,
             "--check" | "--dry-run" => opts.check = true,
             "--force" | "-f" => opts.force = true,
+            "--self" | "--force-binary" => opts.self_update = true,
             "--no-setup" => opts.no_setup = true,
             "--tag" | "--version" => {
                 let Some(next) = args.get(i + 1) else {
@@ -80,6 +414,10 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, String> {
     Ok(opts)
 }
 
+/// Maps the compile-time OS and architecture to the prebuilt `cargo-dist` Rust target triple.
+///
+/// Supports `x86_64-pc-windows-msvc`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`,
+/// `aarch64-apple-darwin`, and `x86_64-apple-darwin`; returns `"unknown"` on other targets.
 pub fn current_target_triple() -> &'static str {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         "x86_64-pc-windows-msvc"
@@ -96,6 +434,11 @@ pub fn current_target_triple() -> &'static str {
     }
 }
 
+/// Compares two semantic version strings (`v0.1.2`, `0.2.0-beta.1`, etc.).
+///
+/// Strips any leading `v`/`V`, compares `major.minor.patch` numerically (defaulting missing/invalid
+/// segments to `0`), and orders stable releases (`""` pre-release) greater than pre-releases,
+/// falling back to lexicographical comparison between two non-empty pre-release tags.
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     let parse = |ver: &str| {
         let clean = ver.trim().trim_start_matches(['v', 'V']);
@@ -127,19 +470,29 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
         })
 }
 
+/// Single asset entry from the GitHub Releases API JSON payload.
 #[derive(Debug, Deserialize)]
 pub struct ReleaseAsset {
+    /// Asset filename (for example `t3code-jcode-acp-x86_64-pc-windows-msvc.zip`).
     pub name: String,
+    /// Direct HTTPS download URL for this release asset.
     pub browser_download_url: String,
 }
 
+/// Subset of fields deserialized from a GitHub Releases API response.
 #[derive(Debug, Deserialize)]
 pub struct GitHubRelease {
+    /// Git tag name associated with the release (for example `v0.1.2`).
     pub tag_name: String,
+    /// Release artifacts attached to the tag (archives and `.sha256` checksum sidecars).
     #[serde(default)]
     pub assets: Vec<ReleaseAsset>,
 }
 
+/// Selects the prebuilt archive asset matching `target` from `assets`.
+///
+/// Chooses `.zip` when `target` contains `"windows"` and `.tar.gz` otherwise, skipping `.sha256`
+/// checksum sidecar files.
 pub fn find_target_asset<'a>(assets: &'a [ReleaseAsset], target: &str) -> Option<&'a ReleaseAsset> {
     let archive_ext = if target.contains("windows") {
         ".zip"
@@ -151,6 +504,10 @@ pub fn find_target_asset<'a>(assets: &'a [ReleaseAsset], target: &str) -> Option
     })
 }
 
+/// Extracts `exe_name` purely in-memory from a `.zip` archive byte slice.
+///
+/// Matches entries by filename regardless of nested archive subdirectories (such as
+/// `t3code-jcode-acp-<triple>/`) using case-insensitive comparison for Windows compatibility.
 pub fn extract_binary_from_zip(archive_bytes: &[u8], exe_name: &str) -> Result<Vec<u8>, String> {
     let cursor = Cursor::new(archive_bytes);
     let mut zip = zip::ZipArchive::new(cursor).map_err(|e| e.to_string())?;
@@ -171,6 +528,10 @@ pub fn extract_binary_from_zip(archive_bytes: &[u8], exe_name: &str) -> Result<V
     Err(format!("Binary \"{exe_name}\" not found in zip archive"))
 }
 
+/// Extracts `exe_name` purely in-memory from a `.tar.gz` archive byte slice.
+///
+/// Streams gzip decompression into `tar::Archive` and matches the entry's basename regardless of
+/// top-level archive directory prefix.
 pub fn extract_binary_from_tar_gz(archive_bytes: &[u8], exe_name: &str) -> Result<Vec<u8>, String> {
     let gz = GzDecoder::new(Cursor::new(archive_bytes));
     let mut archive = tar::Archive::new(gz);
@@ -188,6 +549,10 @@ pub fn extract_binary_from_tar_gz(archive_bytes: &[u8], exe_name: &str) -> Resul
     Err(format!("Binary \"{exe_name}\" not found in tar.gz archive"))
 }
 
+/// Parses the leading 64-character lowercase SHA-256 hex digest from a `.sha256` sidecar file.
+///
+/// Accepts `sha256sum`-style `"<hex>  <filename>"` or bare hex digests and returns `None` if the
+/// first whitespace-delimited token is not 64 ASCII hex digits.
 pub fn parse_sha256_file(content: &str) -> Option<String> {
     content
         .split_whitespace()
@@ -197,6 +562,19 @@ pub fn parse_sha256_file(content: &str) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
+/// Executes `t3code-jcode-acp update` / `upgrade` and returns a process exit code.
+///
+/// Workflow:
+/// 1. Parse CLI options (`--help`, `--check`, `--force`, `--self`, `--no-setup`, `--tag`/`--version`).
+/// 2. Query GitHub Releases (`latest` or `tags/v<tag>`, overridable via `T3CODE_JCODE_RELEASE_API_URL`
+///    / `JCODE_RELEASE_API_URL`, using `GITHUB_TOKEN` / `GH_TOKEN` if set) and locate the target archive.
+/// 3. Classify how the target executable (`T3CODE_JCODE_UPDATE_TARGET` / `JCODE_UPDATE_TARGET` or
+///    `current_exe()`) was installed. Under `--check`, print status and exit `0`.
+/// 4. Exit `0` early if already up to date unless `--force` is set; refuse overwriting
+///    package-manager-managed binaries unless `--self` is set (printing native upgrade commands).
+/// 5. Download the archive, verify `<asset>.sha256` when published, extract the binary in pure Rust,
+///    clean stale `.old.*` backups, replace the executable atomically via `atomic_write_bytes`, and
+///    invoke `<target_exe> install` unless `--no-setup` was passed.
 pub async fn run_update(args: &[String]) -> i32 {
     let opts = match parse_update_args(args) {
         Ok(o) => o,
@@ -220,6 +598,7 @@ pub async fn run_update(args: &[String]) -> i32 {
         return 1;
     }
 
+    // Build GitHub Releases API endpoint, honoring override env vars used by mirrors and tests.
     let installed_version = package_version();
     let api_base = env_with_fallback("T3CODE_JCODE_RELEASE_API_URL", "JCODE_RELEASE_API_URL")
         .unwrap_or_else(|| format!("https://api.github.com/repos/{REPO_SLUG}/releases"));
@@ -252,6 +631,7 @@ pub async fn run_update(args: &[String]) -> i32 {
     let mut req = client
         .get(&release_url)
         .header("Accept", "application/vnd.github+json");
+    // Attach GitHub token if present to avoid unauthenticated API rate limits.
     if let Some(tok) = non_empty_env("GITHUB_TOKEN").or_else(|| non_empty_env("GH_TOKEN")) {
         req = req.bearer_auth(tok);
     }
@@ -280,6 +660,7 @@ pub async fn run_update(args: &[String]) -> i32 {
         }
     };
 
+    // Compare installed version against the release tag and pick the archive for this host triple.
     let remote_ver = release.tag_name.trim_start_matches(['v', 'V']);
     let up_to_date = compare_semver(installed_version, remote_ver) != Ordering::Less;
     let Some(asset) = find_target_asset(&release.assets, target) else {
@@ -290,8 +671,23 @@ pub async fn run_update(args: &[String]) -> i32 {
         return 1;
     };
 
+    // Allow tests or custom wrappers to redirect which binary on disk is inspected and replaced.
+    let target_exe = match env_with_fallback("T3CODE_JCODE_UPDATE_TARGET", "JCODE_UPDATE_TARGET") {
+        Some(p) => PathBuf::from(p),
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Cannot locate current executable: {err}");
+                return 1;
+            }
+        },
+    };
+    let install_method = detect_current_install_method(&target_exe);
+    let suggested_ver = opts.tag.as_ref().map(|_| remote_ver);
+
     if opts.check {
         println!("Source:       github releases ({REPO_SLUG})");
+        println!("Install:      {}", install_method.label());
         println!("Target:       {target}");
         println!("Installed:    v{installed_version}");
         println!("Latest:       {}", release.tag_name);
@@ -305,6 +701,16 @@ pub async fn run_update(args: &[String]) -> i32 {
         );
         println!("Asset:        {}", asset.name);
         println!("Download URL: {}", asset.browser_download_url);
+        if install_method.is_package_managed() {
+            let cmds = install_method.upgrade_commands(suggested_ver, opts.no_setup);
+            for (idx, cmd) in cmds.iter().enumerate() {
+                if idx == 0 {
+                    println!("Upgrade via:  {cmd}");
+                } else {
+                    println!("              {cmd}");
+                }
+            }
+        }
         return 0;
     }
 
@@ -316,6 +722,26 @@ pub async fn run_update(args: &[String]) -> i32 {
         return 0;
     }
 
+    // Refuse silently overwriting npm/Bun/pnpm/Yarn/Volta/mise/Cargo binaries unless `--self` is explicit.
+    if install_method.is_package_managed() && !opts.self_update {
+        let cmds = install_method.upgrade_commands(suggested_ver, opts.no_setup);
+        eprintln!(
+            "{BIN_NAME} is managed by {} (v{installed_version} -> {}).",
+            install_method.label(),
+            release.tag_name
+        );
+        eprintln!("Run your package manager to update:");
+        for cmd in cmds {
+            eprintln!("  {cmd}");
+        }
+        eprintln!(
+            "Or pass --self to overwrite {} directly from GitHub Releases.",
+            target_exe.display()
+        );
+        return 1;
+    }
+
+    // Download the selected archive (longer 120s timeout for slower links).
     println!("Downloading {} ({})...", asset.name, release.tag_name);
     let archive_bytes = match client
         .get(&asset.browser_download_url)
@@ -344,6 +770,7 @@ pub async fn run_update(args: &[String]) -> i32 {
         }
     };
 
+    // Verify SHA-256 against `<asset>.sha256` whenever the sidecar artifact is published.
     let sha_asset_name = format!("{}.sha256", asset.name);
     if let Some(sha_asset) = release.assets.iter().find(|a| a.name == sha_asset_name) {
         if let Ok(r) = client.get(&sha_asset.browser_download_url).send().await
@@ -362,6 +789,7 @@ pub async fn run_update(args: &[String]) -> i32 {
         }
     }
 
+    // Extract the binary bytes purely in memory using `zip` or `flate2` + `tar`.
     let exe_name = if cfg!(windows) {
         "t3code-jcode-acp.exe"
     } else {
@@ -380,17 +808,7 @@ pub async fn run_update(args: &[String]) -> i32 {
         }
     };
 
-    let target_exe = match env_with_fallback("T3CODE_JCODE_UPDATE_TARGET", "JCODE_UPDATE_TARGET") {
-        Some(p) => std::path::PathBuf::from(p),
-        None => match std::env::current_exe() {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("Cannot locate current executable: {err}");
-                return 1;
-            }
-        },
-    };
-
+    // Clean up any leftover `<exe>.old.*` backup files left by prior Windows self-replacements.
     if let Some(parent) = target_exe.parent()
         && let Some(fname) = target_exe.file_name().and_then(|s| s.to_str())
         && let Ok(entries) = fs::read_dir(parent)
@@ -404,11 +822,13 @@ pub async fn run_update(args: &[String]) -> i32 {
         }
     }
 
+    // Atomically write the new executable (`atomic_write_bytes` renames the running `.exe` aside on Windows).
     if let Err(err) = atomic_write_bytes(&target_exe, &new_bin, true) {
         eprintln!("Failed replacing binary {}: {err}", target_exe.display());
         return 1;
     }
 
+    // Re-run `install` using the newly replaced binary so `agy-shim`, settings, and caches stay in sync.
     if !opts.no_setup {
         let status = Command::new(&target_exe).args(["install"]).status();
         match status {

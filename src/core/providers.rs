@@ -1,27 +1,42 @@
+//! Builtin and live J-Code provider registry (`55+` providers), alias resolution
+//! (`moonshot` -> `moonshotai`), enabled/disabled filtering, display labels, and `/usage` heading matchers.
+
 use crate::core::config::AcpConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
+/// Metadata describing a single J-Code model provider and its canonical aliases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JcodeProviderInfo {
+    /// Canonical lowercase provider identifier (e.g. `"antigravity"`, `"moonshotai"`, `"openai"`).
     pub id: String,
+    /// Human-readable provider name returned by `jcode` or builtin metadata.
     pub display_name: String,
+    /// Authentication mechanism label (e.g. `"OAuth"`, `"API key"`, `"device code"`, `"CLI"`).
     #[serde(default)]
     pub auth_kind: String,
+    /// Alternative IDs, display strings, and shorthand aliases resolved to `id`.
     #[serde(default)]
     pub aliases: Vec<String>,
 }
 
+/// Multi-index lookup table built from seeded and live `jcode` provider metadata.
 #[derive(Debug, Clone)]
 pub struct ProviderRegistry {
+    /// Merged list of unique providers (order reflects `HashMap` collection, not display rank).
     pub providers: Vec<JcodeProviderInfo>,
+    /// Exact lowercase provider ID index (`"moonshotai"` -> info).
     pub by_id: HashMap<String, JcodeProviderInfo>,
+    /// Case-folded display name and raw lowercase alias index (`"moonshot ai"` -> info).
     pub by_display_name_lower: HashMap<String, JcodeProviderInfo>,
+    /// Punctuation-stripped alphanumeric index (`"moonshotai"`, `"zai"` -> info) for fuzzy matching.
     pub by_normalized_key: HashMap<String, JcodeProviderInfo>,
 }
 
+/// Default provider presentation order applied after user-configured `AcpConfig::provider_order`
+/// and before alphabetical fallback for any remaining providers.
 pub const DEFAULT_PROVIDER_ORDER: &[&str] = &[
     "antigravity",
     "openai",
@@ -38,6 +53,8 @@ pub const DEFAULT_PROVIDER_ORDER: &[&str] = &[
     "jcode",
 ];
 
+/// Returns the compact badge/tag short label for known provider IDs (e.g. `"AG"`, `"OR"`, `"HF"`),
+/// used in model picker labels and compact route suffixes. Returns `None` for unknown IDs.
 pub fn provider_short_label_builtin(id: &str) -> Option<&'static str> {
     match id {
         "antigravity" => Some("AG"),
@@ -84,10 +101,22 @@ pub fn provider_short_label_builtin(id: &str) -> Option<&'static str> {
         "conifer" => Some("Conifer"),
         "baseten" => Some("Baseten"),
         "scaleway" => Some("Scaleway"),
+        "302ai" => Some("302.AI"),
+        "cortecs" => Some("Cortecs"),
+        "comtegra" => Some("Comtegra"),
+        "fpt" => Some("FPT"),
+        "firmware" => Some("Firmware"),
+        "stackit" => Some("STACKIT"),
+        "belvedir" => Some("Belvedir"),
+        "orcarouter" => Some("OrcaRouter"),
+        "celeris" => Some("Celeris"),
+        "yolo-auto" => Some("Yolo-Auto"),
         _ => None,
     }
 }
 
+/// Returns the polished human-readable menu label for known provider IDs (e.g. `"GitHub Copilot"`,
+/// `"OpenCode Go"`, `"Anthropic"`), overriding raw CLI labels where cleaner wording is preferred.
 pub fn provider_menu_label_builtin(id: &str) -> Option<&'static str> {
     match id {
         "antigravity" => Some("Antigravity"),
@@ -131,12 +160,32 @@ pub fn provider_menu_label_builtin(id: &str) -> Option<&'static str> {
         "nvidia-nim" => Some("NVIDIA NIM"),
         "novita" => Some("Novita AI"),
         "nebius" => Some("Nebius"),
-        "venice" => Some("Venice"),
+        "venice" => Some("Venice AI"),
         "conifer" => Some("Conifer"),
+        "baseten" => Some("Baseten"),
+        "scaleway" => Some("Scaleway"),
+        "302ai" => Some("302.AI"),
+        "cortecs" => Some("Cortecs"),
+        "comtegra" => Some("Comtegra GPU Cloud"),
+        "fpt" => Some("FPT AI Marketplace"),
+        "firmware" => Some("Firmware"),
+        "stackit" => Some("STACKIT"),
+        "belvedir" => Some("Belvedir"),
+        "orcarouter" => Some("OrcaRouter"),
+        "celeris" => Some("Celeris"),
+        "yolo-auto" => Some("Yolo-Auto"),
         _ => None,
     }
 }
 
+// Ref: refs/jcode/crates/jcode-provider-metadata/src/catalog.rs (LOGIN_PROVIDERS, OPENAI_COMPAT_PROFILES)
+// Ref: refs/jcode/crates/jcode-provider-metadata/src/muse.rs (Meta Muse entries)
+// Ref: refs/jcode/src/cli/commands/report_info.rs (list_cli_providers)
+/// Returns the built-in baseline catalog of J-Code providers, display names, auth kinds, and aliases.
+///
+/// Used as the static seed so alias resolution (`"moonshot"` -> `"moonshotai"`, `"or"` -> `"openrouter"`,
+/// `"ag"` -> `"antigravity"`) and menu formatting work even when `jcode provider list` is unavailable
+/// or offline, while `build_provider_registry` layers live CLI updates on top.
 fn seed_providers() -> Vec<JcodeProviderInfo> {
     let entries: &[(&str, &str, &str, &[&str])] = &[
         (
@@ -152,8 +201,23 @@ fn seed_providers() -> Vec<JcodeProviderInfo> {
             &["anthropic/claude", "anthropic"],
         ),
         ("openai", "OpenAI", "OAuth", &["chatgpt", "gpt"]),
-        ("openai-api", "OpenAI API", "API key", &[]),
-        ("anthropic-api", "Anthropic API", "API key", &[]),
+        (
+            "openai-api",
+            "OpenAI API",
+            "API key",
+            &[
+                "openai-key",
+                "openai-apikey",
+                "openai-platform",
+                "platform-openai",
+            ],
+        ),
+        (
+            "anthropic-api",
+            "Anthropic API",
+            "API key",
+            &["claude-api", "anthropic-key", "claude-key"],
+        ),
         (
             "copilot",
             "Copilot",
@@ -176,9 +240,23 @@ fn seed_providers() -> Vec<JcodeProviderInfo> {
             "gemini",
             "Gemini",
             "OAuth",
-            &["gemini code assist (cloud)", "google gemini"],
+            &[
+                "gemini code assist (cloud)",
+                "google gemini",
+                "gemini-code-assist",
+            ],
         ),
-        ("gemini-api", "Gemini API", "API key", &[]),
+        (
+            "gemini-api",
+            "Gemini API",
+            "API key",
+            &[
+                "gemini-key",
+                "gemini-apikey",
+                "google-ai-studio",
+                "ai-studio",
+            ],
+        ),
         ("openrouter", "OpenRouter", "API key", &["or"]),
         (
             "zai",
@@ -190,17 +268,32 @@ fn seed_providers() -> Vec<JcodeProviderInfo> {
             "kimi",
             "Kimi Code",
             "API key",
-            &["kimi-code", "kimi-coding", "moonshot"],
+            &["kimi-code", "kimi-coding"],
         ),
         ("deepseek", "DeepSeek", "API key", &[]),
         ("xai", "xAI", "API key", &["x.ai", "x-ai", "grok"]),
         ("grok-build", "Grok Build", "CLI", &[]),
         ("mistral", "Mistral", "API key", &["mistralai"]),
         ("groq", "Groq", "API key", &[]),
-        ("minimax", "MiniMax", "API key", &[]),
-        ("xiaomi-mimo", "Xiaomi MiMo", "API key", &["mimo"]),
-        ("meta-muse", "Meta Muse", "API key", &["muse"]),
-        ("muse-subscription", "Muse Subscription", "device code", &[]),
+        ("minimax", "MiniMax", "API key", &["minimaxi", "minimax-ai"]),
+        (
+            "xiaomi-mimo",
+            "Xiaomi MiMo",
+            "API key",
+            &["mimo", "xiaomi", "xiaomi-mimo-api"],
+        ),
+        (
+            "meta-muse",
+            "Meta Model API",
+            "API key",
+            &["muse", "meta", "muse-spark", "meta-model-api", "meta-ai"],
+        ),
+        (
+            "muse-subscription",
+            "Muse subscription (experimental)",
+            "device code",
+            &["muse-sub"],
+        ),
         (
             "alibaba-coding-plan",
             "Alibaba Cloud Coding Plan",
@@ -219,7 +312,7 @@ fn seed_providers() -> Vec<JcodeProviderInfo> {
             "openai-compatible",
             "OpenAI-compatible",
             "API key",
-            &["custom", "compat"],
+            &["openai_compatible", "custom", "compat"],
         ),
         (
             "azure",
@@ -227,9 +320,19 @@ fn seed_providers() -> Vec<JcodeProviderInfo> {
             "API key / CLI",
             &["aoai", "azure-openai"],
         ),
-        ("bedrock", "Amazon Bedrock", "AWS", &["aws-bedrock"]),
+        (
+            "bedrock",
+            "AWS Bedrock",
+            "AWS",
+            &["aws-bedrock", "aws bedrock", "amazon bedrock"],
+        ),
         ("cursor", "Cursor", "CLI", &[]),
-        ("fireworks", "Fireworks AI", "API key", &["fireworks-ai"]),
+        (
+            "fireworks",
+            "Fireworks",
+            "API key",
+            &["fireworks-ai", "fireworks.ai"],
+        ),
         (
             "togetherai",
             "Together AI",
@@ -246,12 +349,54 @@ fn seed_providers() -> Vec<JcodeProviderInfo> {
             "API key",
             &["hugging-face", "hf"],
         ),
-        ("moonshotai", "Moonshot AI", "API key", &["moonshot-ai"]),
-        ("nvidia-nim", "NVIDIA NIM", "API key", &["nim"]),
-        ("novita", "Novita AI", "API key", &["novita-ai"]),
-        ("nebius", "Nebius", "API key", &[]),
-        ("venice", "Venice", "API key", &[]),
+        (
+            "moonshotai",
+            "Moonshot AI",
+            "API key",
+            &["moonshot-ai", "moonshot"],
+        ),
+        ("nvidia-nim", "NVIDIA NIM", "API key", &["nim", "nvidia"]),
+        (
+            "novita",
+            "Novita AI",
+            "API key",
+            &["novita-ai", "novita.ai"],
+        ),
+        (
+            "nebius",
+            "Nebius Token Factory",
+            "API key",
+            &["nebius token factory"],
+        ),
+        (
+            "venice",
+            "Venice AI",
+            "API key",
+            &["venice-ai", "veniceai", "venice.ai"],
+        ),
         ("conifer", "Conifer", "API key", &["conifer-api"]),
+        ("302ai", "302.AI", "API key", &["302.ai", "302-ai"]),
+        ("baseten", "Baseten", "API key", &[]),
+        ("scaleway", "Scaleway", "API key", &[]),
+        ("cortecs", "Cortecs", "API key", &[]),
+        (
+            "comtegra",
+            "Comtegra GPU Cloud",
+            "API key",
+            &["comtegra-gpu-cloud"],
+        ),
+        ("fpt", "FPT AI Marketplace", "API key", &["fpt-ai"]),
+        ("firmware", "Firmware", "API key", &[]),
+        ("stackit", "STACKIT", "API key", &[]),
+        ("belvedir", "Belvedir", "API key", &[]),
+        ("orcarouter", "OrcaRouter", "API key", &["orca-router"]),
+        (
+            "celeris",
+            "Celeris",
+            "API key",
+            &["celeris-ai", "celeris1", "celeris-1"],
+        ),
+        ("yolo-auto", "Yolo-Auto", "API key", &[]),
     ];
     entries
         .iter()
@@ -264,6 +409,8 @@ fn seed_providers() -> Vec<JcodeProviderInfo> {
         .collect()
 }
 
+/// Strips non-alphanumeric characters and ASCII-lowercases `text` for punctuation-insensitive
+/// provider alias matching (for example `"Z.AI"` and `"z-ai"` both normalize to `"zai"`).
 fn normalize_provider_key(text: &str) -> String {
     text.to_ascii_lowercase()
         .chars()
@@ -271,19 +418,30 @@ fn normalize_provider_key(text: &str) -> String {
         .collect()
 }
 
+/// Top-level JSON envelope emitted by `jcode provider list --json --no-update`.
 #[derive(Deserialize)]
 struct LiveProviderListPayload {
+    /// Array of discovered provider entries (`None` when omitted by older CLI versions).
     providers: Option<Vec<LiveProviderEntry>>,
 }
 
+/// Single entry inside `jcode provider list --json --no-update` output.
 #[derive(Deserialize)]
 struct LiveProviderEntry {
+    /// Canonical provider ID reported by `jcode`.
     id: Option<String>,
+    /// Display name reported by `jcode`.
     display_name: Option<String>,
+    /// Auth mechanism string reported by `jcode`.
     auth_kind: Option<String>,
+    /// Raw JSON alias values (non-string values are ignored defensively).
     aliases: Option<Vec<serde_json::Value>>,
 }
 
+/// Executes `jcode provider list --json --no-update` with `env_pairs` and parses valid provider rows.
+///
+/// Drops empty IDs and the meta-entry `"auto"` (which represents J-Code's auto-routing mode rather
+/// than a concrete provider). Returns an empty `Vec` if `jcode` fails or returns malformed JSON.
 pub fn load_jcode_providers(
     jcode_bin: &str,
     env_pairs: &[(String, String)],
@@ -347,12 +505,20 @@ pub fn load_jcode_providers(
     list
 }
 
+/// Builds a `ProviderRegistry` by seeding built-in providers and merging `live_providers` on top.
+///
+/// For matching provider IDs, seeded and live aliases are unioned (deduplicated while preserving
+/// seeded display name as an alias), and live `display_name` / `auth_kind` replace empty or stale
+/// seed values. Populates `by_id`, `by_display_name_lower`, and `by_normalized_key` lookup maps;
+/// seed aliases win key collisions via `or_insert_with` so newly added aliases do not hijack existing IDs.
 pub fn build_provider_registry(live_providers: &[JcodeProviderInfo]) -> ProviderRegistry {
     let mut merged: HashMap<String, JcodeProviderInfo> = HashMap::new();
     for seed in seed_providers() {
         merged.insert(seed.id.clone(), seed);
     }
 
+    // Merge live CLI providers into the static seed map, preserving seeded aliases and
+    // adding the previous display name as an alias when a live entry renames it.
     for live in live_providers {
         let id = live.id.trim().to_ascii_lowercase();
         if id.is_empty() || id == "auto" {
@@ -440,6 +606,11 @@ pub fn build_provider_registry(live_providers: &[JcodeProviderInfo]) -> Provider
     }
 }
 
+/// Canonicalizes raw provider names or aliases to a lowercase provider ID (`"moonshot"` -> `"moonshotai"`).
+///
+/// Lookup precedence: exact `by_id`, exact lowercase `by_display_name_lower` (including aliases),
+/// punctuation-stripped `by_normalized_key`, and finally a hyphenated ASCII slug fallback for
+/// unrecognized custom providers. Empty/whitespace input returns `""`.
 pub fn resolve_provider_id(provider_name: &str, registry: &ProviderRegistry) -> String {
     let trimmed = provider_name.trim();
     if trimmed.is_empty() {
@@ -459,6 +630,7 @@ pub fn resolve_provider_id(provider_name: &str, registry: &ProviderRegistry) -> 
         return info.id.clone();
     }
 
+    // Fallback: collapse runs of non-alphanumeric characters into single '-' hyphens for unknown providers.
     let mut slug = String::with_capacity(lower.len());
     let mut last_dash = true;
     for ch in lower.chars() {
@@ -476,6 +648,8 @@ pub fn resolve_provider_id(provider_name: &str, registry: &ProviderRegistry) -> 
     slug
 }
 
+/// Returns the compact display label for `provider_id` (`provider_short_label_builtin`), falling back
+/// to `fallback_display_name` (if non-empty) or the raw `provider_id`.
 pub fn get_provider_short_label(provider_id: &str, fallback_display_name: Option<&str>) -> String {
     let id = provider_id.trim().to_ascii_lowercase();
     if let Some(label) = provider_short_label_builtin(&id) {
@@ -490,6 +664,8 @@ pub fn get_provider_short_label(provider_id: &str, fallback_display_name: Option
     provider_id.to_string()
 }
 
+/// Returns the menu display label for `provider_id`, checking `provider_menu_label_builtin`,
+/// `registry.by_id` display name, `fallback_display_name`, and finally raw `provider_id`.
 pub fn get_provider_menu_label(
     provider_id: &str,
     registry: Option<&ProviderRegistry>,
@@ -516,6 +692,12 @@ pub fn get_provider_menu_label(
     provider_id.to_string()
 }
 
+/// Applies `enabled_providers` (allowlist) then `disabled_providers`, and sorts by user order -> `DEFAULT_PROVIDER_ORDER` -> alpha.
+///
+/// Input IDs are trimmed, lowercased, and deduplicated before filtering. If `enabled_providers`
+/// is empty, all non-disabled providers remain eligible. User-specified `provider_order` entries
+/// receive lower rank indices ahead of `DEFAULT_PROVIDER_ORDER`, with `or_insert` ensuring custom
+/// positions take precedence when an ID appears in both lists.
 pub fn filter_and_order_providers(provider_ids: &[String], config: &AcpConfig) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut unique = Vec::new();
@@ -550,6 +732,7 @@ pub fn filter_and_order_providers(provider_ids: &[String], config: &AcpConfig) -
         })
         .collect();
 
+    // User `provider_order` precedes `DEFAULT_PROVIDER_ORDER`; first occurrence wins via `or_insert`.
     let mut order_rank = HashMap::new();
     for (idx, id) in config
         .provider_order
@@ -570,6 +753,11 @@ pub fn filter_and_order_providers(provider_ids: &[String], config: &AcpConfig) -
     filtered
 }
 
+/// Resolves the target provider argument passed to `/usage <provider>`.
+///
+/// Handles empty input (defaults to `current_provider_id`), `"all"` / `"--all"` -> `"all"`,
+/// and the `"oc"` shorthand -> `"opencode-go"`, delegating other values to `resolve_provider_id`
+/// with fallback to `current_provider_id` if resolution yields an empty string.
 pub fn resolve_usage_target_provider(
     arg: &str,
     current_provider_id: &str,
@@ -593,6 +781,11 @@ pub fn resolve_usage_target_provider(
     }
 }
 
+/// Returns `true` when a `jcode usage` section heading belongs to `target_provider_id`.
+///
+/// Matches against the raw target ID, hyphen-to-space variant, and registered display name /
+/// aliases (requiring length `>= 3` for substring checks so short aliases like `"ag"` or `"or"`
+/// do not falsely match unrelated words), falling back to normalized alphanumeric containment.
 pub fn matches_usage_heading(
     heading_title: &str,
     target_provider_id: &str,
@@ -624,6 +817,8 @@ pub fn matches_usage_heading(
         if title_lower == cand {
             return true;
         }
+        // Guard substring matching to >= 3 chars so 2-letter aliases ("ag", "or", "hf")
+        // cannot match substrings inside unrelated provider headings.
         if cand.len() >= 3 && title_lower.contains(&cand) {
             return true;
         }

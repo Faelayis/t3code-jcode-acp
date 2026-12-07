@@ -1,3 +1,22 @@
+//! Antigravity account discovery and active profile resolution across T3 Code and J-Code.
+//!
+//! Directory layout and precedence:
+//! - T3 Code profiles live under `<t3_dir>/userdata/providers/antigravity/<sha256(instanceId)>/antigravity-acp/`.
+//! - Metadata is aggregated from the built-in `"antigravity"` instance, `userdata/settings.json`,
+//!   and `caches/*.json` status files.
+//! - Token expiries given in epoch seconds (`< 1e12`) are normalized to milliseconds.
+//! - Native J-Code fallback reads `~/.gemini/antigravity-cli/antigravity-oauth-token` and
+//!   `~/.jcode/antigravity_oauth.json` (`acp-auth-*` and `acp-model-options-*` caches respected).
+//! - Active account resolution checks env overrides, per-thread state files, forced `jcode` mode,
+//!   global `~/.jcode/ag-active.json`, and OAuth email matching in descending order.
+
+// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (resolveAntigravityInstanceDirectories)
+// Ref: refs/t3code/apps/server/src/provider/providerStatusCache.ts (caches/<instanceId>.json)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
+// Ref: refs/t3code/packages/contracts/src/providerUsageLimits.ts (ServerProviderUsageLimits, ServerProviderUsageWindow)
+// Ref: refs/jcode/crates/jcode-base/src/auth/antigravity.rs (AntigravityTokens)
+
 use crate::core::config::AccountSource;
 use crate::core::paths::{
     AppPaths, atomic_write_json_pretty, env_with_fallback, sha256_hex, unix_millis_now,
@@ -7,34 +26,77 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Single quota window reported for an Antigravity provider instance.
+///
+/// Mirrors T3 Code's `ServerProviderUsageWindow` contract (camelCase JSON) and
+/// carries normalized percentage and reset timing used by `switch-ag`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityUsageWindow {
+    /// Stable bucket identifier from `agy` (for example, `"gemini-5h"` or `"3p-weekly"`).
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Normalized window category (`"session"`, `"weekly"`, `"monthly"`, or `"other"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Human-readable display label (such as `"Gemini · 5-hour"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Consumed quota percentage in the inclusive range `0.0..=100.0`.
     pub used_percent: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional RFC 3339 UTC timestamp indicating when the quota window resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
+    /// Window length in minutes (for example, `300` for 5h or `10_080` for weekly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_duration_mins: Option<u64>,
 }
 
+/// Reason payload attached when Antigravity quota limits could not be fetched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitsUnavailable {
+    /// Machine-readable reason code from T3 Code's provider status cache.
+    pub reason: String,
+    /// Optional human-readable explanation surfaced in `switch-ag` status output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Aggregated Antigravity quota limits snapshot for a provider instance.
+///
+/// Loaded either from T3 Code's `caches/*.json` status cache or produced live
+/// by `parse_agy_usage_json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityUsageLimits {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// RFC 3339 timestamp of when this snapshot was collected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `Some(true)` when obtained directly from a live `agy usage --json` invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
+    /// Indicates T3 Code needs user consent or scope access to query usage limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_usage_access: Option<bool>,
+    /// Diagnostic details when limit windows are unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<UsageLimitsUnavailable>,
+    /// Quota buckets belonging to this account, ordered by model family and cadence.
+    #[serde(default)]
     pub windows: Vec<AntigravityUsageWindow>,
 }
 
+/// Credential backing mode for an Antigravity account option.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountMode {
+    /// Account managed by T3 Code under `<t3_dir>/userdata/providers/antigravity/<hash>/`.
     T3,
+    /// Native J-Code or standalone `agy` CLI account without `GEMINI_HOME` redirection.
     Jcode,
 }
 
 impl AccountMode {
+    /// Returns the lowercase wire identifier (`"t3"` or `"jcode"`) persisted in state files.
     pub fn as_str(&self) -> &'static str {
         match self {
             AccountMode::T3 => "t3",
@@ -43,44 +105,75 @@ impl AccountMode {
     }
 }
 
+/// Selectable Antigravity account descriptor shared across ACP `configOptions`,
+/// `agy-shim` profile resolution, `doctor`, and `switch-ag`.
 #[derive(Debug, Clone)]
 pub struct AntigravityAccountOption {
+    /// ACP config option value (`"t3:<hash>"` for T3 profiles or `"jcode"` for native mode).
     pub value: String,
+    /// Whether this option uses an isolated T3 profile directory or native J-Code credentials.
     pub mode: AccountMode,
+    /// Primary display name presented in ACP `configOptions` selectors.
     pub name: String,
+    /// Secondary descriptive subtitle (`"<email> · T3 Code"` or `"<email> · J-Code / agy"`).
     pub description: String,
+    /// Short lowercase identifier derived from `(alias)` in `displayName` or the email local part.
     pub alias: String,
+    /// Full human-readable label (T3 `displayName`, email fallback, or `"J-Code Native (...)"`).
     pub label: String,
+    /// Google account email associated with the OAuth token (may be empty for a native placeholder).
     pub email: String,
+    /// SHA-256 hex digest of `instance_id` for T3 profiles; empty string in `Jcode` mode.
     pub hash: String,
+    /// T3 provider instance ID (e.g. `"antigravity"`), hash fallback, or `"jcode-native"`.
     pub instance_id: String,
+    /// Filesystem path to the backing OAuth token JSON file (`antigravity-oauth-token` or `antigravity_oauth.json`).
     pub token_path: PathBuf,
+    /// Access token expiration timestamp normalized to Unix epoch milliseconds (`0` for placeholder).
     pub expires_at: u64,
+    /// Google Cloud / Code Assist project ID (defaults to `"aicode-consumers"` when omitted).
     pub project_id: String,
+    /// OAuth bearer access token read from the profile's token file.
     pub access_token: String,
+    /// OAuth refresh token read from the profile's token file.
     pub refresh_token: String,
 }
 
+/// Persisted selection state for the active Antigravity account.
+///
+/// Stored globally in `~/.jcode/ag-active.json` and per-thread in the proxy's
+/// `T3CODE_JCODE_AG_STATE_PATH` file so `proxy` and `agy-shim` stay synchronized.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveAccountState {
+    /// Selection mode string (`"t3"` or `"jcode"`).
     pub mode: String,
+    /// Target T3 profile hash (`sha256(instanceId)`); empty when `mode == "jcode"`.
     pub hash: String,
+    /// Short human-friendly account alias (`"jcode"`, `"unknown"`, `"none"`, or derived alias).
     pub alias: String,
+    /// Associated account email address used as secondary identity when hashes differ.
     pub email: String,
+    /// Optional Unix epoch milliseconds timestamp recording when this state was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
 }
 
 impl ActiveAccountState {
+    /// Returns `true` when this state selects native J-Code mode (`mode == "jcode"`).
     pub fn is_jcode(&self) -> bool {
         self.mode == "jcode"
     }
 
+    /// Returns `true` if this state identifies a concrete account (native `jcode` mode, non-empty `hash`, or non-empty `email`).
     pub fn has_identity(&self) -> bool {
         self.is_jcode() || !self.hash.is_empty() || !self.email.is_empty()
     }
 
+    /// Compares two active states by mode first, then T3 `hash`, then case-insensitive `email`.
+    ///
+    /// Used by the ACP proxy to decide whether switching accounts requires restarting
+    /// the Antigravity runtime for the current session.
     pub fn is_same(&self, other: &Self) -> bool {
         let a_jcode = self.is_jcode();
         let b_jcode = other.is_jcode();
@@ -100,14 +193,24 @@ impl ActiveAccountState {
     }
 }
 
+/// Cached T3 Code metadata for a single Antigravity provider instance, keyed by `sha256(instance_id)`.
 #[derive(Debug, Clone)]
 pub struct T3AntigravityCacheMeta {
+    /// Provider instance ID configured in T3 Code (such as `"antigravity"` or a custom instance ID).
     pub instance_id: String,
+    /// User-facing label from `settings.json` or `caches/*.json` (falls back to `instance_id`).
     pub display_name: String,
+    /// Optional cached quota usage snapshot from `caches/<instanceId>.json`.
     pub usage_limits: Option<AntigravityUsageLimits>,
 }
 
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (learnedModelOptionsCachePath)
+/// Computes T3 Code's learned model-options cache file path for `instance_id`.
+///
+/// Matches T3 Code's `learnedModelOptionsCachePath` by hashing the JSON-serialized
+/// `instance_id` string (including surrounding quotes) with SHA-256 under `<t3_dir>/caches/`.
 pub fn get_t3_acp_model_options_cache_path(t3_dir: &Path, instance_id: &str) -> PathBuf {
+    // T3 Code hashes `JSON.stringify(instanceId)`, not the bare string bytes.
     let serialized =
         serde_json::to_string(instance_id).unwrap_or_else(|_| format!("\"{instance_id}\""));
     let hash = sha256_hex(serialized.as_bytes());
@@ -116,6 +219,22 @@ pub fn get_t3_acp_model_options_cache_path(t3_dir: &Path, instance_id: &str) -> 
         .join(format!("acp-model-options-{hash}.json"))
 }
 
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (authCachePath)
+/// Computes T3 Code's ACP authentication cache file path for `instance_id`.
+///
+/// Mirrors `authCachePath` by hashing the JSON-serialized `instance_id` under
+/// `<t3_dir>/caches/acp-auth-<hash>.json`, allowing `setup` and `clear` to purge stale auth state.
+pub fn get_t3_acp_auth_cache_path(t3_dir: &Path, instance_id: &str) -> PathBuf {
+    let serialized =
+        serde_json::to_string(instance_id).unwrap_or_else(|_| format!("\"{instance_id}\""));
+    let hash = sha256_hex(serialized.as_bytes());
+    t3_dir.join("caches").join(format!("acp-auth-{hash}.json"))
+}
+
+/// Performs case-insensitive natural sorting between two strings (`"ag-2"` before `"ag-10"`).
+///
+/// Compares contiguous ASCII digit runs numerically (breaking numeric ties by digit
+/// length so `"01"` vs `"1"` remains deterministic) and compares non-digit bytes ASCII-lowercased.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ia = a.as_bytes();
     let mut ib = b.as_bytes();
@@ -157,32 +276,63 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     ia.len().cmp(&ib.len())
 }
 
+/// Partial projection of `<t3_dir>/userdata/settings.json` for reading custom `providerInstances`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct T3SettingsPartial {
+    /// Map from provider instance ID to its driver and optional display name.
     provider_instances: Option<HashMap<String, T3InstancePartial>>,
 }
 
+/// Partial per-instance configuration entry within T3 Code's `settings.json`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct T3InstancePartial {
+    /// Provider driver identifier; only `"antigravity"` entries are collected here.
     driver: Option<String>,
+    /// Optional user-configured display label for the instance.
     display_name: Option<String>,
 }
 
+/// Partial schema for T3 Code provider status cache files under `<t3_dir>/caches/*.json`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct T3AgCacheFile {
+    /// Provider driver identifier; non-`"antigravity"` cache files are ignored.
     driver: Option<String>,
+    /// Primary `instanceId` field written by newer T3 Code status caches.
     instance_id: Option<String>,
+    /// Legacy/alternate `providerInstanceId` field used if `instanceId` is absent.
     provider_instance_id: Option<String>,
+    /// Optional cached display name for the provider instance.
     display_name: Option<String>,
+    /// Cached quota usage windows and timestamp from T3 Code's background probe.
     usage_limits: Option<AntigravityUsageLimits>,
 }
 
+/// Aggregates T3 Code Antigravity instance metadata keyed by `sha256(instance_id)`.
+///
+/// Merges three sources in order:
+/// 1. The built-in default `"antigravity"` instance (`display_name = "Antigravity"`).
+/// 2. `<t3_dir>/userdata/settings.json` entries whose `driver == "antigravity"`.
+/// 3. `<t3_dir>/caches/*.json` status files (skipping `jcode.json`, `acp-auth-*`, and
+///    `acp-model-options-*`), preserving prior `display_name` or `usage_limits` when a cache
+///    file omits them.
 pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3AntigravityCacheMeta> {
     let mut by_hash: HashMap<String, T3AntigravityCacheMeta> = HashMap::new();
 
+    // Ref: refs/t3code/packages/contracts/src/providerInstance.ts + ProviderInstanceRegistryHydration.ts
+    // Built-in default "antigravity" instance exists even before settings.json or caches/antigravity.json is written.
+    by_hash.insert(
+        sha256_hex(b"antigravity"),
+        T3AntigravityCacheMeta {
+            instance_id: "antigravity".to_string(),
+            display_name: "Antigravity".to_string(),
+            usage_limits: None,
+        },
+    );
+
+    // Layer 2: User-configured Antigravity instances in T3 Code's userdata/settings.json.
     let settings_path = t3_dir.join("userdata").join("settings.json");
     if let Ok(content) = fs::read_to_string(&settings_path)
         && let Ok(parsed) = serde_json::from_str::<T3SettingsPartial>(&content)
@@ -192,6 +342,7 @@ pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3Antigr
             if cfg.driver.as_deref() != Some("antigravity") {
                 continue;
             }
+            // T3 profile directory names under userdata/providers/antigravity/ use raw SHA-256 of instanceId.
             let hash = sha256_hex(instance_id.as_bytes());
             let display_name = cfg
                 .display_name
@@ -211,11 +362,17 @@ pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3Antigr
         }
     }
 
+    // Layer 3: Per-instance status caches in caches/*.json carrying display names and cached usageLimits.
     let caches_dir = t3_dir.join("caches");
     if let Ok(entries) = fs::read_dir(&caches_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("antigravity") || !name.ends_with(".json") {
+            // Custom Antigravity instances can have any valid instanceId (not only `antigravity*`).
+            if !name.ends_with(".json")
+                || name == "jcode.json"
+                || name.starts_with("acp-auth-")
+                || name.starts_with("acp-model-options-")
+            {
                 continue;
             }
             let Ok(content) = fs::read_to_string(entry.path()) else {
@@ -227,6 +384,7 @@ pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3Antigr
             if data.driver.as_deref() != Some("antigravity") {
                 continue;
             }
+            // Resolve instanceId from explicit cache fields first, falling back to the `<id>.json` stem.
             let instance_id = data
                 .instance_id
                 .as_deref()
@@ -265,6 +423,12 @@ pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3Antigr
     by_hash
 }
 
+/// Derives a short CLI-friendly account alias from `display_name` or `email`.
+///
+/// If `display_name` contains a parenthesized suffix such as `"Antigravity (work)"`,
+/// extracts and normalizes that parenthesized segment (replacing non-alphanumeric
+/// runs with single `'-'`). Otherwise falls back to the lowercased `email` local part,
+/// or `"account"` when `email` has no local part.
 pub fn derive_alias(display_name: Option<&str>, email: &str) -> String {
     if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty())
         && let Some(open) = dn.find('(')
@@ -301,21 +465,33 @@ pub fn derive_alias(display_name: Option<&str>, email: &str) -> String {
     }
 }
 
+/// Normalizes an OAuth token payload's expiration into Unix epoch milliseconds.
+///
+/// Inspects `expiry` then `expiry_timestamp`:
+/// - RFC 3339 strings are parsed and converted to epoch milliseconds.
+/// - Numeric timestamps below `1_000_000_000_000` (`1e12`) are treated as epoch seconds
+///   and scaled by `1000`; larger values are kept as epoch milliseconds.
+/// - If neither field produces a valid timestamp, adds `expires_in` seconds (defaulting
+///   to `3600` seconds) to the current UTC clock in milliseconds.
 fn parse_expiry_ms(tok: &serde_json::Value) -> u64 {
-    if let Some(exp) = tok.get("expiry") {
+    if let Some(exp) = tok.get("expiry").or_else(|| tok.get("expiry_timestamp")) {
         if let Some(s) = exp.as_str()
             && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
         {
             return dt.timestamp_millis().max(0) as u64;
         }
-        if let Some(n) = exp.as_u64() {
-            return n;
-        }
-        if let Some(n) = exp.as_f64()
-            && n.is_finite()
-            && n >= 0.0
-        {
-            return n as u64;
+        let raw_num = exp
+            .as_u64()
+            .map(|n| n as f64)
+            .or_else(|| exp.as_f64().filter(|n| n.is_finite() && *n >= 0.0));
+        if let Some(n) = raw_num {
+            // Threshold 1e12 distinguishes Unix epoch seconds (~1.7e9) from epoch milliseconds (~1.7e12).
+            let ms = if n < 1_000_000_000_000.0 {
+                n * 1000.0
+            } else {
+                n
+            };
+            return ms as u64;
         }
     }
     let expires_in = tok
@@ -326,18 +502,30 @@ fn parse_expiry_ms(tok: &serde_json::Value) -> u64 {
     unix_millis_now().saturating_add((expires_in * 1000.0) as u64)
 }
 
+/// Deserialized representation of `antigravity-oauth-token` written by `agy` / T3 Code.
 #[derive(Deserialize)]
 struct AgOauthTokenFile {
+    /// Authenticated Google account email embedded alongside the token payload.
     id_token_email: Option<String>,
+    /// Nested OAuth token JSON object containing `access_token`, `refresh_token`, and expiry fields.
     token: Option<serde_json::Value>,
 }
 
+/// Deserialized representation of `antigravity-acp/acp_token.json` inside a T3 profile.
 #[derive(Deserialize)]
 struct AcpTokenFile {
+    /// Optional Code Assist project ID override; defaults to `"aicode-consumers"` when missing.
     project_id: Option<String>,
 }
 
+/// Scans T3 Code's hashed profile directories and attaches cached display names and token expiries.
+///
+/// Walks `<t3_dir>/userdata/providers/antigravity/<hash>/antigravity-acp/antigravity-oauth-token`,
+/// skips profiles without a valid non-empty `id_token_email`, reads optional `acp_token.json`
+/// for `project_id`, enriches labels/aliases from [`load_t3_antigravity_cache_meta`], and
+/// sorts the resulting accounts naturally by `instance_id`.
 pub fn discover_t3_antigravity_accounts(t3_dir: &Path) -> Vec<AntigravityAccountOption> {
+    // T3 Code stores isolated agy homes at userdata/providers/antigravity/<sha256(instanceId)>/antigravity-acp/.
     let ag_dir = t3_dir
         .join("userdata")
         .join("providers")
@@ -385,6 +573,7 @@ pub fn discover_t3_antigravity_accounts(t3_dir: &Path) -> Vec<AntigravityAccount
             .unwrap_or("")
             .to_string();
 
+        // Read optional acp_token.json beside antigravity-oauth-token for project_id override.
         let mut project_id = "aicode-consumers".to_string();
         let acp_token_path = entry.path().join("antigravity-acp").join("acp_token.json");
         if let Ok(acp_raw) = fs::read_to_string(acp_token_path)
@@ -430,29 +619,49 @@ pub fn discover_t3_antigravity_accounts(t3_dir: &Path) -> Vec<AntigravityAccount
     accounts
 }
 
+/// Normalized native Antigravity credential metadata extracted from standalone `agy` or J-Code files.
 struct NativeTokenInfo {
+    /// Authenticated Google account email address.
     email: String,
+    /// Source file path from which the token was read.
     token_path: PathBuf,
+    /// OAuth access token string.
     access_token: String,
+    /// OAuth refresh token string.
     refresh_token: String,
+    /// Normalized expiration timestamp in Unix epoch milliseconds.
     expires_at: u64,
+    /// Code Assist project ID (`"aicode-consumers"` if unspecified).
     project_id: String,
+    /// `true` when loaded from `~/.gemini/antigravity-cli/antigravity-oauth-token` rather than `antigravity_oauth.json`.
     from_standalone_agy: bool,
 }
 
+/// Deserialized representation of J-Code's `<jcode_dir>/antigravity_oauth.json`.
 #[derive(Deserialize)]
 struct JcodeNativeOauthFile {
+    /// Account email written by J-Code or synchronized by `switch-ag`.
     email: Option<String>,
+    /// OAuth access token.
     access_token: Option<String>,
+    /// OAuth refresh token.
     refresh_token: Option<String>,
+    /// Pre-normalized expiration timestamp in Unix epoch milliseconds.
     expires_at: Option<u64>,
+    /// Optional Code Assist project ID.
     project_id: Option<String>,
 }
 
+/// Reads native Antigravity credentials from standalone `agy` first, then `<jcode_dir>/antigravity_oauth.json`.
+///
+/// Checks `<home_dir>/.gemini/antigravity-cli/antigravity-oauth-token` before falling back
+/// to `<jcode_dir>/antigravity_oauth.json`, requiring a non-empty email in either file.
 fn read_native_antigravity_token_info(
     home_dir: &Path,
     jcode_dir: &Path,
 ) -> Option<NativeTokenInfo> {
+    // Prefer standalone `agy` CLI credentials over `~/.jcode/antigravity_oauth.json` because
+    // `switch-ag` also writes synced T3 tokens into `antigravity_oauth.json`.
     let standalone_path = home_dir
         .join(".gemini")
         .join("antigravity-cli")
@@ -522,6 +731,13 @@ fn read_native_antigravity_token_info(
     None
 }
 
+/// Discovers the native J-Code / standalone `agy` account option (`value = "jcode"`).
+///
+/// Deduplicates mirrored credentials: when the token comes from `antigravity_oauth.json`
+/// (`!info.from_standalone_agy`), matches an existing entry in `t3_accounts` by email, and
+/// `include_placeholder` is `false`, returns `None` so T3-synced tokens do not appear twice.
+/// When no native token exists and `include_placeholder` is `true`, returns an empty
+/// placeholder option allowing `jcode` mode to remain selectable.
 pub fn discover_native_jcode_antigravity_account(
     home_dir: &Path,
     jcode_dir: &Path,
@@ -532,6 +748,7 @@ pub fn discover_native_jcode_antigravity_account(
         let matches_t3 = t3_accounts
             .iter()
             .any(|acc| !acc.email.is_empty() && acc.email.eq_ignore_ascii_case(&info.email));
+        // Avoid duplicating a T3 account that was merely mirrored into `antigravity_oauth.json`.
         if !include_placeholder && !info.from_standalone_agy && matches_t3 {
             return None;
         }
@@ -585,6 +802,12 @@ pub fn discover_native_jcode_antigravity_account(
     })
 }
 
+/// Lists all selectable Antigravity account options permitted by `source`.
+///
+/// - `AccountSource::Jcode`: returns only the native `jcode` option (always including a placeholder).
+/// - `AccountSource::T3`: returns only discovered T3 Code profiles.
+/// - `AccountSource::Auto`: returns discovered T3 Code profiles followed by the native `jcode`
+///   option when distinct (or as a placeholder if no T3 Code profiles exist).
 pub fn list_selectable_antigravity_accounts(
     source: AccountSource,
     paths: &AppPaths,
@@ -617,16 +840,27 @@ pub fn list_selectable_antigravity_accounts(
     t3_accounts
 }
 
+/// Lenient deserialization target for persisted `ActiveAccountState` JSON files.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAccountState {
+    /// Optional mode string (`"jcode"` or `"t3"`).
     mode: Option<String>,
+    /// Optional T3 profile SHA-256 hash.
     hash: Option<String>,
+    /// Optional human-readable account alias.
     alias: Option<String>,
+    /// Optional Google account email address.
     email: Option<String>,
+    /// Optional Unix epoch milliseconds timestamp of the last update.
     updated_at: Option<u64>,
 }
 
+/// Reads and normalizes an [`ActiveAccountState`] JSON file (`ag-active.json` or per-thread state).
+///
+/// Returns `None` if the file is missing/unparseable or if `mode` resolves to `"t3"` with
+/// both `hash` and `email` empty. Missing or blank `alias` values are backfilled from the
+/// email local part or the resolved mode string.
 pub fn read_account_state_file(file_path: &Path) -> Option<ActiveAccountState> {
     let content = fs::read_to_string(file_path).ok()?;
     let raw: RawAccountState = serde_json::from_str(&content).ok()?;
@@ -648,6 +882,7 @@ pub fn read_account_state_file(file_path: &Path) -> Option<ActiveAccountState> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // Reject T3 state records that identify neither a profile hash nor an account email.
     if mode == "t3" && hash.is_empty() && email.is_empty() {
         return None;
     }
@@ -672,6 +907,10 @@ pub fn read_account_state_file(file_path: &Path) -> Option<ActiveAccountState> {
     })
 }
 
+/// Atomically writes `state` as pretty JSON to `file_path` (creating parent directories if needed).
+///
+/// Fills empty `alias` values (`"jcode"` or `"unknown"`) and defaults `updated_at` to the
+/// current UTC epoch milliseconds via [`atomic_write_json_pretty`].
 pub fn write_account_state_file(
     file_path: &Path,
     state: &ActiveAccountState,
@@ -694,6 +933,10 @@ pub fn write_account_state_file(
     atomic_write_json_pretty(file_path, &payload)
 }
 
+/// Resolves a T3 Code Antigravity profile directory by its SHA-256 `instanceId` hash.
+///
+/// Verifies that `<t3_dir>/userdata/providers/antigravity/<hash>/antigravity-acp/antigravity-oauth-token`
+/// exists before returning `Some(profile_dir)`, which `agy-shim` passes to `agy` as `GEMINI_HOME`.
 pub fn find_t3_profile_dir_by_hash(hash: &str, t3_dir: &Path) -> Option<PathBuf> {
     let trimmed = hash.trim();
     if trimmed.is_empty() {
@@ -708,6 +951,10 @@ pub fn find_t3_profile_dir_by_hash(hash: &str, t3_dir: &Path) -> Option<PathBuf>
     if tok_path.exists() { Some(dir) } else { None }
 }
 
+/// Looks up a T3 Code Antigravity profile hash matching `email` (case-insensitive).
+///
+/// Scans `<t3_dir>/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token`
+/// and returns the directory name (`<hash>`) for the first matching `id_token_email`.
 pub fn find_t3_hash_by_email(email: &str, t3_dir: &Path) -> Option<String> {
     let target = email.trim().to_ascii_lowercase();
     if target.is_empty() {
@@ -737,6 +984,17 @@ pub fn find_t3_hash_by_email(email: &str, t3_dir: &Path) -> Option<String> {
     None
 }
 
+/// Resolves the currently active Antigravity account state across all configured sources.
+///
+/// Precedence order (highest to lowest):
+/// 1. Env override `T3CODE_JCODE_AG_PROFILE_HASH` (or legacy `JCODE_AG_PROFILE_HASH`) when
+///    `source != AccountSource::Jcode` and the hash matches a discovered or on-disk T3 profile.
+/// 2. Per-thread state file (`instance_state_path`) if compatible with `source`.
+/// 3. Forced `AccountSource::Jcode` mode.
+/// 4. Global `<jcode_dir>/ag-active.json`, refreshing `hash`/`alias`/`email` from discovered T3
+///    options when matched by hash or email.
+/// 5. Email match from `<jcode_dir>/antigravity_oauth.json` against selectable options.
+/// 6. First selectable account option, or a sentinel `"t3"` / `"none"` state when none exist.
 pub fn resolve_active_antigravity_account(
     source: AccountSource,
     instance_state_path: Option<&Path>,
@@ -773,7 +1031,7 @@ pub fn resolve_active_antigravity_account(
         }
     }
 
-    // 2. Per-thread state file
+    // 2. Per-thread state file (isolated per ACP proxy instance via T3CODE_JCODE_AG_STATE_PATH)
     if let Some(inst_path) = instance_state_path
         && let Some(inst) = read_account_state_file(inst_path)
     {
@@ -799,7 +1057,7 @@ pub fn resolve_active_antigravity_account(
         };
     }
 
-    // 4. Global ag-active.json
+    // 4. Global ag-active.json persisted by switch-ag or non-shim proxy fallback
     if let Some(active_global) = read_account_state_file(&paths.jcode_dir.join("ag-active.json")) {
         if active_global.is_jcode() && source != AccountSource::T3 {
             return active_global;
@@ -823,7 +1081,7 @@ pub fn resolve_active_antigravity_account(
         }
     }
 
-    // 5. Fallback to ~/.jcode/antigravity_oauth.json matching T3 account
+    // 5. Fallback to ~/.jcode/antigravity_oauth.json matching a discovered T3 or native account
     if let Ok(content) = fs::read_to_string(paths.jcode_dir.join("antigravity_oauth.json"))
         && let Ok(parsed) = serde_json::from_str::<JcodeNativeOauthFile>(&content)
         && let Some(email) = parsed
@@ -844,7 +1102,7 @@ pub fn resolve_active_antigravity_account(
         };
     }
 
-    // 6. First available option
+    // 6. First available option, or empty sentinel when no profiles are configured
     if let Some(first) = options.first() {
         return ActiveAccountState {
             mode: first.mode.as_str().to_string(),
@@ -864,6 +1122,10 @@ pub fn resolve_active_antigravity_account(
     }
 }
 
+/// Maps an optional [`ActiveAccountState`] to the matching ACP `configOptions` `value` string.
+///
+/// Matches native `jcode` mode first, then T3 `hash`, then case-insensitive `email`, falling
+/// back to `options[0].value` (or `""` if `options` is empty).
 pub fn find_account_choice_value(
     active: Option<&ActiveAccountState>,
     options: &[AntigravityAccountOption],

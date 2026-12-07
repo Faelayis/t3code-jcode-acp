@@ -23,24 +23,27 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 1. **Zero native C/CMake/OpenSSL/SQLite build dependencies**: Keep TLS on `reqwest 0.12` (`rustls-tls` using `ring`), compression pure-Rust (`flate2`, `tar`, `zip` with `deflate` only), and zero SQLite crates so Windows MSVC and Linux ARM64 compile without external C build toolchains.
 2. **Clippy & Formatting**: Maintain zero warnings under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. Never use `unwrap()` on untrusted external input/JSON/IO paths in library or runtime code.
 3. **Critical Invariants**:
-   - **Windows `.cmd`/`.bat` rejection**: `resolve_setup_commands` must reject Windows `.cmd`/`.bat` shims (`is_windows_batch_shim`) and fall back to explicit binary path.
+   - **Windows `.cmd`/`.bat` rejection**: `resolve_setup_commands` must reject Windows `.cmd`/`.bat` shims (`is_windows_batch_shim`), enforce Windows `PATHEXT` resolution (never matching extensionless POSIX shims on Windows), and use `resolve_t3_visible_command_on_path` (excluding Cargo-only dirs off `PATH`).
    - **Manual-only Antigravity switching (ToS-safe)**: Never re-introduce automatic quota polling, pre-flight account switching, or 429 switch-and-retry loops. `switch-ag best` must return exit code `1`.
-   - **Keep `agy-shim` active in `jcode` account mode**: Skip `--gemini-dir`/`--app-data-dir`, but ALWAYS continue injecting `t3-code` and extra MCP servers in `session/new` / `session/load`.
-   - **Keep host identifiers intact**: Keep `providerInstances.jcode`, `servers["t3-code"]`, `JCODE_ANTIGRAVITY_CLI`, `~/.jcode/*`, and fall back to legacy `JCODE_*` env vars when reading new `T3CODE_JCODE_*` env vars.
-   - **Isolated per-thread daemons**: Keep temp sockets, bridge state, and account state scoped per instance (`T3CODE_JCODE_SHARED_DAEMON=1` opt-out) and clean up process trees + temp files on exit/EOF/signal.
+   - **Keep `agy-shim` active in `jcode` account mode**: Skip `--gemini-dir`/`--app-data-dir`, but ALWAYS continue injecting `t3-code` and extra MCP servers in `session/new` / `session/load` / `session/resume` / `session/fork`; in T3 profile mode set `GEMINI_HOME`, scrub `REMOVED_ANTIGRAVITY_ENV_KEYS`, and pass `--login` without `--dangerously-skip-permissions`.
+   - **Keep host identifiers intact**: Keep `providerInstances.jcode`, `servers["t3-code"]`, `JCODE_ANTIGRAVITY_CLI`, `~/.jcode/*`, `T3CODE_HOME` (with `T3_HOME` fallback), T3 MCP Gateway `/mcp/up/<name>` routing (`ExtraMcpServer::Http` without clobbering `t3_endpoint`), and fall back to legacy `JCODE_*` env vars when reading new `T3CODE_JCODE_*` env vars.
+   - **Isolated per-thread daemons**: Keep temp sockets, bridge state, and account state scoped per instance (`T3CODE_JCODE_SHARED_DAEMON=1` opt-out), launch private daemons with `--temporary-server --owner-pid` (`JCODE_TEMP_SERVER=1`, `JCODE_SERVER_OWNER_PID`), and clean up process trees, sockets, and sibling debug/lock/metadata files on exit/EOF/signal.
 
 ## Reference Submodules
 
 - `refs/t3code` (`pingdotgg/t3code`) and `refs/jcode` (`1jehuang/jcode`) are read-only upstream reference submodules configured with `update = none` in `.gitmodules` so CI (`actions/checkout` `submodules: recursive`) and routine clones skip them (0 bytes).
 - To populate them locally on a dev machine: `git submodule update --init --checkout --depth=1`.
 - Never edit files inside `refs/` or add compile/CI dependencies on them.
+- Source compatibility contracts carry inline `// Ref: refs/...` comments validated by `tests/refs_compatibility.rs` (unconditional behavioral assertions on PRs without `refs/`; strict drift and path verification when `T3CODE_JCODE_REQUIRE_REFS=1`).
 
 ## Verification
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo build --example mock_cli
 cargo test
+T3CODE_JCODE_REQUIRE_REFS=1 cargo test --test refs_compatibility # optional with populated refs/
 cargo build --release
 dist generate --check
 ```

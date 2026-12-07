@@ -1,3 +1,16 @@
+//! Hybrid per-tool inline token counters, context-compaction detection, and turn summary footers.
+//!
+//! Mechanism:
+//! - Attributes context growth from `usage_update` deltas to completed tool calls (exact delta for a
+//!   single completed tool, proportional character-weighted `≈+N tok` split for concurrent batches).
+//! - Emits synthetic `compaction_update` events when `usage_update.used` drops by `>= 35%` from `>= 30k`.
+//! - Appends optional zero-cost turn usage footers controlled via `/tokens on|off`.
+
+// Ref: refs/t3code/packages/provider-acp/src/server/runtimeModel.ts (compaction_update, usage_update)
+// Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (compaction_update item, generic ACP omits PromptResponse.usage)
+// Ref: refs/jcode/src/cli/acp.rs (build_prompt_usage, usage_update)
+// Ref: refs/jcode/src/cli/acp/event_mapper.rs (Standard profile relies on usage_update drop heuristic for compaction)
+
 use crate::acp::types::TurnTokenMeta;
 use crate::core::paths::atomic_write_json_pretty;
 use regex::Regex;
@@ -8,22 +21,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+/// Persistent settings for per-turn token footers (`~/.jcode/tokens-config.json`), toggled via `/tokens`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokensConfig {
+    /// Whether to append a Markdown italic usage footer after completed `end_turn` prompts.
     #[serde(default = "default_footer")]
     pub footer: bool,
 }
 
+/// Serde default helper returning `true` when `footer` is omitted from `tokens-config.json`.
 fn default_footer() -> bool {
     true
 }
 
 impl Default for TokensConfig {
+    /// Returns the default token footer configuration (`footer = true`).
     fn default() -> Self {
         Self { footer: true }
     }
 }
 
+/// Reads `TokensConfig` from `config_path`, falling back to defaults if missing or invalid JSON.
 pub fn read_tokens_config(config_path: &Path) -> TokensConfig {
     let Ok(content) = fs::read_to_string(config_path) else {
         return TokensConfig::default();
@@ -31,10 +49,14 @@ pub fn read_tokens_config(config_path: &Path) -> TokensConfig {
     serde_json::from_str(&content).unwrap_or_default()
 }
 
+/// Atomically persists `cfg` to `config_path`, ignoring write errors.
 pub fn write_tokens_config(config_path: &Path, cfg: &TokensConfig) {
     let _ = atomic_write_json_pretty(config_path, cfg);
 }
 
+/// Formats a token estimate or delta with a `" tok"` suffix (`"420 tok"`, `"1.5k tok"`, `"12k tok"`).
+///
+/// Non-finite or sub-unit values clamp up to `"1 tok"` for inline tool-call badge readability.
 pub fn format_token_count(n: f64) -> String {
     let num = if n.is_finite() {
         n.round().max(1.0)
@@ -50,6 +72,9 @@ pub fn format_token_count(n: f64) -> String {
     }
 }
 
+/// Formats a token count compactly without a unit suffix (`"0"`, `"420"`, `"1.5k"`, `"12k"`).
+///
+/// Unlike `format_token_count`, non-negative values clamp at `0.0` so zero token fields render `"0"`.
 pub fn format_compact_num(n: f64) -> String {
     let num = if n.is_finite() {
         n.round().max(0.0)
@@ -65,6 +90,9 @@ pub fn format_compact_num(n: f64) -> String {
     }
 }
 
+/// Measures character length of an optional JSON payload (`str` length or compact JSON serialization).
+///
+/// Used as a lightweight byte/char proxy for ~4-chars-per-token tool estimates and weighted splits.
 pub fn measure_chars(val: Option<&Value>) -> usize {
     let Some(v) = val else {
         return 0;
@@ -80,30 +108,46 @@ pub fn measure_chars(val: Option<&Value>) -> usize {
         .unwrap_or(0)
 }
 
+/// Matches an existing inline token suffix (` · ~1.2k tok` or ` · +450 tok`) at the end of a tool title.
 static TOKEN_SUFFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s*·\s*[~+]\d+(?:\.\d+)?k?\s*tok$").expect("valid regex"));
 
+/// Removes any previously appended inline token suffix from a tool title before re-annotating it.
 pub fn strip_token_suffix(title: &str) -> String {
     TOKEN_SUFFIX_RE.replace(title, "").trim().to_string()
 }
 
+/// Accumulated character-size and lifecycle metadata for a single `toolCallId`.
 struct ToolMetaEntry {
+    /// Clean tool call title with any prior ` · ~N tok` / ` · +N tok` suffix stripped.
     base_title: String,
+    /// Peak character count observed across `rawInput` payloads for this tool call.
     input_chars: usize,
+    /// Peak combined character count observed across `content` and `rawOutput` payloads.
     output_chars: usize,
+    /// Whether the tool call has reached a terminal state (`completed`, `failed`, or non-empty `content`).
     completed: bool,
+    /// Guard ensuring `toolCallId` is queued once in `pending_tools_by_session` for `usage_update` reconciliation.
     queued_for_actual: bool,
 }
 
+/// Per-session token/compaction state and persistent `/tokens` footer setting (`~/.jcode/tokens-config.json`).
 pub struct TokenTracker {
+    /// Path to `tokens-config.json`, re-read on turn completion so `/tokens on|off` takes effect immediately.
     tokens_config_path: PathBuf,
+    /// Per-`toolCallId` title and payload-size metadata used for inline token estimates and weighted splits.
     tool_meta_by_id: HashMap<String, ToolMetaEntry>,
+    /// Most recent `usage_update.used` context size observed per ACP session.
     last_usage_used_by_session: HashMap<String, f64>,
+    /// FIFO queue of completed `toolCallId`s awaiting attribution from the next `usage_update` delta.
     pending_tools_by_session: HashMap<String, Vec<String>>,
+    /// Active `session/prompt` turn metadata keyed by serialized JSON-RPC request ID.
     prompt_turn_meta: HashMap<String, TurnTokenMeta>,
+    /// Monotonic counter generating unique synthetic `jcode-compact-<seq>` compaction identifiers.
     compaction_seq: u64,
 }
 
+/// Serializes a non-null JSON-RPC request `id` into a deterministic `HashMap` lookup key.
 fn id_key(id: &Value) -> Option<String> {
     if id.is_null() {
         None
@@ -113,6 +157,7 @@ fn id_key(id: &Value) -> Option<String> {
 }
 
 impl TokenTracker {
+    /// Creates a new `TokenTracker` reading `/tokens` footer preferences from `tokens_config_path`.
     pub fn new(tokens_config_path: PathBuf) -> Self {
         Self {
             tokens_config_path,
@@ -124,6 +169,15 @@ impl TokenTracker {
         }
     }
 
+    /// Drops per-session usage history, pending tool queues, and active prompt turn metadata on `session/close`.
+    pub fn clear_session(&mut self, session_id: &str) {
+        self.last_usage_used_by_session.remove(session_id);
+        self.pending_tools_by_session.remove(session_id);
+        self.prompt_turn_meta
+            .retain(|_, meta| meta.session_id != session_id);
+    }
+
+    /// Snapshots the session's current `usage_update.used` baseline when an outbound `session/prompt` starts.
     pub fn record_prompt_start(&mut self, req_id: &Value, session_id: &str) {
         let Some(key) = id_key(req_id) else {
             return;
@@ -139,6 +193,11 @@ impl TokenTracker {
         );
     }
 
+    /// Formats an italicized per-turn token summary footer when a `session/prompt` ends with `"end_turn"`.
+    ///
+    /// Consumes the matching `TurnTokenMeta` entry, verifies `TokensConfig.footer` is enabled and
+    /// `inputTokens` / `outputTokens` are non-zero, and returns `(session_id, "\n\n_..._")` with
+    /// input (plus cached read tokens), output, positive `+ctx` growth, and completed tool count.
     pub fn handle_prompt_completion(&mut self, parsed: &Value) -> Option<(String, String)> {
         let key = parsed.get("id").and_then(id_key)?;
         let turn_meta = self.prompt_turn_meta.remove(&key)?;
@@ -193,6 +252,18 @@ impl TokenTracker {
         Some((turn_meta.session_id, format!("\n\n_{}_", parts.join(" · "))))
     }
 
+    /// Processes outbound `session/update` notifications to annotate tool calls with inline token
+    /// badges and detect context compaction.
+    ///
+    /// Returns `(rewritten_msg, extra_notifications)`:
+    /// - For terminal `tool_call` / `tool_call_update` events, estimates `~N tok` from accumulated
+    ///   input/output character counts (`chars / 4`), injects it into `update.title`, registers the
+    ///   `toolCallId` on active turns, and queues it for exact `usage_update` reconciliation.
+    /// - For `usage_update` events where `used` drops by `>= 35%` from at least `30k` tokens,
+    ///   clears pending tools and emits a synthetic `compaction_update` notification.
+    /// - For `usage_update` events with positive context growth (`used > prev_val`), drains queued
+    ///   tools and emits synthetic `tool_call_update` title patches (`+N tok` for one tool, or
+    ///   character-weighted `≈+N tok` splits across concurrent tools).
     pub fn apply_tool_inline_tokens(&mut self, msg: Value) -> (Value, Vec<Value>) {
         if msg.get("method").and_then(|v| v.as_str()) != Some("session/update") {
             return (msg, Vec::new());
@@ -298,6 +369,8 @@ impl TokenTracker {
             let prev = self
                 .last_usage_used_by_session
                 .insert(session_id.clone(), used);
+            // Heuristic compaction detection: a >=35% drop from >=30k used context resets pending
+            // tool attribution and emits a synthetic `compaction_update` item for T3 Code UI.
             if let Some(prev_val) = prev {
                 if prev_val >= 30_000.0 && used < prev_val * 0.65 {
                     self.pending_tools_by_session
@@ -324,6 +397,7 @@ impl TokenTracker {
                     return (msg, vec![extra]);
                 }
 
+                // Attribute positive `usage_update` context growth back to recently completed tools.
                 if used > prev_val {
                     let delta = used - prev_val;
                     let pending = self
@@ -367,6 +441,7 @@ impl TokenTracker {
                             let total_weight: f64 = weights.iter().sum();
                             let mut assigned = 0.0f64;
                             let mut extras = Vec::with_capacity(valid.len());
+                            // Assign the exact remaining delta to the final tool so rounded shares sum to `delta`.
                             for (idx, (tid, meta)) in valid.iter().enumerate() {
                                 let share = if idx == valid.len() - 1 {
                                     (delta - assigned).max(1.0)

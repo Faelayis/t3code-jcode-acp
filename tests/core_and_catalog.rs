@@ -1,0 +1,812 @@
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use t3code_jcode_acp::accounts::discovery::{
+    AntigravityUsageWindow, discover_t3_antigravity_accounts, load_t3_antigravity_cache_meta,
+};
+use t3code_jcode_acp::accounts::switch_ag::{parse_agy_usage_json, sort_antigravity_usage_windows};
+use t3code_jcode_acp::acp::catalog::{
+    bound_models_for_t3, build_model_reasoning_meta, load_catalog,
+};
+use t3code_jcode_acp::acp::labels::{
+    compare_model_names, extract_effort_from_raw_model, format_effort_label,
+    is_antigravity_broken_pipe_error, is_likely_auth_error_message,
+    is_unsupported_reasoning_effort_error, normalize_merge_key, to_title_case_label,
+};
+use t3code_jcode_acp::acp::plan::{PlanTracker, extract_plan_title, normalize_plan_priority};
+use t3code_jcode_acp::acp::skills::{
+    build_normalized_available_commands, parse_skill_frontmatter, rewrite_dollar_skills_in_text,
+};
+use t3code_jcode_acp::acp::tokens::TokenTracker;
+use t3code_jcode_acp::acp::types::{
+    CatalogCachePayload, JcodeModelRoute, ProviderRoute, T3_ACP_MAX_MODELS, UnifiedModelEntry,
+};
+use t3code_jcode_acp::core::config::{
+    AccountSource, AcpConfig, CatalogFingerprintParams, compute_catalog_fingerprint,
+};
+use t3code_jcode_acp::core::model_names::{
+    clean_registry_display_name, create_model_name_resolver, format_model_display_name,
+    format_model_with_provider_label, get_models_dev_cache_path, parse_models_dev_payload,
+};
+use t3code_jcode_acp::core::paths::{
+    AppPaths, expand_home_path, resolve_t3_managed_agy_bin, sha256_hex, unix_millis_now,
+};
+use t3code_jcode_acp::core::providers::{
+    JcodeProviderInfo, build_provider_registry, filter_and_order_providers, matches_usage_heading,
+    resolve_provider_id, resolve_usage_target_provider,
+};
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn model_names_3_layers_and_dynamic_casing() {
+    let tmp = make_temp_dir("t3j-model-names");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(jcode_dir.join("cache")).unwrap();
+
+    fs::write(
+        t3_dir.join("userdata").join("model-manifest.json"),
+        serde_json::to_string(&json!({
+            "manifest": {
+                "providers": {
+                    "openai": { "models": [{ "slug": "gpt-5.6-luna", "name": "GPT-5.6 Luna" }] }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (names, token_casing) = parse_models_dev_payload(&json!({
+        "zai/glm-5": { "id": "zai/glm-5", "name": "Zhipu: GLM-5 (latest)" },
+        "openrouter/deepseek-v3.2": { "id": "openrouter/deepseek-v3.2", "name": "DeepSeek V3.2" }
+    }));
+    assert_eq!(names.get("glm-5").map(String::as_str), Some("GLM-5"));
+    assert_eq!(
+        names.get("deepseek-v3.2").map(String::as_str),
+        Some("DeepSeek V3.2")
+    );
+    assert_eq!(token_casing.get("glm").map(String::as_str), Some("GLM"));
+
+    fs::write(
+        jcode_dir.join("models-dev-names-cache.json"),
+        serde_json::to_string(&json!({
+            "fetchedAt": 9999999999999u64,
+            "names": names,
+            "tokenCasing": token_casing
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let resolver = create_model_name_resolver(&jcode_dir, &t3_dir, None);
+    assert_eq!(
+        format_model_display_name("gpt-5.6-luna", Some(&resolver)),
+        "GPT-5.6 Luna"
+    );
+    assert_eq!(format_model_display_name("glm-5", Some(&resolver)), "GLM-5");
+    assert_eq!(
+        format_model_display_name("glm-4.7-flash", Some(&resolver)),
+        "GLM 4.7 Flash"
+    );
+    assert_eq!(
+        format_model_display_name("qwen3:32b", Some(&resolver)),
+        "Qwen3:32B"
+    );
+    assert_eq!(
+        format_model_with_provider_label("Claude Sonnet 4.6 (Copilot)", "OC Go"),
+        "Claude Sonnet 4.6 Copilot (OC Go)"
+    );
+    assert_eq!(clean_registry_display_name("gpt-5.2"), "");
+    assert_eq!(clean_registry_display_name("o3-mini"), "o3-mini");
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn providers_resolution_filtering_and_usage_matching() {
+    let reg = build_provider_registry(&[JcodeProviderInfo {
+        id: "custom-prov".to_string(),
+        display_name: "Custom Prov".to_string(),
+        auth_kind: "API key".to_string(),
+        aliases: vec!["cp".to_string()],
+    }]);
+
+    assert_eq!(resolve_provider_id("Z.AI", &reg), "zai");
+    assert_eq!(resolve_provider_id("cp", &reg), "custom-prov");
+    assert_eq!(
+        resolve_usage_target_provider("oc", "openai", &reg),
+        "opencode-go"
+    );
+    assert!(matches_usage_heading("OpenAI", "openai", &reg));
+    assert!(matches_usage_heading("GitHub Copilot", "copilot", &reg));
+
+    let cfg = AcpConfig {
+        account_source: AccountSource::Auto,
+        enabled_providers: vec!["openai".to_string(), "zai".to_string()],
+        disabled_providers: vec!["zai".to_string()],
+        provider_order: vec!["zai".to_string(), "openai".to_string()],
+        models_dev_sync: true,
+    };
+    let ordered = filter_and_order_providers(
+        &[
+            "copilot".to_string(),
+            "openai".to_string(),
+            "zai".to_string(),
+        ],
+        &cfg,
+    );
+    assert_eq!(ordered, vec!["openai".to_string()]);
+}
+
+#[test]
+fn labels_sorting_efforts_and_error_classifiers() {
+    assert_eq!(
+        compare_model_names("gpt-5.6", "gpt-5.4"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        normalize_merge_key("claude-sonnet-4.6"),
+        "claude-sonnet-4-6"
+    );
+    assert_eq!(
+        extract_effort_from_raw_model("antigravity:gemini-4-neon-xhigh").as_deref(),
+        Some("xhigh")
+    );
+    assert_eq!(format_effort_label("xhigh", None), "Extra High");
+    assert_eq!(to_title_case_label("reasoningEffort"), "Reasoning Effort");
+    assert!(is_unsupported_reasoning_effort_error(&json!({
+        "message": "reasoning_effort is not supported"
+    })));
+    assert!(is_likely_auth_error_message("401 unauthorized token"));
+    assert!(is_antigravity_broken_pipe_error(&json!({
+        "message": "ACP subprocess closed stdout (broken pipe)"
+    })));
+}
+
+#[test]
+fn catalog_omits_static_meta_when_providers_present() {
+    let entry = UnifiedModelEntry {
+        id: "claude-sonnet-4.6".to_string(),
+        name: "Claude Sonnet 4.6".to_string(),
+        primary_provider: "antigravity".to_string(),
+        providers: vec![ProviderRoute {
+            provider_id: "antigravity".to_string(),
+            provider_label: "Antigravity".to_string(),
+            default_raw: "claude-sonnet-4.6".to_string(),
+            jcode_target: "antigravity:claude-sonnet-4.6".to_string(),
+            variants: None,
+            raw_slugs: vec!["claude-sonnet-4.6".to_string()],
+        }],
+        entry_key: "claude-sonnet-4-6".to_string(),
+    };
+    assert!(
+        build_model_reasoning_meta(&entry, &HashMap::new(), &[], "medium").is_none(),
+        "must omit static _meta so T3 probes Provider & Account"
+    );
+
+    // Also test catalog loading when binary missing gracefully yields empty
+    let tmp = make_temp_dir("t3j-cat-empty");
+    let mut paths = AppPaths::from_env();
+    paths.t3_dir = tmp.join("t3");
+    paths.jcode_dir = tmp.join("jcode");
+    paths.jcode_bin = tmp.join("nonexistent-jcode").to_string_lossy().into_owned();
+    let cache = paths.jcode_dir.join("cat.json");
+    let bundle = load_catalog(&paths, true, &[], &cache, 60_000);
+    assert!(bundle.catalog.exposed_list.is_empty());
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn skills_discovery_and_dollar_rewrites() {
+    let tmp = make_temp_dir("t3j-skills");
+    let mut paths = AppPaths::from_env();
+    paths.home_dir = tmp.join("home");
+    paths.appdata = tmp.join("appdata");
+    paths.jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("repo");
+    let skill_dir = ws.join(".jcode").join("skills").join("brainstorming");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: brainstorming\ndescription: Explore design first\n---\nBody\n",
+    )
+    .unwrap();
+
+    let mut known = HashSet::new();
+    let raw = vec![json!({ "name": "brainstorming", "description": "Explore" })];
+    let cmds =
+        build_normalized_available_commands(Some(&raw), &mut known, &ws.to_string_lossy(), &paths);
+    assert!(cmds.iter().any(|c| c["name"] == "$brainstorming"));
+    assert!(cmds.iter().any(|c| c["name"] == "ag"));
+
+    let rewritten = rewrite_dollar_skills_in_text(
+        "<user_request>\nContext line\nUser message:\n$brainstorming design API\n</user_request>",
+        &known,
+        &ws.to_string_lossy(),
+        &paths,
+    );
+    assert!(rewritten.contains("Load and use the \"brainstorming\" skill"));
+    assert!(rewritten.contains("design API"));
+
+    let untouched =
+        rewrite_dollar_skills_in_text("echo $PATH and $100", &known, &ws.to_string_lossy(), &paths);
+    assert_eq!(untouched, "echo $PATH and $100");
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn plan_and_token_trackers_emit_expected_updates() {
+    let mut plan = PlanTracker::new();
+    let msg1 = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t1",
+                "title": "Updating plan",
+                "rawInput": {
+                    "plan": { "title": "Plan A" },
+                    "todos": [{ "content": "Task 1", "status": "completed" }]
+                }
+            }
+        }
+    });
+    let out1 = plan.maybe_emit_plan_update(&msg1);
+    assert_eq!(out1.len(), 1);
+    assert_eq!(out1[0]["params"]["update"]["sessionUpdate"], "plan_update");
+
+    let msg2 = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t2",
+                "title": "Updating plan",
+                "rawInput": {
+                    "plan": { "title": "Plan B" },
+                    "todos": [{ "content": "Task 2", "status": "in_progress" }]
+                }
+            }
+        }
+    });
+    let out2 = plan.maybe_emit_plan_update(&msg2);
+    assert_eq!(out2.len(), 2);
+    assert_eq!(out2[0]["params"]["update"]["sessionUpdate"], "plan_removed");
+    assert_eq!(out2[1]["params"]["update"]["sessionUpdate"], "plan_update");
+
+    let tmp = make_temp_dir("t3j-tokens");
+    let cfg_path = tmp.join("tokens-config.json");
+    let mut tok = TokenTracker::new(cfg_path);
+    tok.record_prompt_start(&json!(1), "s1");
+
+    // Baseline usage
+    let (_, _) = tok.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "sessionId": "s1", "update": { "sessionUpdate": "usage_update", "used": 40000 } }
+    }));
+    // Two parallel tools
+    for tid in ["call1", "call2"] {
+        let (out, _) = tok.apply_tool_inline_tokens(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tid,
+                    "title": "Read file",
+                    "status": "completed",
+                    "content": [{ "type": "text", "text": "hello world" }]
+                }
+            }
+        }));
+        assert!(
+            out["params"]["update"]["title"]
+                .as_str()
+                .unwrap()
+                .contains("~")
+        );
+    }
+    let (_, split_extras) = tok.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "sessionId": "s1", "update": { "sessionUpdate": "usage_update", "used": 41000 } }
+    }));
+    assert_eq!(split_extras.len(), 2);
+    assert!(
+        split_extras[0]["params"]["update"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("≈+")
+    );
+
+    // Compaction drop >= 35% from >= 30k
+    let (_, compact_extras) = tok.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "sessionId": "s1", "update": { "sessionUpdate": "usage_update", "used": 10000 } }
+    }));
+    assert_eq!(compact_extras.len(), 1);
+    assert_eq!(
+        compact_extras[0]["params"]["update"]["sessionUpdate"],
+        "compaction_update"
+    );
+
+    let footer: Option<(String, String)> = tok.handle_prompt_completion(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 2000, "outputTokens": 150, "cachedReadTokens": 1200 }
+        }
+    }));
+    let (_sid, txt): (String, String) = footer.unwrap();
+    assert!(txt.contains("2.0k in (1.2k cached) · 150 out"));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn paths_t3code_home_tilde_expansion_managed_agy_and_manifest_aliases() {
+    let tmp = make_temp_dir("t3j-paths-manifest");
+    let home = tmp.join("home");
+    let jcode_dir = tmp.join("jcode");
+    let wrong_t3 = tmp.join("wrong-t3");
+    let expected_t3 = home.join("t3-override");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    assert_eq!(expand_home_path("~", &home), home);
+    assert_eq!(
+        expand_home_path("~/sub/dir", &home),
+        home.join("sub").join("dir")
+    );
+    assert_eq!(
+        expand_home_path("~\\win\\dir", &home),
+        home.join("win").join("dir")
+    );
+
+    // T3CODE_HOME (~-prefixed) takes precedence over T3_HOME in subprocess execution
+    let inst = Command::new(env!("CARGO_BIN_EXE_t3code-jcode-acp"))
+        .args(["install", "--no-models-dev", "--use-binary-path"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", "~/t3-override")
+        .env("T3_HOME", &wrong_t3)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert!(expected_t3.join("userdata").join("settings.json").is_file());
+    assert!(!wrong_t3.exists());
+
+    // T3-managed Antigravity runtime resolution (active.json + .install-complete.json)
+    let platform = match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        "linux" => "linux",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let runtime_root = expected_t3
+        .join("tools")
+        .join("antigravity-acp")
+        .join(format!("{platform}-{arch}"));
+    let release_dir = runtime_root.join("versions").join("rel-1522");
+    fs::create_dir_all(&release_dir).unwrap();
+    let custom_exe = release_dir.join("custom-agy");
+    fs::write(&custom_exe, "bin").unwrap();
+    fs::write(
+        runtime_root.join("active.json"),
+        serde_json::to_string(&json!({ "releaseId": "rel-1522" })).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        release_dir.join(".install-complete.json"),
+        serde_json::to_string(&json!({ "executable": { "name": "custom-agy" } })).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_t3_managed_agy_bin(&expected_t3).as_deref(),
+        Some(custom_exe.as_path())
+    );
+
+    // model-manifest.json aliases indexed into layer 1 resolver
+    fs::create_dir_all(expected_t3.join("userdata")).unwrap();
+    fs::write(
+        expected_t3.join("userdata").join("model-manifest.json"),
+        serde_json::to_string(&json!({
+            "manifest": {
+                "providers": {
+                    "anthropic": {
+                        "models": [{
+                            "slug": "claude-sonnet-4-6-primary",
+                            "name": "Claude 4.6 Sonnet Custom",
+                            "aliases": ["sonnet-46-alias"]
+                        }]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let resolver = create_model_name_resolver(&jcode_dir, &expected_t3, None);
+    assert_eq!(
+        format_model_display_name("sonnet-46-alias", Some(&resolver)),
+        "Claude 4.6 Sonnet Custom"
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn accounts_cache_meta_expiry_normalization_and_usage_sorting() {
+    let tmp = make_temp_dir("t3j-accounts-meta");
+    let t3_dir = tmp.join("t3");
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+
+    // Default "antigravity" is seeded even when caches/antigravity.json is absent;
+    // custom instance caches with arbitrary filenames (e.g. work-ag.json) are also scanned.
+    fs::write(
+        t3_dir.join("caches").join("work-ag.json"),
+        serde_json::to_string(&json!({
+            "driver": "antigravity",
+            "instanceId": "work-ag",
+            "displayName": "Work AG (work)",
+            "usageLimits": {
+                "needsUsageAccess": true,
+                "unavailable": { "reason": "permission", "message": "Usage access disabled" },
+                "windows": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let meta_map = load_t3_antigravity_cache_meta(&t3_dir);
+    assert!(meta_map.contains_key(&sha256_hex(b"antigravity")));
+    let work_hash = sha256_hex(b"work-ag");
+    let work_meta = meta_map.get(&work_hash).expect("missing work-ag meta");
+    assert_eq!(work_meta.instance_id, "work-ag");
+    let lim = work_meta.usage_limits.as_ref().unwrap();
+    assert_eq!(lim.needs_usage_access, Some(true));
+    assert_eq!(lim.unavailable.as_ref().unwrap().reason, "permission");
+
+    // Epoch-second expiry_timestamp (< 1e12) normalizes to milliseconds
+    let prof_dir = t3_dir
+        .join("userdata")
+        .join("providers")
+        .join("antigravity")
+        .join(&work_hash)
+        .join("antigravity-acp");
+    fs::create_dir_all(&prof_dir).unwrap();
+    fs::write(
+        prof_dir.join("antigravity-oauth-token"),
+        serde_json::to_string(&json!({
+            "id_token_email": "work@example.com",
+            "token": { "expiry_timestamp": 1_800_000_123_u64 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let discovered = discover_t3_antigravity_accounts(&t3_dir);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].expires_at, 1_800_000_123_000_u64);
+
+    // agy usage --json parsing & window sorting (Gemini before Claude/GPT, 5h before weekly)
+    let usage_json = json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Claude/GPT",
+                        "buckets": [{
+                            "id": "b-wk",
+                            "name": "WeeklyQuota",
+                            "window": "weekly",
+                            "remaining_fraction": 0.25
+                        }]
+                    },
+                    {
+                        "name": "Gemini",
+                        "buckets": [
+                            { "id": "b-wk-g", "window": "weekly", "remaining_fraction": 0.9 },
+                            { "id": "b-5h-g", "window": "5h", "remaining_fraction": 0.6 }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    let parsed_usage = parse_agy_usage_json(&usage_json.to_string()).unwrap();
+    assert_eq!(parsed_usage.windows.len(), 3);
+    let mut windows = parsed_usage.windows;
+    sort_antigravity_usage_windows(&mut windows);
+    assert_eq!(windows[0].id, "b-5h-g");
+    assert_eq!(windows[0].kind.as_deref(), Some("session"));
+    assert_eq!(windows[0].window_duration_mins, Some(300));
+    assert_eq!(windows[1].id, "b-wk-g");
+    assert_eq!(windows[2].id, "b-wk");
+    assert_eq!(windows[2].window_duration_mins, Some(10_080));
+
+    // Also sort_antigravity_usage_windows handles arbitrary custom labels directly
+    let mut direct_wins = vec![
+        AntigravityUsageWindow {
+            id: "w2".into(),
+            kind: Some("weekly".into()),
+            label: Some("Claude/GPT · Weekly".into()),
+            used_percent: 10.0,
+            resets_at: None,
+            window_duration_mins: Some(10_080),
+        },
+        AntigravityUsageWindow {
+            id: "w1".into(),
+            kind: Some("5h".into()),
+            label: Some("Gemini · 5h".into()),
+            used_percent: 20.0,
+            resets_at: None,
+            window_duration_mins: Some(300),
+        },
+    ];
+    sort_antigravity_usage_windows(&mut direct_wins);
+    assert_eq!(direct_wins[0].id, "w1");
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn providers_and_catalog_openrouter_pin_dual_auth_gpt_oss_and_256_cap() {
+    let reg = build_provider_registry(&[]);
+    assert_eq!(resolve_provider_id("moonshot", &reg), "moonshotai");
+    assert_eq!(resolve_provider_id("302ai", &reg), "302ai");
+    assert_eq!(resolve_provider_id("fpt", &reg), "fpt");
+    assert_eq!(resolve_provider_id("celeris", &reg), "celeris");
+
+    let tmp = make_temp_dir("t3j-cat-compat");
+    let mut paths = AppPaths::from_env();
+    paths.t3_dir = tmp.join("t3");
+    paths.jcode_dir = tmp.join("jcode");
+    paths.appdata = tmp.join("appdata");
+    paths.local_appdata = tmp.join("localappdata");
+    fs::create_dir_all(&paths.t3_dir).unwrap();
+    fs::create_dir_all(&paths.jcode_dir).unwrap();
+
+    let cache_path = paths.jcode_dir.join("cat-cache.json");
+    let fp = compute_catalog_fingerprint(&CatalogFingerprintParams {
+        jcode_bin: std::path::Path::new(&paths.jcode_bin),
+        jcode_dir: &paths.jcode_dir,
+        t3_dir: &paths.t3_dir,
+        models_dev_cache_path: &get_models_dev_cache_path(&paths.jcode_dir),
+        account_source: AccountSource::Auto,
+    });
+    let payload = CatalogCachePayload {
+        fingerprint: fp,
+        cached_at: unix_millis_now(),
+        providers: vec![],
+        routes: vec![
+            JcodeModelRoute {
+                provider: Some("OpenRouter/Anthropic".to_string()),
+                model: Some("anthropic/claude-sonnet-4.6".to_string()),
+                method: None,
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("claude".to_string()),
+                model: Some("claude-opus-4-6".to_string()),
+                method: Some("api".to_string()),
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("openai".to_string()),
+                model: Some("gpt-5.4".to_string()),
+                method: Some("api_key".to_string()),
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("antigravity".to_string()),
+                model: Some("gpt-oss-120b-medium".to_string()),
+                method: None,
+                available: Some(true),
+            },
+        ],
+    };
+    fs::write(&cache_path, serde_json::to_string(&payload).unwrap()).unwrap();
+
+    let bundle = load_catalog(&paths, false, &[], &cache_path, 300_000);
+    let openrouter_route = bundle
+        .catalog
+        .exposed_list
+        .iter()
+        .flat_map(|m| m.providers.iter())
+        .find(|p| p.provider_id == "openrouter")
+        .expect("missing openrouter route");
+    assert_eq!(
+        openrouter_route.jcode_target,
+        "openrouter:anthropic/claude-sonnet-4.6@Anthropic"
+    );
+    assert!(bundle.catalog.provider_prefixes.contains("anthropic-api"));
+    assert!(bundle.catalog.provider_prefixes.contains("openai-api"));
+    // gpt-oss-120b-medium stays standalone (full slug preserved, not collapsed to gpt-oss-120b)
+    let gpt_oss = bundle
+        .catalog
+        .model_by_id
+        .get("gpt-oss-120b-medium")
+        .expect("gpt-oss-120b-medium should remain standalone");
+    assert!(gpt_oss.providers[0].variants.is_none());
+
+    // bound_models_for_t3 caps >256 models while keeping current_model_id past index 255
+    let oversized: Vec<_> = (0..(T3_ACP_MAX_MODELS + 20))
+        .map(|i| json!({ "modelId": format!("model-{i}"), "name": format!("Model {i}") }))
+        .collect();
+    let tail_id = format!("model-{}", T3_ACP_MAX_MODELS + 10);
+    let bounded = bound_models_for_t3(oversized, "modelId", &tail_id);
+    assert_eq!(bounded.len(), T3_ACP_MAX_MODELS);
+    assert!(bounded.iter().any(|m| m["modelId"] == tail_id));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn plan_skills_and_labels_protocol_edges() {
+    assert_eq!(normalize_plan_priority(None), "medium");
+    assert_eq!(normalize_plan_priority(Some("p0")), "high");
+    assert_eq!(normalize_plan_priority(Some("low")), "low");
+
+    let mut update_map = serde_json::Map::new();
+    update_map.insert(
+        "content".to_string(),
+        json!([{
+            "type": "text",
+            "text": "Summary\nPlan:\n{\"title\":\"Tighten Spec\"}\nGoals:\n- Ship cleanly\nPlan change:\n- None"
+        }]),
+    );
+    assert_eq!(
+        extract_plan_title(&update_map).as_deref(),
+        Some("Tighten Spec")
+    );
+
+    let mut plan = PlanTracker::new();
+    let emitted = plan.maybe_emit_plan_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc1",
+                "title": "Updating plan",
+                "rawInput": {
+                    "plan": { "title": "Active Plan" },
+                    "todos": [{ "content": "First step", "status": "pending" }]
+                }
+            }
+        }
+    }));
+    assert_eq!(
+        emitted[0]["params"]["update"]["plan"]["entries"][0]["priority"],
+        "medium"
+    );
+
+    let cleared = plan.maybe_emit_plan_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc2",
+                "title": "Updating plan",
+                "rawInput": { "todos": [] }
+            }
+        }
+    }));
+    assert_eq!(
+        cleared[0]["params"]["update"]["sessionUpdate"],
+        "plan_removed"
+    );
+
+    // Skills: multiline frontmatter, non-empty descriptions, leading-space escape, non-ACP $compact
+    let tmp = make_temp_dir("t3j-skills-compat");
+    let mut paths = AppPaths::from_env();
+    paths.home_dir = tmp.join("home");
+    paths.appdata = tmp.join("appdata");
+    paths.jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("repo");
+    let skill_dir = ws.join(".jcode").join("skills").join("multi");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    fs::write(
+        &skill_md,
+        "---\nname: multi\ndescription: >\n  First line\n  second line\n---\nBody\n",
+    )
+    .unwrap();
+    let fm = parse_skill_frontmatter(&skill_md);
+    assert_eq!(
+        fm.get("description").map(String::as_str),
+        Some("First line second line")
+    );
+
+    let mut known = HashSet::new();
+    let cmds = build_normalized_available_commands(
+        Some(&[json!({ "name": "multi" })]),
+        &mut known,
+        &ws.to_string_lossy(),
+        &paths,
+    );
+    for cmd in &cmds {
+        assert!(
+            !cmd["description"].as_str().unwrap_or("").is_empty(),
+            "missing description on {cmd}"
+        );
+    }
+
+    assert_eq!(
+        rewrite_dollar_skills_in_text(" $multi run", &known, &ws.to_string_lossy(), &paths),
+        " $multi run"
+    );
+    assert_eq!(
+        rewrite_dollar_skills_in_text("$compact now", &known, &ws.to_string_lossy(), &paths),
+        "/compact now"
+    );
+    assert_eq!(
+        rewrite_dollar_skills_in_text("$unknown_cmd now", &known, &ws.to_string_lossy(), &paths),
+        "$unknown_cmd now"
+    );
+
+    // Labels: auth error vs context token limit vs generic agy hint, and all 6 reasoning error variants
+    assert!(!is_likely_auth_error_message(
+        "Request failed; check agy authentication and configuration"
+    ));
+    assert!(!is_likely_auth_error_message(
+        "Exceeded context token limit"
+    ));
+    assert!(is_likely_auth_error_message("User is not signed in"));
+
+    for msg in [
+        "reasoning_effort is not supported for this model",
+        "Model does not support reasoning effort",
+        "reasoning effort is unsupported here",
+        "Reasoning effort is only supported for OpenAI, Anthropic, Antigravity, and compatible reasoning models",
+        "effort is not supported on this provider",
+        "effort must be one of low, medium, high",
+    ] {
+        assert!(
+            is_unsupported_reasoning_effort_error(&json!({ "message": msg })),
+            "expected reasoning error match for: {msg}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(tmp);
+}

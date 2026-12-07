@@ -1,0 +1,419 @@
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use t3code_jcode_acp::core::paths::sha256_hex;
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn bin_exe() -> &'static str {
+    env!("CARGO_BIN_EXE_t3code-jcode-acp")
+}
+
+static MOCK_CLI_BUILT: OnceLock<String> = OnceLock::new();
+
+fn mock_cli_exe() -> &'static str {
+    MOCK_CLI_BUILT.get_or_init(|| {
+        let exe = PathBuf::from(bin_exe());
+        let parent = exe.parent().unwrap();
+        let file_name = if cfg!(windows) {
+            "mock_cli.exe"
+        } else {
+            "mock_cli"
+        };
+        let in_examples = parent.join("examples").join(file_name);
+        let src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("mock_cli.rs");
+        let src_mtime = fs::metadata(&src_path).and_then(|m| m.modified()).ok();
+        let bin_mtime = fs::metadata(&in_examples).and_then(|m| m.modified()).ok();
+        let needs_build = !in_examples.exists() || src_mtime > bin_mtime;
+        if needs_build {
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "--example", "mock_cli"])
+                .status()
+                .expect("failed to invoke cargo build --example mock_cli");
+            assert!(status.success(), "cargo build --example mock_cli failed");
+        }
+        if in_examples.exists() {
+            in_examples.to_string_lossy().into_owned()
+        } else {
+            parent.join(file_name).to_string_lossy().into_owned()
+        }
+    })
+}
+
+#[test]
+fn acp_proxy_end_to_end_catalog_menus_commands_plan_tokens_and_cleanup() {
+    let tmp = make_temp_dir("t3j-acp-e2e");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(
+        t3_dir
+            .join("userdata")
+            .join("providers")
+            .join("antigravity"),
+    )
+    .unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(ws.join(".jcode").join("skills").join("ponytail")).unwrap();
+
+    fs::write(
+        ws.join(".jcode")
+            .join("skills")
+            .join("ponytail")
+            .join("SKILL.md"),
+        "---\nname: ponytail\ndescription: Smallest change\n---\n",
+    )
+    .unwrap();
+
+    let h1 = sha256_hex(b"antigravity");
+    let h2 = sha256_hex(b"antigravity_2");
+    for (h, email) in [(&h1, "alice@example.com"), (&h2, "bob@example.com")] {
+        let p = t3_dir
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join(h)
+            .join("antigravity-acp");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(
+            p.join("antigravity-oauth-token"),
+            serde_json::to_string(&json!({ "id_token_email": email, "token": {} })).unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        t3_dir.join("userdata").join("settings.json"),
+        serde_json::to_string(&json!({
+            "providerInstances": {
+                "antigravity": { "driver": "antigravity", "displayName": "Gemini Pro (alice)" },
+                "antigravity_2": { "driver": "antigravity", "displayName": "Gemini Pro (bob)" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_file = tmp.join("jcode-acp.log");
+    let mut child = Command::new(bin_exe())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_AG_PROFILE_HASH")
+        .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let read_until_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Vec<Value> {
+            let mut msgs = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF waiting for id {target_id}");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                let done = v.get("id").and_then(|x| x.as_i64()) == Some(target_id);
+                msgs.push(v);
+                if done {
+                    break;
+                }
+            }
+            msgs
+        };
+
+    // 1. initialize -> verify combined agentInfo.version + http/sse mcpCapabilities
+    writeln!(
+        stdin,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let init_msgs = read_until_id(&mut reader, 1);
+    let init_res = &init_msgs.last().unwrap()["result"];
+    assert_eq!(
+        init_res["agentInfo"]["version"],
+        format!("{}+jcode.1.4.9", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        init_res["agentCapabilities"]["mcpCapabilities"]["http"],
+        true
+    );
+
+    // 2. session/new -> verify unified model catalog, Provider + Account menus, and $skill rewrite
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": ws.to_string_lossy(),
+                "mcpServers": [{
+                    "name": "t3-code",
+                    "url": "http://127.0.0.1:9999/mcp",
+                    "headers": { "Authorization": "Bearer xyz", "t3-tool-exposure": "full" }
+                }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let new_msgs = read_until_id(&mut reader, 2);
+    let new_res = &new_msgs.last().unwrap()["result"];
+    let cfg_opts = new_res["configOptions"].as_array().unwrap();
+    let cfg_ids: Vec<&str> = cfg_opts.iter().map(|o| o["id"].as_str().unwrap()).collect();
+    assert!(cfg_ids.contains(&"model"));
+    assert!(cfg_ids.contains(&"provider"));
+    assert!(cfg_ids.contains(&"reasoning_effort"));
+    assert!(cfg_ids.contains(&"account"));
+
+    // Verify tab_complete excluded & static _meta omitted on availableModels
+    let avail_models = new_res["models"]["availableModels"].as_array().unwrap();
+    assert!(!avail_models.iter().any(|m| m["modelId"] == "tab_complete"));
+    assert!(avail_models[0].get("_meta").is_none());
+
+    // Read following available_commands_update
+    let mut cmd_line = String::new();
+    reader.read_line(&mut cmd_line).unwrap();
+    let cmd_upd: Value = serde_json::from_str(cmd_line.trim()).unwrap();
+    let cmds = cmd_upd["params"]["update"]["availableCommands"]
+        .as_array()
+        .unwrap();
+    assert!(cmds.iter().any(|c| c["name"] == "$ponytail"));
+    assert!(cmds.iter().any(|c| c["name"] == "ag"));
+    assert!(cmds.iter().any(|c| c["name"] == "usage"));
+
+    // 3. Switch Account locally via session/set_config_option(account)
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": "bob" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let acc_msgs = read_until_id(&mut reader, 3);
+    let acc_opts = acc_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let acc_cur = acc_opts.iter().find(|o| o["id"] == "account").unwrap()["currentValue"]
+        .as_str()
+        .unwrap();
+    assert_eq!(acc_cur, format!("t3:{h2}"));
+
+    // Read following config_option_update emitted on local account switch
+    let mut cfg_line = String::new();
+    reader.read_line(&mut cfg_line).unwrap();
+    let cfg_upd: Value = serde_json::from_str(cfg_line.trim()).unwrap();
+    assert_eq!(
+        cfg_upd["params"]["update"]["sessionUpdate"],
+        "config_option_update"
+    );
+
+    // 4. Local zero-token /version, /status, /skills, /tokens
+    for (id, cmd_txt, expect) in [
+        (4, "/version", "t3code-jcode-acp v"),
+        (5, "/status", "Antigravity:    bob"),
+        (6, "/skills project", "$ponytail"),
+        (7, "/tokens off", "Turn token footer: OFF"),
+    ] {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sess-1",
+                    "prompt": [{ "type": "text", "text": cmd_txt }]
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let msgs = read_until_id(&mut reader, id);
+        let chunk_text = msgs[0]["params"]["update"]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            chunk_text.contains(expect),
+            "missing {expect} in {chunk_text}"
+        );
+    }
+
+    // 5. Prompt triggering broken-pipe single retry + $ponytail skill rewrite + plan_update + inline tokens
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-1",
+                "prompt": [{ "type": "text", "text": "$ponytail TRIGGER_BROKEN_PIPE" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let prompt_msgs = read_until_id(&mut reader, 8);
+    assert!(prompt_msgs.iter().any(|m| {
+        m.get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("sessionUpdate"))
+            == Some(&json!("plan_update"))
+    }));
+    assert!(prompt_msgs.iter().any(|m| {
+        m.get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("title"))
+            .and_then(|t| t.as_str())
+            .is_some_and(|s| s.contains("+250 tok"))
+    }));
+    assert!(prompt_msgs.iter().any(|m| {
+        m.get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("content"))
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str())
+            .is_some_and(|s| s.contains("Load and use the \"ponytail\" skill"))
+    }));
+
+    // 5b. session/fork strips mcpServers; session/set_reasoning_effort suppresses unsupported error; leading-space `" /status"` passes through
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/fork",
+            "params": {
+                "sessionId": "sess-1",
+                "cwd": ws.to_string_lossy(),
+                "mcpServers": [{
+                    "name": "t3-code",
+                    "url": "http://127.0.0.1:9999/mcp"
+                }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let fork_msgs = read_until_id(&mut reader, 9);
+    assert_eq!(
+        fork_msgs.last().unwrap()["result"]["sessionId"],
+        "sess-fork-1"
+    );
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/set_reasoning_effort",
+            "params": { "sessionId": "sess-1", "effort": "unsupported_val" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let eff_msgs = read_until_id(&mut reader, 10);
+    assert!(eff_msgs.last().unwrap()["result"]["configOptions"].is_array());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-1",
+                "prompt": [{ "type": "text", "text": " /status" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let esc_msgs = read_until_id(&mut reader, 11);
+    assert!(esc_msgs.iter().any(|m| {
+        m.get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("content"))
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str())
+            .is_some_and(|s| s.contains("ECHO: /status"))
+    }));
+
+    // 6. Close gracefully via /close
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-1",
+                "prompt": [{ "type": "text", "text": "/close" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let close_msgs = read_until_id(&mut reader, 12);
+    assert_eq!(
+        close_msgs.last().unwrap()["result"]["stopReason"],
+        "end_turn"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+
+    // Confirm mock jcode received stripped mcpServers: [] on session/new & session/fork
+    let log_str = fs::read_to_string(&log_file).unwrap();
+    assert!(log_str.contains("\"mcpServers\":[]"));
+    assert!(log_str.contains("--temporary-server"));
+    assert!(log_str.contains("\"session/fork\""));
+
+    let _ = fs::remove_dir_all(tmp);
+}

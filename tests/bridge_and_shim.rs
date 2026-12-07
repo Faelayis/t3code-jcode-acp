@@ -1,0 +1,1028 @@
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use t3code_jcode_acp::core::paths::sha256_hex;
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn bin_exe() -> &'static str {
+    env!("CARGO_BIN_EXE_t3code-jcode-acp")
+}
+
+static MOCK_CLI_BUILT: OnceLock<String> = OnceLock::new();
+
+fn mock_cli_exe() -> &'static str {
+    MOCK_CLI_BUILT.get_or_init(|| {
+        let exe = PathBuf::from(bin_exe());
+        let parent = exe.parent().unwrap();
+        let file_name = if cfg!(windows) {
+            "mock_cli.exe"
+        } else {
+            "mock_cli"
+        };
+        let in_examples = parent.join("examples").join(file_name);
+        let src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("mock_cli.rs");
+        let src_mtime = fs::metadata(&src_path).and_then(|m| m.modified()).ok();
+        let bin_mtime = fs::metadata(&in_examples).and_then(|m| m.modified()).ok();
+        let needs_build = !in_examples.exists() || src_mtime > bin_mtime;
+        if needs_build {
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "--example", "mock_cli"])
+                .status()
+                .expect("failed to invoke cargo build --example mock_cli");
+            assert!(status.success(), "cargo build --example mock_cli failed");
+        }
+        if in_examples.exists() {
+            in_examples.to_string_lossy().into_owned()
+        } else {
+            parent.join(file_name).to_string_lossy().into_owned()
+        }
+    })
+}
+
+#[test]
+fn switch_ag_blocks_best_and_lists_from_active_state() {
+    let tmp = make_temp_dir("t3j-switch-ag");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let home = tmp.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(
+        t3_dir
+            .join("userdata")
+            .join("providers")
+            .join("antigravity"),
+    )
+    .unwrap();
+
+    // `best` must exit 1 for ToS safety
+    let best = Command::new(bin_exe())
+        .args(["switch-ag", "best"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(!best.status.success());
+    assert!(String::from_utf8_lossy(&best.stderr).contains("ToS compliance"));
+
+    let hash = t3code_jcode_acp_sha256("antigravity");
+    let prof = t3_dir
+        .join("userdata")
+        .join("providers")
+        .join("antigravity")
+        .join(&hash)
+        .join("antigravity-acp");
+    fs::create_dir_all(&prof).unwrap();
+    fs::write(
+        prof.join("antigravity-oauth-token"),
+        serde_json::to_string(&json!({
+            "id_token_email": "alice@example.com",
+            "token": { "access_token": "tok", "refresh_token": "ref", "expires_in": 3600 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        jcode_dir.join("ag-active.json"),
+        serde_json::to_string(&json!({
+            "mode": "t3",
+            "hash": hash,
+            "alias": "alice",
+            "email": "alice@example.com"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let list = Command::new(bin_exe())
+        .args(["switch-ag", "list"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let out = String::from_utf8_lossy(&list.stdout);
+    assert!(out.contains("* [1] alice"));
+    assert!(out.contains("alice@example.com"));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn agy_shim_multicall_injects_mcp_and_skips_gemini_dir_in_jcode_mode() {
+    let tmp = make_temp_dir("t3j-agy-shim");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+
+    let hash = t3code_jcode_acp_sha256("antigravity_2");
+    let prof = t3_dir
+        .join("userdata")
+        .join("providers")
+        .join("antigravity")
+        .join(&hash)
+        .join("antigravity-acp");
+    fs::create_dir_all(&prof).unwrap();
+    fs::write(
+        prof.join("antigravity-oauth-token"),
+        serde_json::to_string(&json!({ "id_token_email": "bob@example.com", "token": {} }))
+            .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        jcode_dir.join("mcp.json"),
+        serde_json::to_string(&json!({
+            "servers": {
+                "t3-code": { "command": "t3code-jcode-acp", "args": ["mcp-bridge"] },
+                "chrome-use": { "command": "chrome-use", "args": ["mcp"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bridge_state = tmp.join("bridge.json");
+    fs::write(
+        &bridge_state,
+        serde_json::to_string(&json!({
+            "endpoint": "http://127.0.0.1:4444/mcp",
+            "authorization": "Bearer secret",
+            "toolExposure": "full",
+            "sessionMcpServers": [{
+                "type": "http",
+                "name": "extra-http",
+                "url": "http://127.0.0.1:5555/mcp"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Copy compiled binary as agy-shim(.exe) to test argv[0] multi-call dispatch!
+    let shim_copy = tmp.join(if cfg!(windows) {
+        "agy-shim.exe"
+    } else {
+        "agy-shim"
+    });
+    fs::copy(bin_exe(), &shim_copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim_copy, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Mode 1: --resolve-profile via argv[0]
+    let resolved = Command::new(&shim_copy)
+        .arg("--resolve-profile")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("AGY_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "agy")
+        .output()
+        .unwrap();
+    assert!(resolved.status.success());
+    assert!(String::from_utf8_lossy(&resolved.stdout).contains(&hash));
+
+    // Mode 2: jcode accountSource skips --gemini-dir BUT still injects t3-code, sessionMcpServers, and jcode stdio servers!
+    let ag_state = tmp.join("ag-state.json");
+    fs::write(
+        &ag_state,
+        serde_json::to_string(
+            &json!({ "mode": "jcode", "hash": "", "alias": "jcode", "email": "" }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let log_file = tmp.join("agy.log");
+
+    let mut child = Command::new(&shim_copy)
+        .args(["acp"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &bridge_state)
+        .env("T3CODE_JCODE_AG_STATE_PATH", &ag_state)
+        .env("AGY_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "agy")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("JCODE_AG_PROFILE_HASH")
+        .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": { "cwd": ".", "mcpServers": [] }
+            })
+        )
+        .unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let resp: Value = serde_json::from_str(stdout_str.lines().next().unwrap()).unwrap();
+    let echo_mcp = resp["result"]["echoMcp"].as_array().unwrap();
+    let names: Vec<&str> = echo_mcp
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"t3-code"));
+    assert!(names.contains(&"extra-http"));
+    assert!(names.contains(&"chrome-use"));
+
+    let log_text = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log_text.contains("--gemini-dir"),
+        "jcode mode must skip --gemini-dir"
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn mcp_bridge_inactive_and_multiplex_http_plus_stdio() {
+    let tmp = make_temp_dir("t3j-mcp-bridge");
+    let home = tmp.join("home");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    // 1. Inactive bridge returns -32001
+    let missing_state = tmp.join("missing.json");
+    let mut inactive = Command::new(bin_exe())
+        .arg("mcp-bridge")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &missing_state)
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("MCP_BRIDGE_ENDPOINT")
+        .env_remove("MCP_BRIDGE_HEADERS")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = inactive.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{{}}}}"
+        )
+        .unwrap();
+    }
+    drop(inactive.stdin.take());
+    let out_inact = inactive.wait_with_output().unwrap();
+    let lines: Vec<Value> = String::from_utf8_lossy(&out_inact.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let init_msg = lines.iter().find(|v| v["id"] == 1).expect("id 1 missing");
+    let ping_msg = lines.iter().find(|v| v["id"] == 2).expect("id 2 missing");
+    let list_msg = lines.iter().find(|v| v["id"] == 3).expect("id 3 missing");
+    assert_eq!(init_msg["result"]["serverInfo"]["name"], "t3-code");
+    assert_eq!(ping_msg["result"], json!({}));
+    assert_eq!(list_msg["error"]["code"], -32001);
+
+    // 2. Active bridge multiplexing Primary HTTP + Upstream Stdio MCP
+    let captured_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_clone = Arc::clone(&captured_headers);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("http://127.0.0.1:{port}/mcp");
+
+    let srv_thread = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            cap_clone.lock().unwrap().push(req.clone());
+
+            let req_line = req.lines().next().unwrap_or("");
+            if req_line.starts_with("GET ") {
+                let resp = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                continue;
+            }
+            let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let rpc: Value = serde_json::from_str(body_part.trim()).unwrap_or(Value::Null);
+            let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+            let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+            let resp_body = if method == "initialize" {
+                serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} }
+                    }
+                }))
+                .unwrap()
+            } else if method == "tools/list" {
+                serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{ "name": "t3_hello", "description": "Hello from T3" }]
+                    }
+                }))
+                .unwrap()
+            } else {
+                String::new()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: s-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let active_state = tmp.join("active-bridge.json");
+    fs::write(
+        &active_state,
+        serde_json::to_string(&json!({
+            "endpoint": endpoint,
+            "authorization": "Bearer tok-abc",
+            "toolExposure": "minimal",
+            "jcodeExtraMcpServers": [{
+                "type": "stdio",
+                "name": "LocalTool",
+                "command": mock_cli_exe(),
+                "env": { "MOCK_CLI_MODE": "stdio_mcp" }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut active = Command::new(bin_exe())
+        .arg("mcp-bridge")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &active_state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = active.stdin.take().unwrap();
+        let mut reader = BufReader::new(active.stdout.take().unwrap());
+
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l1 = String::new();
+        reader.read_line(&mut l1).unwrap();
+        let v1: Value = serde_json::from_str(&l1).unwrap();
+        assert_eq!(v1["id"], 10);
+
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l2 = String::new();
+        reader.read_line(&mut l2).unwrap();
+        let v2: Value = serde_json::from_str(&l2).unwrap();
+        let tools = v2["result"]["tools"].as_array().unwrap();
+        let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(tool_names.contains(&"t3_hello"));
+        assert!(tool_names.contains(&"localtool__ping_tool"));
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "localtool__ping_tool", "arguments": {} }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l3 = String::new();
+        reader.read_line(&mut l3).unwrap();
+        let v3: Value = serde_json::from_str(&l3).unwrap();
+        assert_eq!(v3["result"]["content"][0]["text"], "stdio:ping_tool");
+    }
+
+    let _ = active.wait();
+    let _ = srv_thread.join();
+
+    let hdrs_joined = captured_headers
+        .lock()
+        .unwrap()
+        .join("\n")
+        .to_ascii_lowercase();
+    assert!(hdrs_joined.contains("authorization: bearer tok-abc"));
+    assert!(hdrs_joined.contains("t3-tool-exposure: minimal"));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
+    let tmp = make_temp_dir("t3j-agy-shim-compat");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+
+    let hash = t3code_jcode_acp_sha256("antigravity");
+    let prof = t3_dir
+        .join("userdata")
+        .join("providers")
+        .join("antigravity")
+        .join(&hash)
+        .join("antigravity-acp");
+    fs::create_dir_all(&prof).unwrap();
+    fs::write(
+        prof.join("antigravity-oauth-token"),
+        serde_json::to_string(&json!({ "id_token_email": "alice@example.com", "token": {} }))
+            .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        jcode_dir.join("mcp.json"),
+        serde_json::to_string(&json!({
+            "servers": {
+                "t3-code": { "command": "t3code-jcode-acp", "args": ["mcp-bridge"] },
+                "extra-stdio": { "command": "mock-stdio", "args": ["run"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bridge_state = tmp.join("bridge.json");
+    fs::write(
+        &bridge_state,
+        serde_json::to_string(&json!({
+            "endpoint": "http://127.0.0.1:4444/mcp",
+            "authorization": "Bearer secret",
+            "sessionMcpServers": [{
+                "type": "http",
+                "name": "extra-http",
+                "url": "http://127.0.0.1:5555/mcp"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let t3_ag_state = tmp.join("ag-t3.json");
+    fs::write(
+        &t3_ag_state,
+        serde_json::to_string(&json!({
+            "mode": "t3",
+            "hash": hash,
+            "alias": "alice",
+            "email": "alice@example.com"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let shim_copy = tmp.join(if cfg!(windows) {
+        "agy-shim.exe"
+    } else {
+        "agy-shim"
+    });
+    fs::copy(bin_exe(), &shim_copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim_copy, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 1. acp --help and --version pass straight through without runtime flags
+    for info_flag in ["--help", "--version"] {
+        let log_file = tmp.join(format!("info-{}.log", info_flag.trim_start_matches('-')));
+        let out = Command::new(&shim_copy)
+            .args(["acp", info_flag])
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("T3CODE_HOME", &t3_dir)
+            .env("T3_HOME", &t3_dir)
+            .env("JCODE_HOME", &jcode_dir)
+            .env("T3CODE_JCODE_AG_STATE_PATH", &t3_ag_state)
+            .env("AGY_BIN", mock_cli_exe())
+            .env("MOCK_CLI_MODE", "agy")
+            .env("MOCK_LOG_PATH", &log_file)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let first_line = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        let logged: Value = serde_json::from_str(&first_line).unwrap();
+        let args = logged["args"].as_array().unwrap();
+        assert_eq!(args, &vec![json!("acp"), json!(info_flag)]);
+    }
+
+    // 2. acp --login injects --gemini-dir/--app-data-dir without --dangerously-skip-permissions
+    let login_log = tmp.join("login.log");
+    let login_out = Command::new(&shim_copy)
+        .args(["acp", "--login"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_AG_STATE_PATH", &t3_ag_state)
+        .env("AGY_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "agy")
+        .env("MOCK_LOG_PATH", &login_log)
+        .output()
+        .unwrap();
+    assert!(login_out.status.success());
+    let login_first: Value = serde_json::from_str(
+        fs::read_to_string(&login_log)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let login_args: Vec<&str> = login_first["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(login_args.contains(&"--gemini-dir"));
+    assert!(login_args.contains(&"--app-data-dir"));
+    assert!(login_args.contains(&"--login"));
+    assert!(!login_args.contains(&"--dangerously-skip-permissions"));
+
+    // 3. T3 mode ACP: sets GEMINI_HOME + SSH_CONNECTION fallback, scrubs GEMINI_API_KEY,
+    // and injects MCP on session/resume + session/fork
+    let t3_log = tmp.join("t3-acp.log");
+    let mut t3_child = Command::new(&shim_copy)
+        .args(["acp"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &bridge_state)
+        .env("T3CODE_JCODE_AG_STATE_PATH", &t3_ag_state)
+        .env("AGY_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "agy")
+        .env("MOCK_LOG_PATH", &t3_log)
+        .env("GEMINI_API_KEY", "should-be-scrubbed")
+        .env_remove("SSH_CONNECTION")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = t3_child.stdin.as_mut().unwrap();
+        for (id, method) in [(1, "session/resume"), (2, "session/fork")] {
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": { "sessionId": "s-1", "cwd": ".", "mcpServers": [] }
+                })
+            )
+            .unwrap();
+        }
+    }
+    drop(t3_child.stdin.take());
+    let t3_out = t3_child.wait_with_output().unwrap();
+    assert!(t3_out.status.success());
+    let out_lines: Vec<Value> = String::from_utf8_lossy(&t3_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(out_lines.len(), 2);
+    for resp in &out_lines {
+        let names: Vec<&str> = resp["result"]["echoMcp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"t3-code"));
+        assert!(names.contains(&"extra-http"));
+        assert!(names.contains(&"extra-stdio"));
+    }
+
+    let t3_log_text = fs::read_to_string(&t3_log).unwrap();
+    let env_line = t3_log_text
+        .lines()
+        .find(|l| l.contains("\"agy_env\""))
+        .expect("missing agy_env log entry");
+    let env_val: Value = serde_json::from_str(env_line).unwrap();
+    let prof_root = prof.parent().unwrap();
+    assert_eq!(
+        env_val["agy_env"]["GEMINI_HOME"],
+        prof_root.to_string_lossy().as_ref()
+    );
+    assert!(env_val["agy_env"]["GEMINI_API_KEY"].is_null());
+    assert_eq!(
+        env_val["agy_env"]["SSH_CONNECTION"],
+        "127.0.0.1 0 127.0.0.1 0"
+    );
+
+    // 4. jcode mode also injects MCP on session/resume + session/fork while skipping --gemini-dir
+    let jcode_ag_state = tmp.join("ag-jcode.json");
+    fs::write(
+        &jcode_ag_state,
+        serde_json::to_string(
+            &json!({ "mode": "jcode", "hash": "", "alias": "jcode", "email": "" }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let jcode_log = tmp.join("jcode-acp.log");
+    let mut jcode_child = Command::new(&shim_copy)
+        .args(["acp"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &bridge_state)
+        .env("T3CODE_JCODE_AG_STATE_PATH", &jcode_ag_state)
+        .env("AGY_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "agy")
+        .env("MOCK_LOG_PATH", &jcode_log)
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = jcode_child.stdin.as_mut().unwrap();
+        for (id, method) in [(1, "session/resume"), (2, "session/fork")] {
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": { "sessionId": "s-1", "cwd": ".", "mcpServers": [] }
+                })
+            )
+            .unwrap();
+        }
+    }
+    drop(jcode_child.stdin.take());
+    let jcode_out = jcode_child.wait_with_output().unwrap();
+    assert!(jcode_out.status.success());
+    for line in String::from_utf8_lossy(&jcode_out.stdout).lines() {
+        let resp: Value = serde_json::from_str(line).unwrap();
+        let names: Vec<&str> = resp["result"]["echoMcp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"t3-code"));
+        assert!(names.contains(&"extra-http"));
+        assert!(names.contains(&"extra-stdio"));
+    }
+    assert!(
+        !fs::read_to_string(&jcode_log)
+            .unwrap()
+            .contains("--gemini-dir")
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn mcp_bridge_parse_error_2025_06_18_sse_cr_202_204_shutdown_and_delete() {
+    let tmp = make_temp_dir("t3j-mcp-bridge-compat");
+    let home = tmp.join("home");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    let captured_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_clone = Arc::clone(&captured_reqs);
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_srv);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("http://127.0.0.1:{port}/mcp");
+
+    let srv_thread = std::thread::spawn(move || {
+        while !stop_clone.load(Ordering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            cap_clone.lock().unwrap().push(req.clone());
+
+            let req_line = req.lines().next().unwrap_or("");
+            if req_line.starts_with("GET ") {
+                let resp = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            if req_line.starts_with("DELETE ") {
+                let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                break;
+            }
+
+            let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let rpc: Value = serde_json::from_str(body_part.trim()).unwrap_or(Value::Null);
+            let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+            let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+            match method {
+                "initialize" => {
+                    let body = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} }
+                        }
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: s-del-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                "notifications/initialized" => {
+                    let resp =
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                "tools/list" => {
+                    let sse_payload = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{ "name": "sse_cr_tool", "description": "CR SSE tool" }]
+                        }
+                    }))
+                    .unwrap();
+                    let sse_body = format!("event: message\rdata: {sse_payload}\r\r");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse_body.len(),
+                        sse_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                "notifications/custom_204" => {
+                    let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                "prompts/list" => {
+                    let body = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "prompts": [] }
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                _ => {
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let active_state = tmp.join("active-bridge.json");
+    fs::write(
+        &active_state,
+        serde_json::to_string(&json!({
+            "endpoint": endpoint,
+            "authorization": "Bearer tok-del"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut active = Command::new(bin_exe())
+        .arg("mcp-bridge")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &active_state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = active.stdin.take().unwrap();
+        let mut reader = BufReader::new(active.stdout.take().unwrap());
+
+        // 1. Invalid JSON -> -32700 Parse error, bridge remains alive
+        writeln!(stdin, "{{not-valid-json").unwrap();
+        stdin.flush().unwrap();
+        let mut l_err = String::new();
+        reader.read_line(&mut l_err).unwrap();
+        let v_err: Value = serde_json::from_str(&l_err).unwrap();
+        assert_eq!(v_err["error"]["code"], -32700);
+        assert!(v_err["id"].is_null());
+
+        // 2. initialize without protocolVersion -> defaults to 2025-06-18
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l1 = String::new();
+        reader.read_line(&mut l1).unwrap();
+        let v1: Value = serde_json::from_str(&l1).unwrap();
+        assert_eq!(v1["result"]["protocolVersion"], "2025-06-18");
+
+        // 3. shutdown notification + shutdown request handled locally (never HTTP POSTed)
+        writeln!(stdin, "{{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}}").unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l2 = String::new();
+        reader.read_line(&mut l2).unwrap();
+        let v2: Value = serde_json::from_str(&l2).unwrap();
+        assert_eq!(v2["id"], 2);
+        assert_eq!(v2["result"], json!({}));
+
+        // 4. tools/list via SSE with bare \r\r delimiter
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l3 = String::new();
+        reader.read_line(&mut l3).unwrap();
+        let v3: Value = serde_json::from_str(&l3).unwrap();
+        assert_eq!(v3["result"]["tools"][0]["name"], "sse_cr_tool");
+
+        // 5. Notification receiving HTTP 204 succeeds silently, followed by prompts/list
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom_204\"}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/list\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l4 = String::new();
+        reader.read_line(&mut l4).unwrap();
+        let v4: Value = serde_json::from_str(&l4).unwrap();
+        assert_eq!(v4["id"], 4);
+        assert_eq!(v4["result"]["prompts"], json!([]));
+    }
+
+    let status = active.wait().unwrap();
+    assert!(status.success());
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_thread.join();
+
+    let reqs = captured_reqs.lock().unwrap();
+    assert!(
+        !reqs.iter().any(|r| r.contains("\"shutdown\"")),
+        "shutdown must be handled locally without POSTing to primary"
+    );
+    let init_req = reqs
+        .iter()
+        .find(|r| r.contains("\"initialize\""))
+        .expect("missing initialize POST");
+    assert!(
+        init_req
+            .to_ascii_lowercase()
+            .contains("mcp-protocol-version: 2025-06-18")
+    );
+    let del_req = reqs
+        .iter()
+        .find(|r| r.starts_with("DELETE "))
+        .expect("missing HTTP DELETE on stdin close");
+    let del_lower = del_req.to_ascii_lowercase();
+    assert!(del_lower.contains("mcp-session-id: s-del-1"));
+    assert!(del_lower.contains("mcp-protocol-version: 2025-06-18"));
+    assert!(del_lower.contains("authorization: bearer tok-del"));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+fn t3code_jcode_acp_sha256(s: &str) -> String {
+    sha256_hex(s.as_bytes())
+}

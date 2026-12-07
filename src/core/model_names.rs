@@ -1,3 +1,8 @@
+//! Three-layer model display-name resolution and dynamic token casing:
+//! 1. Local T3 caches (`caches/*.json`, `userdata/model-manifest.json` including `aliases`)
+//! 2. Cached `models.dev` registry (`24h` TTL)
+//! 3. Local J-Code provider caches + casing heuristics inferred from known brand tokens
+
 use crate::core::config::AcpConfig;
 use crate::core::paths::{atomic_write_json_pretty, env_with_fallback, unix_millis_now};
 use regex::Regex;
@@ -8,26 +13,43 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+/// Default upstream `models.dev` catalog endpoint queried by `refresh_models_dev_cache`.
 pub const DEFAULT_MODELS_DEV_URL: &str = "https://models.dev/models.json";
+/// Maximum age (`24` hours in milliseconds) before `models-dev-names-cache.json` triggers a background refresh.
 pub const MODELS_DEV_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Cached `models.dev` model display-name index and learned brand token casings stored at
+/// `<jcode_dir>/models-dev-names-cache.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsDevNameCache {
+    /// Unix epoch timestamp (milliseconds) when the registry payload was last fetched.
     pub fetched_at: u64,
+    /// Map of normalized model slug/ID keys (bare, slash-prefixed, and dot-to-hyphen variants) to clean display names.
     pub names: HashMap<String, String>,
+    /// Map of lowercase tokens (e.g. `"glm"`, `"deepseek"`) to canonical cased spellings extracted from `names`.
     #[serde(default)]
     pub token_casing: HashMap<String, String>,
 }
 
+/// Three-layer lookup index used by `format_model_display_name` to turn raw model slugs into clean UI names.
+///
+/// Lookup priority runs `t3_names` (Layer 1) -> `models_dev_names` (Layer 2) -> `jcode_names` (Layer 3),
+/// before falling back to heuristic formatting powered by `token_casing`.
 #[derive(Debug, Clone)]
 pub struct ModelNameResolver {
+    /// Layer 1 display names harvested from local T3 provider caches and `userdata/model-manifest.json`.
     pub t3_names: HashMap<String, String>,
+    /// Layer 2 display names loaded from the cached `models.dev` registry (`models-dev-names-cache.json`).
     pub models_dev_names: HashMap<String, String>,
+    /// Layer 3 display names loaded from J-Code local model caches (`~/.jcode/cache/*_models.json`).
     pub jcode_names: HashMap<String, String>,
+    /// Combined token-casing dictionary seeded with built-in brand tokens and enriched from `models.dev` + local caches.
     pub token_casing: HashMap<String, String>,
 }
 
+/// Returns the built-in seed dictionary mapping lowercase brand/technical tokens to canonical casing
+/// (e.g. `"glm"` -> `"GLM"`, `"deepseek"` -> `"DeepSeek"`, `"sealion"` -> `"SEA-LION"`).
 pub fn seed_token_casing() -> HashMap<String, String> {
     let pairs = [
         ("glm", "GLM"),
@@ -55,6 +77,8 @@ pub fn seed_token_casing() -> HashMap<String, String> {
         .collect()
 }
 
+/// Common trailing variant suffixes stripped when attempting base-model lookup during fallback formatting
+/// (e.g. `"claude-sonnet-4-5-thinking"` -> look up `"claude-sonnet-4-5"`, then append `"Thinking"`).
 const MODIFIER_SUFFIXES: &[&str] = &[
     "fast",
     "thinking",
@@ -76,27 +100,41 @@ const MODIFIER_SUFFIXES: &[&str] = &[
     "coder",
 ];
 
+/// Matches leading vendor prefixes such as `"Anthropic: "` or `"OpenAI: "` in registry names.
 static VENDOR_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[^:]{2,36}:\s+").expect("valid regex"));
+/// Matches trailing `"(latest)"` markers stripped during registry display-name normalization.
 static LATEST_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s*\(latest\)\s*$").expect("valid regex"));
+/// Collapses consecutive whitespace runs into a single ASCII space.
 static MULTI_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s{2,}").expect("valid regex"));
+/// Matches OpenAI o-series lowercase identifiers (`o1`, `o3-mini`, `o4.1`) that are valid even in all-lowercase.
 static O_SERIES_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^o\d+(?:\b|[-.])").expect("valid regex"));
+/// Matches an alphabetic brand stem fused with a numeric version (e.g. `Qwen3`, `Llama3.3`).
 static ALPHA_STEM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z]{2,14})\d+(?:\.\d+)*$").expect("valid regex"));
+/// Matches a trailing parenthetical suffix so `format_model_with_provider_label` can unwrap it before adding `(<provider>)`.
 static TRAILING_PAREN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*\(([^()]+)\)\s*$").expect("valid regex"));
+/// Matches inline `[tag]` suffixes (such as `[free]` or `[reasoning]`) preserved across name formatting.
 static BRACKET_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[([^\]]+)\]").expect("valid regex"));
+/// Splits a combined `<letters><version>` token (such as `"gpt4.1"` or `"o3"`) into stem and version captures.
 static STEM_VER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z]+)(\d+(?:\.\d+)*)$").expect("valid regex"));
 
+/// Returns the cache file path `<jcode_dir>/models-dev-names-cache.json`.
 pub fn get_models_dev_cache_path(jcode_dir: &Path) -> PathBuf {
     jcode_dir.join("models-dev-names-cache.json")
 }
 
+/// Normalizes a raw display name from T3, `models.dev`, or J-Code into a clean UI label.
+///
+/// Replaces `'_'` with spaces, strips leading `"<Vendor>: "` prefixes and trailing `"(latest)"`,
+/// collapses extra spaces, and rejects purely lowercase slug-like strings unless they match
+/// `O_SERIES_RE` (`o1`/`o3`/`o4`...) so raw unformatted IDs do not override heuristic title-casing.
 pub fn clean_registry_display_name(raw_name: &str) -> String {
     let mut name = raw_name.trim().replace('_', " ");
     if name.is_empty() {
@@ -109,6 +147,8 @@ pub fn clean_registry_display_name(raw_name: &str) -> String {
         return String::new();
     }
 
+    // Reject unformatted lowercase slugs (while keeping OpenAI `o1`/`o3` names) so callers fall back
+    // to dynamic token casing rather than displaying raw lowercase identifiers.
     if name == name.to_lowercase()
         && name.chars().any(|c| c.is_ascii_alphabetic())
         && !O_SERIES_RE.is_match(&name)
@@ -118,6 +158,8 @@ pub fn clean_registry_display_name(raw_name: &str) -> String {
     name
 }
 
+/// Returns `true` if `token` exhibits mixed camel/Pascal casing (a lowercase-to-uppercase
+/// transition or two uppercase letters separated by lowercase characters, e.g. `DeepSeek`, `OpenAI`).
 fn has_mixed_camel(token: &str) -> bool {
     let bytes = token.as_bytes();
     let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
@@ -129,7 +171,7 @@ fn has_mixed_camel(token: &str) -> bool {
             return true;
         }
     }
-    // Check pattern [A-Z].*[a-z].*[A-Z]
+    // Check pattern `[A-Z].*[a-z].*[A-Z]`
     if let Some(first_up) = bytes.iter().position(|b| b.is_ascii_uppercase())
         && let Some(rel_low) = bytes[first_up + 1..]
             .iter()
@@ -143,6 +185,11 @@ fn has_mixed_camel(token: &str) -> bool {
     false
 }
 
+/// Learns canonical brand/acronym spellings from a corpus of clean model display names.
+///
+/// Splits each name on delimiters, counts occurrences of uppercase acronyms (2..=8 chars),
+/// mixed-camel tokens (`DeepSeek`, `MiniMax`), and capitalized stems preceding version digits
+/// (`Qwen3` -> `Qwen`), and selects the most frequent spelling for each lowercase key.
 pub fn extract_token_casing_from_names<'a, I>(names: I) -> HashMap<String, String>
 where
     I: IntoIterator<Item = &'a str>,
@@ -190,6 +237,10 @@ where
     out
 }
 
+/// Indexes `raw_slug` -> `clean_name` under full, dot-to-hyphen, and bare (after final `'/'`) keys.
+///
+/// Full keys overwrite earlier entries while bare keys use `or_insert_with` so vendor-qualified
+/// duplicates do not clobber already-recorded bare names.
 fn index_slug_name(map: &mut HashMap<String, String>, raw_slug: &str, clean_name: &str) {
     let lower = raw_slug.trim().to_ascii_lowercase();
     if lower.is_empty() || clean_name.is_empty() {
@@ -209,42 +260,81 @@ fn index_slug_name(map: &mut HashMap<String, String>, raw_slug: &str, clean_name
     }
 }
 
+// Ref: refs/t3code/apps/server/src/provider/ModelManifest.ts (ModelManifestEntrySchema, ModelManifestEnvelopeSchema)
+// Ref: refs/t3code/apps/server/src/provider/providerStatusCache.ts (caches/<instanceId>.json)
+/// Lenient raw model entry deserialized from T3 provider caches, `model-manifest.json`, and J-Code caches.
 #[derive(Deserialize)]
 struct ModelEntryRaw {
+    /// Primary identifier (preferred by J-Code caches when `prefer_id` is `true`).
     id: Option<String>,
+    /// Canonical slug (preferred by T3 caches/manifests when `prefer_id` is `false`).
     slug: Option<String>,
+    /// Raw human-readable display name before normalization.
     name: Option<String>,
+    /// Alternate model slugs/IDs indexed alongside the primary key.
+    aliases: Option<Vec<String>>,
 }
 
+/// Envelope object containing a `models` array in T3 status caches and wrapped J-Code caches.
 #[derive(Deserialize)]
 struct ModelsContainer {
+    /// Optional list of model entries inside the container.
     models: Option<Vec<ModelEntryRaw>>,
 }
 
+/// Top-level JSON wrapper for `<t3_dir>/userdata/model-manifest.json`.
 #[derive(Deserialize)]
 struct T3ManifestFile {
+    /// Inner manifest body keyed by provider ID.
     manifest: Option<T3ManifestBody>,
 }
 
+/// Inner `manifest` object mapping provider IDs to their `ModelsContainer`.
 #[derive(Deserialize)]
 struct T3ManifestBody {
+    /// Map from provider identifier to model list container.
     providers: Option<HashMap<String, ModelsContainer>>,
 }
 
-fn index_models_slice(map: &mut HashMap<String, String>, list: &[ModelEntryRaw]) {
+/// Populates `map` from a slice of raw model entries, indexing primary slug/ID and all non-empty aliases.
+///
+/// Entries whose normalized `name` produces an empty string via `clean_registry_display_name` are skipped.
+fn index_models_slice(map: &mut HashMap<String, String>, list: &[ModelEntryRaw], prefer_id: bool) {
     for m in list {
-        let slug = m.slug.as_deref().or(m.id.as_deref()).unwrap_or("");
+        let slug = if prefer_id {
+            m.id.as_deref().or(m.slug.as_deref()).unwrap_or("")
+        } else {
+            m.slug.as_deref().or(m.id.as_deref()).unwrap_or("")
+        };
         let clean = m
             .name
             .as_deref()
             .map(clean_registry_display_name)
             .unwrap_or_default();
-        if !slug.is_empty() && !clean.is_empty() {
+        if clean.is_empty() {
+            continue;
+        }
+        if !slug.is_empty() {
             index_slug_name(map, slug, &clean);
+        }
+        if let Some(aliases) = &m.aliases {
+            for alias in aliases {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty() {
+                    index_slug_name(map, trimmed, &clean);
+                }
+            }
         }
     }
 }
 
+/// Loads Layer 1 (`t3_names`) and Layer 3 (`jcode_names`) display-name maps from local disk caches.
+///
+/// Sources scanned:
+/// - **Layer 1 (`t3_names`)**: `<t3_dir>/caches/*.json` (skipping `jcode.json`, `acp-auth-*`, and
+///   `acp-model-options-*`) plus `<t3_dir>/userdata/model-manifest.json`.
+/// - **Layer 3 (`jcode_names`)**: `<jcode_dir>/cache/*_models.json` (both bare JSON arrays and
+///   `{ "models": [...] }` objects) and optional `<appdata_dir>/jcode/*_cache.json` files up to `1 MB`.
 fn load_local_name_maps(
     jcode_dir: &Path,
     t3_dir: &Path,
@@ -269,7 +359,7 @@ fn load_local_name_maps(
                 && let Ok(parsed) = serde_json::from_str::<ModelsContainer>(&content)
                 && let Some(models) = parsed.models
             {
-                index_models_slice(&mut t3_names, &models);
+                index_models_slice(&mut t3_names, &models, false);
             }
         }
     }
@@ -282,7 +372,7 @@ fn load_local_name_maps(
     {
         for p in providers.into_values() {
             if let Some(models) = p.models {
-                index_models_slice(&mut t3_names, &models);
+                index_models_slice(&mut t3_names, &models, false);
             }
         }
     }
@@ -299,31 +389,11 @@ fn load_local_name_maps(
                 continue;
             };
             if let Ok(arr) = serde_json::from_str::<Vec<ModelEntryRaw>>(&content) {
-                for m in arr {
-                    let slug = m.id.as_deref().or(m.slug.as_deref()).unwrap_or("");
-                    let clean = m
-                        .name
-                        .as_deref()
-                        .map(clean_registry_display_name)
-                        .unwrap_or_default();
-                    if !slug.is_empty() && !clean.is_empty() {
-                        index_slug_name(&mut jcode_names, slug, &clean);
-                    }
-                }
+                index_models_slice(&mut jcode_names, &arr, true);
             } else if let Ok(obj) = serde_json::from_str::<ModelsContainer>(&content)
                 && let Some(models) = obj.models
             {
-                for m in models {
-                    let slug = m.id.as_deref().or(m.slug.as_deref()).unwrap_or("");
-                    let clean = m
-                        .name
-                        .as_deref()
-                        .map(clean_registry_display_name)
-                        .unwrap_or_default();
-                    if !slug.is_empty() && !clean.is_empty() {
-                        index_slug_name(&mut jcode_names, slug, &clean);
-                    }
-                }
+                index_models_slice(&mut jcode_names, &models, true);
             }
         }
     }
@@ -348,17 +418,7 @@ fn load_local_name_maps(
                     && let Ok(parsed) = serde_json::from_str::<ModelsContainer>(&content)
                     && let Some(models) = parsed.models
                 {
-                    for m in models {
-                        let slug = m.id.as_deref().or(m.slug.as_deref()).unwrap_or("");
-                        let clean = m
-                            .name
-                            .as_deref()
-                            .map(clean_registry_display_name)
-                            .unwrap_or_default();
-                        if !slug.is_empty() && !clean.is_empty() {
-                            index_slug_name(&mut jcode_names, slug, &clean);
-                        }
-                    }
+                    index_models_slice(&mut jcode_names, &models, true);
                 }
             }
         }
@@ -367,6 +427,11 @@ fn load_local_name_maps(
     (t3_names, jcode_names)
 }
 
+/// Parses a fetched `models.dev/models.json` payload into `(names, token_casing)`.
+///
+/// When multiple provider entries share a bare slug, each candidate is scored (`+2` for having
+/// no leading `"Vendor: "` prefix and `+1` for lacking a trailing `"(latest)"` tag, breaking ties
+/// in favor of the shorter clean name) so canonical entries win over verbose aggregator names.
 pub fn parse_models_dev_payload(
     payload: &serde_json::Value,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
@@ -394,6 +459,7 @@ pub fn parse_models_dev_payload(
             if clean_name.is_empty() {
                 continue;
             }
+            // Prefer entries whose original label is already clean (no vendor prefix or `(latest)` tag).
             let had_vendor_prefix = VENDOR_PREFIX_RE.is_match(raw_name.trim());
             let had_latest = LATEST_TAG_RE.is_match(raw_name);
             let score = if had_vendor_prefix { 0 } else { 2 } + if had_latest { 0 } else { 1 };
@@ -424,6 +490,7 @@ pub fn parse_models_dev_payload(
     (names, token_casing)
 }
 
+/// Reads and deserializes `<jcode_dir>/models-dev-names-cache.json`, returning `None` if absent or invalid.
 pub fn load_models_dev_cache(jcode_dir: &Path) -> Option<ModelsDevNameCache> {
     let cache_path = get_models_dev_cache_path(jcode_dir);
     let content = fs::read_to_string(cache_path).ok()?;
@@ -431,6 +498,11 @@ pub fn load_models_dev_cache(jcode_dir: &Path) -> Option<ModelsDevNameCache> {
     Some(cache)
 }
 
+/// Downloads `models.json`, parses clean names and token casings, and atomically writes the cache file.
+///
+/// URL precedence: explicit `url_override` -> `T3CODE_JCODE_MODELS_DEV_URL` -> legacy
+/// `JCODE_MODELS_DEV_URL` -> `DEFAULT_MODELS_DEV_URL`. Returns `None` on HTTP/network failure,
+/// invalid JSON, or an empty parsed map (preserving any prior cache on disk untouched).
 pub async fn refresh_models_dev_cache(
     jcode_dir: &Path,
     url_override: Option<&str>,
@@ -471,9 +543,16 @@ pub async fn refresh_models_dev_cache(
     Some(cache)
 }
 
+/// Process-wide set of `jcode_dir` paths currently running a background `models.dev` refresh,
+/// preventing concurrent duplicate HTTP fetches for the same directory.
 static IN_FLIGHT_REFRESHES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Schedules a non-blocking `models.dev` cache refresh on Tokio if enabled and stale/missing.
+///
+/// Returns immediately when `config.models_dev_sync` is `false`, when a non-empty cache newer
+/// than `MODELS_DEV_CACHE_TTL_MS` (`24h`) already exists, or when an in-flight refresh for
+/// `jcode_dir` is already active. Uses a `15_000 ms` HTTP timeout.
 pub fn maybe_background_refresh_models_dev(config: &AcpConfig, jcode_dir: &Path) {
     if !config.models_dev_sync {
         return;
@@ -504,6 +583,10 @@ pub fn maybe_background_refresh_models_dev(config: &AcpConfig, jcode_dir: &Path)
     });
 }
 
+/// Builds a 3-layer `ModelNameResolver` from local T3 caches, the `models.dev` cache, and J-Code caches.
+///
+/// Token-casing rules are assembled in increasing override order: `seed_token_casing` -> cached
+/// `models.dev` token casings -> casings extracted from local J-Code and T3 display names.
 pub fn create_model_name_resolver(
     jcode_dir: &Path,
     t3_dir: &Path,
@@ -516,6 +599,7 @@ pub fn create_model_name_resolver(
         .map(|c| c.names.clone())
         .unwrap_or_default();
 
+    // Merge token casings in precedence order: static seeds <- models.dev <- local caches.
     let mut token_casing = seed_token_casing();
     if let Some(cache) = models_dev_cache {
         for (k, v) in cache.token_casing {
@@ -544,6 +628,8 @@ pub fn create_model_name_resolver(
     }
 }
 
+/// Probes `resolver` layers in order (`t3_names` -> `models_dev_names` -> `jcode_names`),
+/// trying full slug, dot-to-hyphen full slug, bare slug, and dot-to-hyphen bare slug at each layer.
 fn lookup_across_layers(slug: &str, resolver: &ModelNameResolver) -> Option<String> {
     let lower = slug.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -570,6 +656,8 @@ fn lookup_across_layers(slug: &str, resolver: &ModelNameResolver) -> Option<Stri
     None
 }
 
+/// Returns `true` when `word` consists solely of one or more dot-separated ASCII digit segments
+/// (e.g. `"4"`, `"3.5"`, `"2.0.1"`).
 fn is_numeric_version_token(word: &str) -> bool {
     !word.is_empty()
         && word
@@ -577,6 +665,7 @@ fn is_numeric_version_token(word: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Uppercases the first character of a lowercase ASCII token (`"sonnet"` -> `"Sonnet"`).
 fn capitalize_first_ascii(lower: &str) -> String {
     let mut chars = lower.chars();
     match chars.next() {
@@ -585,6 +674,17 @@ fn capitalize_first_ascii(lower: &str) -> String {
     }
 }
 
+/// Applies heuristic formatting to a single slug token when no registry entry matched.
+///
+/// Decision rules in order:
+/// 1. Pure numeric version tokens (`"4.5"`) stay unchanged.
+/// 2. `"v"` + numeric version (`"v3.2"`) becomes `"V3.2"`.
+/// 3. Numeric version + `'b'`/`'m'`/`'k'` suffix (`"70b"`, `"128k"`, `"1.5b"`) uppercases the unit (`"70B"`, `"128K"`).
+/// 4. Digits + 1..=2 ASCII letters (`"4o"`, `"32a"`) stay lowercase (`"4o"`).
+/// 5. Exact lookup in `token_casing` (`"glm"` -> `"GLM"`, `"deepseek"` -> `"DeepSeek"`).
+/// 6. Combined `<letters><version>` via `STEM_VER_RE` (`"gpt4.1"` -> `"GPT4.1"`, `"o3"` -> `"O3"`).
+/// 7. Existing multi-character all-caps alphanumeric tokens remain unchanged.
+/// 8. Otherwise capitalizes the first ASCII character.
 fn format_fallback_token(word: &str, token_casing: &HashMap<String, String>) -> String {
     if word.is_empty() {
         return String::new();
@@ -606,7 +706,7 @@ fn format_fallback_token(word: &str, token_casing: &HashMap<String, String>) -> 
             return format!("{head}{}", last.to_ascii_uppercase());
         }
     }
-    // /^\d+[a-z]{1,2}$/
+    // Preserve compact digit+letter model tags such as `4o` or `32e` in lowercase.
     let digit_len = lower.chars().take_while(|c| c.is_ascii_digit()).count();
     if digit_len > 0 {
         let tail = &lower[digit_len..];
@@ -643,10 +743,13 @@ fn format_fallback_token(word: &str, token_casing: &HashMap<String, String>) -> 
     capitalize_first_ascii(&lower)
 }
 
+/// Returns `true` if `s` is a 1- or 2-digit ASCII integer token eligible for dotted version merging.
 fn is_short_digits(s: &str) -> bool {
     (1..=2).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Formats an unmapped model slug by stripping any `<provider>/` prefix, splitting on `-`/`_`/spaces,
+/// joining adjacent 1..=2 digit pairs with `.` (`"4"` + `"5"` -> `"4.5"`), and casing each token.
 fn format_with_dynamic_token_casing(slug: &str, token_casing: &HashMap<String, String>) -> String {
     let bare = slug.rfind('/').map(|i| &slug[i + 1..]).unwrap_or(slug);
     let mut merged: Vec<String> = Vec::new();
@@ -654,6 +757,8 @@ fn format_with_dynamic_token_casing(slug: &str, token_casing: &HashMap<String, S
         if token.is_empty() {
             continue;
         }
+        // Rejoin hyphenated major-minor version pairs (e.g. `claude-sonnet-4-5` -> `4.5`),
+        // while keeping longer numeric date stamps (`20250514`) unmerged.
         if let Some(prev) = merged.last_mut()
             && is_short_digits(prev)
             && is_short_digits(token)
@@ -671,6 +776,18 @@ fn format_with_dynamic_token_casing(slug: &str, token_casing: &HashMap<String, S
         .join(" ")
 }
 
+/// Formats a raw model slug via the 3-layer resolver (`T3` -> `models.dev` -> `J-Code` -> dynamic casing),
+/// preserving `[tag]` suffixes and trying `head:tail` / modifier-suffix fallback before heuristic title-casing.
+///
+/// Pipeline:
+/// 1. Extract and preserve trailing/inline `[tag]` blocks (`[free]`, `[beta]`, etc.).
+/// 2. Look up the base slug in `resolver` (`t3_names` -> `models_dev_names` -> `jcode_names`); if
+///    `resolver` is `None`, construct an inline fallback using `seed_token_casing`.
+/// 3. If still unmapped and the slug contains a `head:tail` tag without spaces (e.g. `llama3:8b`),
+///    resolve/format `head` and `tail` separately and rejoin with `":"`.
+/// 4. If still unmapped and the slug ends with `"-<modifier>"` from `MODIFIER_SUFFIXES`, look up
+///    the base stem and append the formatted modifier token.
+/// 5. Otherwise run `format_with_dynamic_token_casing`, then re-append extracted `[tag]` suffixes.
 pub fn format_model_display_name(raw_name: &str, resolver: Option<&ModelNameResolver>) -> String {
     let input = raw_name.trim();
     if input.is_empty() {
@@ -707,8 +824,10 @@ pub fn format_model_display_name(raw_name: &str, resolver: Option<&ModelNameReso
         }
     };
 
+    // Layer 1-3 exact/bare slug lookup.
     let mut formatted_core = lookup_across_layers(&base_without_tags, active_resolver);
 
+    // Fallback A: colon-tagged local/quantized models such as `qwen2.5:14b` or `openrouter/model:free`.
     if formatted_core.is_none()
         && let Some(colon_idx) = base_without_tags.rfind(':')
         && colon_idx > 0
@@ -725,6 +844,7 @@ pub fn format_model_display_name(raw_name: &str, resolver: Option<&ModelNameReso
         }
     }
 
+    // Fallback B: known trailing `-<modifier>` suffix where the base stem hits a registry layer.
     if formatted_core.is_none() {
         let lower = base_without_tags.to_ascii_lowercase();
         for suffix in MODIFIER_SUFFIXES {
@@ -740,6 +860,7 @@ pub fn format_model_display_name(raw_name: &str, resolver: Option<&ModelNameReso
         }
     }
 
+    // Fallback C: heuristic token-by-token formatting with learned brand/acronym casing.
     let core = formatted_core.unwrap_or_else(|| {
         format_with_dynamic_token_casing(&base_without_tags, &active_resolver.token_casing)
     });
@@ -751,6 +872,11 @@ pub fn format_model_display_name(raw_name: &str, resolver: Option<&ModelNameReso
     }
 }
 
+/// Appends a compact provider short badge (`"(<provider_short_label>)"`) to a model display name.
+///
+/// Unwraps any trailing parenthetical qualifier on `display_name` (such as `"Model (Preview)"` ->
+/// `"Model Preview"`) so the final string avoids nested or double trailing parentheses. Returns
+/// the cleaned name untouched when `provider_short_label` is empty.
 pub fn format_model_with_provider_label(display_name: &str, provider_short_label: &str) -> String {
     let clean = TRAILING_PAREN_RE.replace(display_name, " $1");
     let clean = MULTI_SPACE_RE.replace_all(&clean, " ").trim().to_string();

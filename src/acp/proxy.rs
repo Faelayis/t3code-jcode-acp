@@ -1,11 +1,45 @@
+//! Bidirectional JSON-RPC ACP stdio proxy connecting T3 Code to J-Code.
+//!
+//! Seven core responsibilities organized through this file:
+//! 1. **Per-thread daemon isolation**: private sockets (`--socket`), temporary daemon launch
+//!    (`--temporary-server --owner-pid`), and `IsolationCleanupGuard` process-tree/socket teardown.
+//! 2. **Outbound menu & catalog translation**: rewrites `configOptions` (`model`, `provider`,
+//!    `reasoning_effort`, `account`) and bounds T3 payloads (`256` models, `64` option choices).
+//! 3. **Inbound request adaptation**: strips/bridges MCP servers on `session/new|load|resume|fork`,
+//!    maps `session/set_model` / `session/set_reasoning_effort` / `session/set_config_option`, and clears state on `session/close`.
+//! 4. **Zero-token local slash commands**: handles `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`,
+//!    `/status`, etc., while honoring J-Code's leading-space escape (`" /cmd"`).
+//! 5. **Local `account` & `provider` switching**: updates state without a round-trip and emits
+//!    `config_option_update` notifications.
+//! 6. **Recovery & compatibility**: single retry on broken-pipe respawn after Antigravity account switch
+//!    and suppression of spurious unsupported `reasoning_effort` errors.
+//! 7. **Main Tokio `select!` pump**: duplexes stdin/child stdout with `$skill` rewrites, plan updates,
+//!    inline token counters, and graceful shutdown.
+//!
+//! Additional protocol invariants:
+//! - **Non-auth error remapping (no 429 auto-switch)**: J-Code `-32000` (`JSONRPC_SERVER_ERROR`)
+//!   responses whose message fails `is_likely_auth_error_message` (such as rate-limit/quota 429
+//!   or invalid-parameter errors) are remapped to `-32602` or `-32603` so T3 Code does not open
+//!   an auth prompt, and Antigravity accounts are never auto-switched automatically.
+//! - **Shared-daemon opt-out**: setting `T3CODE_JCODE_SHARED_DAEMON=1` (`JCODE_SHARED_DAEMON=1`),
+//!   `JCODE_SOCKET`, or passing `--socket` disables per-thread isolation and reuses shared state.
+
+// Ref: refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts (session/new|load|resume|fork, -32000 auth error)
+// Ref: refs/t3code/packages/provider-acp/src/server/runtimeModel.ts (findModelConfigOption category="model")
+// Ref: refs/t3code/packages/provider-acp/src/server/sessionConfig.ts (isAcpThoughtLevelOption, MAX_OPTION_CHOICES=64)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (MAX_MODELS=256, category="model_config")
+// Ref: refs/jcode/src/cli/acp.rs (handle_request, session/set_model, session/set_reasoning_effort, session/close, leading-space escape)
+// Ref: refs/jcode/crates/jcode-app-core/src/server/lifecycle.rs (JCODE_TEMP_SERVER, JCODE_SERVER_OWNER_PID, metadata_path)
+// Ref: refs/jcode/crates/jcode-app-core/src/server/socket.rs (sibling debug socket cleanup)
+
 use crate::accounts::discovery::{
-    ActiveAccountState, find_account_choice_value, get_t3_acp_model_options_cache_path,
-    list_selectable_antigravity_accounts, read_account_state_file,
-    resolve_active_antigravity_account, write_account_state_file,
+    ActiveAccountState, find_account_choice_value, list_selectable_antigravity_accounts,
+    read_account_state_file, resolve_active_antigravity_account, write_account_state_file,
 };
 use crate::accounts::switch_ag::execute_switch_ag;
 use crate::acp::catalog::{
-    LoadedCatalogBundle, build_model_reasoning_meta, format_exposed_model_name, load_catalog,
+    LoadedCatalogBundle, bound_models_for_t3, build_model_reasoning_meta,
+    format_exposed_model_name, load_catalog,
 };
 use crate::acp::labels::{
     EFFORT_SORT_ORDER, PREFERRED_EFFORT_ORDER, extract_bare_model_slug,
@@ -21,16 +55,20 @@ use crate::acp::skills::{
 };
 use crate::acp::tokens::{TokenTracker, read_tokens_config, write_tokens_config};
 use crate::acp::types::{
-    InFlightPrompt, PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3ReasoningSpec,
+    InFlightPrompt, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR,
+    PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_OPTION_CHOICES,
+    T3ReasoningSpec,
 };
 use crate::bridge::mcp_state::{
     ExtraMcpServer, find_header_ignore_case, merge_headers_case_insensitive, parse_acp_mcp_servers,
+    read_configured_jcode_mcp_names_for_cwd,
 };
+use crate::commands::setup::clear_model_caches;
 use crate::core::config::{
     AcpConfigPatch, normalize_account_source, normalize_provider_id_list, read_acp_config,
     update_acp_config,
 };
-use crate::core::model_names::{get_models_dev_cache_path, maybe_background_refresh_models_dev};
+use crate::core::model_names::maybe_background_refresh_models_dev;
 use crate::core::paths::{
     AppPaths, atomic_write_json_pretty, env_with_fallback, non_empty_env, package_version,
     unix_millis_now,
@@ -52,32 +90,70 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
+/// Matches J-Code `usage --no-update` ASCII progress bars (`█`/`░` runs followed by `<N>%`).
+///
+/// Used by `/usage` to invert J-Code's consumed percentage into remaining capacity (`■`/`□` and
+/// `<N>% left`) so non-Antigravity bars match `/ag` quota output formatting.
 static USAGE_BAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([█░]+)(\s+)(\d+)%").expect("valid regex"));
 
+/// T3 Code MCP bridge credentials, workspace path, and external session servers captured inbound.
+///
+/// Populated from `session/new`, `session/load`, `session/resume`, and `session/fork` parameters
+/// before the proxy replaces `params.mcpServers` with `[]` (J-Code rejects session-scoped MCP
+/// arrays natively) and persisted via `BridgeState` for `mcp-bridge` and `agy-shim`.
 #[derive(Default)]
 struct CapturedMcpState {
+    /// Primary T3 Code MCP bridge endpoint URL extracted from the `t3-code` server definition.
     endpoint: String,
+    /// `Authorization` header value paired with `endpoint` for T3 MCP bridge HTTP requests.
     authorization: String,
+    /// `t3-tool-exposure` header controlling which T3 MCP tools are surfaced through the bridge.
     tool_exposure: String,
+    /// Case-insensitively merged HTTP headers forwarded when connecting to T3's MCP bridge.
     headers: BTreeMap<String, String>,
+    /// Most recent non-empty workspace directory (`cwd`) seen on session initialization/forking.
     cwd: String,
+    /// All non-`t3-code` session servers from `params.mcpServers`, including `/mcp/up/<name>` gateway URLs.
     session_mcp_servers: Option<Vec<ExtraMcpServer>>,
+    /// Subset of `session_mcp_servers` not already configured natively in J-Code for `cwd`.
     jcode_extra_mcp_servers: Option<Vec<ExtraMcpServer>>,
 }
 
+// ---------------------------------------------------------------------------
+// Part 1: Per-thread daemon isolation & cleanup guard
+// ---------------------------------------------------------------------------
+
+/// RAII guard owning the per-instance `jcode serve` daemon and temporary isolation files.
+///
+/// Ensures the private daemon process tree, private socket (`*.sock`), sibling debug/lock/server
+/// metadata files, and per-instance `BridgeState` / Antigravity state JSON files are cleaned up on
+/// `/close`, stdin EOF, `Ctrl+C`, spawn errors, or unexpected drops.
 struct IsolationCleanupGuard {
+    /// Whether per-thread socket and state-file isolation is active (`false` in shared-daemon mode).
     enabled: bool,
+    /// OS process ID of the temporary `jcode serve` daemon spawned by `run_cli`, if started.
     daemon_pid: Option<u32>,
+    /// Owned standard-library child handle used to terminate and reap the temporary daemon.
     daemon_child: Option<StdChild>,
+    /// Path to the serialized `BridgeState` JSON file (removed on cleanup only when `enabled`).
     bridge_state_path: PathBuf,
+    /// Path to the per-instance Antigravity state file (removed if distinct from `ag_active_path`).
     ag_state_path: PathBuf,
+    /// Global `~/.jcode/ag-active.json` path, retained as a guard so shared state is never deleted.
     ag_active_path: PathBuf,
+    /// Temporary socket path passed via `--socket` to both `jcode serve` and `jcode acp`.
     private_socket_path: Option<PathBuf>,
+    /// Idempotency latch preventing duplicate kills or file removals if `cleanup` precedes `drop`.
     cleaned: bool,
 }
 
 impl IsolationCleanupGuard {
+    /// Idempotently kills the temporary daemon process tree and deletes temporary isolation files.
+    ///
+    /// Leaves global shared files (`ag_active_path` and shared `t3-mcp-bridge.json` when
+    /// `enabled` is `false`) untouched, while cleaning sibling `<base>-debug.sock`,
+    /// `.daemon.lock`, `.spawning`, and `.server.json` files alongside `private_socket_path`.
     fn cleanup(&mut self) {
         if self.cleaned {
             return;
@@ -97,17 +173,30 @@ impl IsolationCleanupGuard {
             }
             if let Some(ref sock) = self.private_socket_path {
                 let _ = fs::remove_file(sock);
+                if let Some(fname) = sock.file_name().and_then(|s| s.to_str()) {
+                    if let Some(base) = fname.strip_suffix(".sock") {
+                        let _ = fs::remove_file(sock.with_file_name(format!("{base}-debug.sock")));
+                    }
+                    let _ = fs::remove_file(sock.with_file_name(format!("{fname}.daemon.lock")));
+                    let _ = fs::remove_file(sock.with_file_name(format!("{fname}.spawning")));
+                    let _ = fs::remove_file(sock.with_file_name(format!("{fname}.server.json")));
+                }
             }
         }
     }
 }
 
 impl Drop for IsolationCleanupGuard {
+    /// Runs `cleanup` automatically when the guard leaves scope on normal exit or panic.
     fn drop(&mut self) {
         self.cleanup();
     }
 }
 
+/// Terminates `pid` and its descendant process tree during isolated daemon teardown.
+///
+/// Runs `taskkill /T /F /PID` on Windows or `kill -TERM` on Unix with detached stdio, ignoring
+/// failures when the process has already exited.
 fn kill_process_tree(pid: u32) {
     if cfg!(windows) {
         let _ = StdCommand::new("taskkill")
@@ -126,6 +215,10 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
+/// Generates an 8-character lowercase hex identifier from epoch nanoseconds and process ID.
+///
+/// Mixes `SystemTime` nanos with `std::process::id()` via a 64-bit golden-ratio multiplier so
+/// concurrent proxy processes receive distinct temp socket and state filenames without extra crates.
 fn random_hex_8() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -135,40 +228,58 @@ fn random_hex_8() -> String {
     format!("{:08x}", (mix ^ (mix >> 32)) as u32)
 }
 
-fn read_configured_jcode_mcp_names(paths: &AppPaths) -> HashSet<String> {
-    let mut names = HashSet::new();
-    let mut add_from_record = |val: Option<&Value>| {
-        let Some(obj) = val.and_then(|v| v.as_object()) else {
-            return;
-        };
-        for (name, cfg) in obj {
-            if let Some(entry) = cfg.as_object() {
-                if entry.get("disabled").and_then(|v| v.as_bool()) == Some(true)
-                    || entry.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-                {
-                    continue;
-                }
-            }
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                names.insert(trimmed.to_ascii_lowercase());
-            }
-        }
-    };
-
-    if let Ok(content) = fs::read_to_string(paths.jcode_dir.join("mcp.json"))
-        && let Ok(parsed) = serde_json::from_str::<Value>(&content)
-    {
-        add_from_record(parsed.get("servers"));
-    }
-    if let Ok(content) = fs::read_to_string(paths.home_dir.join(".claude.json"))
-        && let Ok(parsed) = serde_json::from_str::<Value>(&content)
-    {
-        add_from_record(parsed.get("mcpServers"));
-    }
-    names
+/// Returns `true` if `obj` represents the ACP model selector (`category == "model"` or `id == "model"`).
+fn is_model_config_option(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("category").and_then(|v| v.as_str()) == Some("model")
+        || obj.get("id").and_then(|v| v.as_str()) == Some("model")
 }
 
+/// Returns `true` if `obj` represents an ACP thought/reasoning-effort select option.
+///
+/// Mirrors T3 Code's `isAcpThoughtLevelOption` check (`id == "reasoning_effort"`,
+/// `category == "thought_level"`, `category == "thinking"` with `type == "select"`, or any ID
+/// recognized by `is_reasoning_option_id`).
+fn is_thought_config_option(obj: &serde_json::Map<String, Value>) -> bool {
+    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let cat = obj.get("category").and_then(|v| v.as_str()).unwrap_or("");
+    let opt_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    id == "reasoning_effort"
+        || cat == "thought_level"
+        || (cat == "thinking" && opt_type == "select")
+        || is_reasoning_option_id(id)
+}
+
+/// Caps a `configOptions` choice list to `T3_ACP_MAX_OPTION_CHOICES` (`64`) entries for T3 Code.
+///
+/// If `current_val` is non-empty and falls outside the first 64 choices, replaces the final slot
+/// (`options[T3_ACP_MAX_OPTION_CHOICES - 1]`) with the active choice so T3's UI never drops the
+/// selected value.
+fn bound_select_options_for_t3(options: Vec<Value>, current_val: &str) -> Vec<Value> {
+    if options.len() <= T3_ACP_MAX_OPTION_CHOICES {
+        return options;
+    }
+    let mut bounded: Vec<Value> = options
+        .iter()
+        .take(T3_ACP_MAX_OPTION_CHOICES)
+        .cloned()
+        .collect();
+    if !current_val.is_empty()
+        && !bounded
+            .iter()
+            .any(|o| o.get("value").and_then(|v| v.as_str()) == Some(current_val))
+        && let Some(cur) = options
+            .iter()
+            .find(|o| o.get("value").and_then(|v| v.as_str()) == Some(current_val))
+    {
+        bounded[T3_ACP_MAX_OPTION_CHOICES - 1] = cur.clone();
+    }
+    bounded
+}
+
+/// Serializes a non-null JSON-RPC `id` (`Value`) into a canonical `HashMap` lookup key.
+///
+/// Returns `None` for JSON `null` (notifications without an ID) and compact JSON text for numeric
+/// or string request identifiers.
 fn json_id_key(id: &Value) -> Option<String> {
     if id.is_null() {
         None
@@ -177,52 +288,90 @@ fn json_id_key(id: &Value) -> Option<String> {
     }
 }
 
+/// Mutable session, catalog, MCP, and retry state maintained for one ACP proxy process lifetime.
 struct ProxyState {
+    /// Resolved host filesystem directories and executable paths (`T3CODE_HOME`, `JCODE_HOME`, `jcode`, `agy-shim`).
     paths: AppPaths,
+    /// Environment overrides applied to synchronous `jcode` CLI probes (such as `JCODE_ANTIGRAVITY_CLI`).
     jcode_cli_env: Vec<(String, String)>,
+    /// Whether this proxy uses an isolated daemon socket and per-instance state files.
     isolated_socket_enabled: bool,
+    /// Path where `CapturedMcpState` is serialized as `BridgeState` for `mcp-bridge` and `agy-shim`.
     bridge_state_path: PathBuf,
+    /// Per-instance Antigravity active-account state path (equals `ag_active_path` in shared mode).
     ag_instance_state_path: PathBuf,
+    /// Global `~/.jcode/ag-active.json` state file path used when persisting shared account switches.
     ag_active_path: PathBuf,
+    /// Path to `tokens-config.json` controlling turn summary token footers (`/tokens on|off`).
     tokens_config_path: PathBuf,
+    /// Path to `acp-model-catalog-cache.json` storing fingerprinted routes and provider info.
     model_catalog_cache_path: PathBuf,
+    /// Catalog cache TTL in milliseconds (`T3CODE_JCODE_CATALOG_CACHE_TTL_MS`, floor `30_000` ms).
     catalog_cache_ttl_ms: u64,
+    /// OS PID of the isolated `jcode serve` daemon so account switches can terminate stale `agy` children.
     daemon_pid: Option<u32>,
 
+    /// Latest T3 MCP bridge endpoint, headers, `cwd`, and session MCP servers intercepted inbound.
     captured_mcp: CapturedMcpState,
+    /// Assembled multi-provider catalog, ACP config, name resolver, and provider registry.
     bundle: LoadedCatalogBundle,
+    /// Most recent exposed model ID requested by T3 Code or resolved from `resolve_model_and_provider`.
     last_requested_exposed_id: Option<String>,
+    /// Active exposed ACP `modelId` currently reflected in T3 Code's model menu.
     current_exposed_model_id: String,
+    /// Active canonical lowercase provider prefix (falls back to `"antigravity"` when empty).
     current_provider_prefix: String,
+    /// Sticky provider selection keyed by exposed `UnifiedModelEntry::id` across model switches.
     selected_provider_by_model: HashMap<String, String>,
+    /// Active lowercase reasoning effort level (initialized to `"medium"`).
     current_effort: String,
+    /// Most recent rewritten `configOptions` array sent to T3 Code, reused for fallback snapshots.
     last_rewritten_config_options: Vec<Value>,
+    /// Pending `reasoning_effort` requests keyed by `json_id_key` for unsupported-error suppression.
     pending_reasoning_effort_reqs: HashMap<String, PendingReasoningReq>,
+    /// Cached per-model reasoning metadata read from T3 Code's `~/.t3/caches/*.json` files.
     t3_model_reasoning_map: HashMap<String, T3ReasoningSpec>,
+    /// Reasoning effort choices last advertised by J-Code, reused when building fallback menus.
     advertised_jcode_effort_options: Vec<ReasoningOptionInfo>,
+    /// Command names treated as un-prefixed built-in slash commands when normalizing `availableCommands`.
     known_commands: HashSet<String>,
+    /// Last raw `availableCommands` payload received from J-Code for zero-round-trip `/reload`.
     last_raw_available_commands: Vec<Value>,
 
+    /// Most recent non-empty workspace `cwd` seen across session requests.
     current_session_cwd: String,
+    /// Per-session workspace `cwd` map updated on session setup/responses and cleared on `session/close`.
     session_cwd_by_session_id: HashMap<String, String>,
+    /// Pending `session/new` and `session/fork` request IDs mapped to their `cwd` until `sessionId` returns.
     pending_session_new_cwd_by_req_id: HashMap<String, String>,
 
+    /// Last observed Antigravity account state for detecting external switches before `session/prompt`.
     session_ag_account: ActiveAccountState,
+    /// In-flight `session/prompt` payloads buffered during a pending Antigravity runtime respawn.
     in_flight_prompts: HashMap<String, InFlightPrompt>,
+    /// Sessions whose Antigravity runtime was reset and whose next prompt gets one broken-pipe retry.
     pending_ag_runtime_respawn_sessions: HashSet<String>,
 
+    /// Stateful translator converting J-Code `todo` tool updates into ACP `plan_update` events.
     plan_tracker: PlanTracker,
+    /// Stateful per-tool inline token estimator, compaction detector, and turn footer formatter.
     token_tracker: TokenTracker,
+    /// Unbounded channel sender feeding serialized JSON-RPC lines to the stdout writer task.
     out_tx: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl ProxyState {
+    /// Serializes `val` as compact JSON and sends it to the stdout writer task, ignoring channel errors.
     fn emit_json(&self, val: &Value) {
         if let Ok(s) = serde_json::to_string(val) {
             let _ = self.out_tx.send(s);
         }
     }
 
+    /// Emits a synthetic ACP `session/update` `agent_message_chunk` text notification for `session_id`.
+    ///
+    /// Used to surface local slash-command output, turn token footers, and external Antigravity
+    /// account-switch notices directly inside T3 Code's chat stream without invoking J-Code.
     fn emit_chat_chunk(&self, session_id: &str, text: &str) {
         self.emit_json(&json!({
             "jsonrpc": "2.0",
@@ -237,6 +386,7 @@ impl ProxyState {
         }));
     }
 
+    /// Returns the active canonical provider prefix, defaulting to `"antigravity"` when empty.
     fn current_provider_prefix(&self) -> &str {
         if self.current_provider_prefix.is_empty() {
             "antigravity"
@@ -245,6 +395,10 @@ impl ProxyState {
         }
     }
 
+    /// Rebuilds `self.bundle` from `load_catalog`, optionally bypassing the on-disk catalog cache.
+    ///
+    /// Local `/clear` and `/provider` mutations pass `bypass_cache = true` so updated provider
+    /// allowlists/denylists and newly discovered routes take effect immediately.
     fn reload_catalog_bundle(&mut self, bypass_cache: bool) {
         self.bundle = load_catalog(
             &self.paths,
@@ -255,6 +409,7 @@ impl ProxyState {
         );
     }
 
+    /// Resolves the active Antigravity account using `account_source` and per-instance state when isolated.
     fn read_active_ag_account(&self) -> ActiveAccountState {
         let inst = if self.isolated_socket_enabled {
             Some(self.ag_instance_state_path.as_path())
@@ -264,6 +419,11 @@ impl ProxyState {
         resolve_active_antigravity_account(self.bundle.acp_config.account_source, inst, &self.paths)
     }
 
+    /// Atomically writes `BridgeState` JSON to `self.bridge_state_path` for `mcp-bridge` and `agy-shim`.
+    ///
+    /// Merges captured T3 headers with `T3_ACP_MCP_ENDPOINT`, `T3_ACP_MCP_AUTHORIZATION`, and
+    /// `T3_ACP_MCP_TOOL_EXPOSURE` environment fallbacks; skips writing when neither an endpoint nor
+    /// any non-empty `session_mcp_servers` entry has been observed.
     fn sync_t3_mcp_bridge_state(&self) {
         let endpoint = if !self.captured_mcp.endpoint.is_empty() {
             self.captured_mcp.endpoint.clone()
@@ -334,6 +494,12 @@ impl ProxyState {
         let _ = atomic_write_json_pretty(&self.bridge_state_path, &payload);
     }
 
+    /// Extracts workspace `cwd`, T3 MCP bridge auth/headers, and session MCP servers from session params.
+    ///
+    /// Invoked on `session/new`, `session/load`, `session/resume`, and `session/fork` before
+    /// `transform_inbound` strips `params.mcpServers`. Separates T3's `t3-code` endpoint from
+    /// user session servers (`session_mcp_servers`), filters out servers already configured natively
+    /// in J-Code for `cwd` into `jcode_extra_mcp_servers`, and persists `BridgeState` to disk.
     fn capture_mcp_state_from_session_params(
         &mut self,
         params: &serde_json::Map<String, Value>,
@@ -406,7 +572,12 @@ impl ProxyState {
             }
 
             if !parsed.other_servers.is_empty() || is_session_new {
-                let configured = read_configured_jcode_mcp_names(&self.paths);
+                let cwd_opt = if self.captured_mcp.cwd.is_empty() {
+                    None
+                } else {
+                    Some(self.captured_mcp.cwd.as_str())
+                };
+                let configured = read_configured_jcode_mcp_names_for_cwd(&self.paths, cwd_opt);
                 let jcode_extra: Vec<ExtraMcpServer> = parsed
                     .other_servers
                     .iter()
@@ -420,6 +591,11 @@ impl ProxyState {
         self.sync_t3_mcp_bridge_state();
     }
 
+    /// Builds a synthetic ACP `"provider"` select config option (`category: "model_config"`).
+    ///
+    /// Lists every `ProviderRoute` supporting `active_model`, marking `active_provider` (or
+    /// `entry.providers[0]` if unmatched) as `currentValue`. Returns `None` when `active_model` is
+    /// absent from the catalog or exposes no routes.
     fn build_provider_config_option(
         &self,
         active_model: &str,
@@ -460,6 +636,11 @@ impl ProxyState {
         }))
     }
 
+    /// Builds a synthetic ACP `"account"` select config option (`category: "model_config"`) for Antigravity.
+    ///
+    /// Emitted only when `active_provider` or `active_model` targets `"antigravity"` and at least
+    /// one selectable T3/native Antigravity account exists; derives `currentValue` from
+    /// `self.session_ag_account`.
     fn build_antigravity_account_config_option(
         &self,
         active_model: &str,
@@ -502,6 +683,12 @@ impl ProxyState {
         }))
     }
 
+    /// Builds a `configOptions` array locally when replying without a fresh J-Code response.
+    ///
+    /// Used after local `/ag`, `/provider`, `/clear`, `account` config changes, or suppressed
+    /// `reasoning_effort` errors: refreshes `model`/`reasoning_effort` `currentValue` inside
+    /// `last_rewritten_config_options` and re-injects current `provider` and `account` menus, or
+    /// synthesizes minimal options if no prior `configOptions` have been cached.
     fn build_fallback_config_options(&self) -> Vec<Value> {
         let active_model = self
             .last_requested_exposed_id
@@ -522,8 +709,7 @@ impl ProxyState {
                 })
                 .map(|opt| {
                     let mut obj = opt.as_object().cloned().unwrap_or_default();
-                    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    if id == "model" && !active_model.is_empty() {
+                    if is_model_config_option(&obj) && !active_model.is_empty() {
                         let has_opt =
                             obj.get("options")
                                 .and_then(|v| v.as_array())
@@ -539,14 +725,9 @@ impl ProxyState {
                                 Value::String(active_model.to_string()),
                             );
                         }
-                    } else {
-                        let cat = obj.get("category").and_then(|v| v.as_str()).unwrap_or("");
-                        let is_reasoning = id == "reasoning_effort"
-                            || cat == "thought_level"
-                            || is_reasoning_option_id(id);
-                        if is_reasoning && !self.current_effort.is_empty() {
-                            let has_eff = obj
-                                .get("options")
+                    } else if is_thought_config_option(&obj) && !self.current_effort.is_empty() {
+                        let has_eff =
+                            obj.get("options")
                                 .and_then(|v| v.as_array())
                                 .is_some_and(|arr| {
                                     arr.iter().any(|o| {
@@ -554,12 +735,11 @@ impl ProxyState {
                                             == Some(self.current_effort.as_str())
                                     })
                                 });
-                            if has_eff {
-                                obj.insert(
-                                    "currentValue".to_string(),
-                                    Value::String(self.current_effort.clone()),
-                                );
-                            }
+                        if has_eff {
+                            obj.insert(
+                                "currentValue".to_string(),
+                                Value::String(self.current_effort.clone()),
+                            );
                         }
                     }
                     Value::Object(obj)
@@ -569,7 +749,7 @@ impl ProxyState {
             let mut out = Vec::new();
             let mut inserted_provider = false;
             for opt in model_base {
-                let is_model = opt.get("id").and_then(|v| v.as_str()) == Some("model");
+                let is_model = opt.as_object().is_some_and(is_model_config_option);
                 out.push(opt);
                 if is_model
                     && !inserted_provider
@@ -635,6 +815,12 @@ impl ProxyState {
         fallback
     }
 
+    /// Resolves a T3 model request into `(exposed_id, provider_id, jcode_target, route)`.
+    ///
+    /// Updates `last_requested_exposed_id`, `current_provider_prefix`, and (on catalog matches)
+    /// `selected_provider_by_model`. Checks `"default"`, exact/lowercase `route_by_provider_and_raw`,
+    /// `<provider>/<model>` or `<provider>:<model>` prefixes, `model_by_id`/`raw_bare_to_exposed`,
+    /// and uncataloged provider-qualified fallbacks, applying any matching effort `variants` entry.
     fn resolve_model_and_provider(
         &mut self,
         requested_value: &str,
@@ -657,10 +843,12 @@ impl ProxyState {
         let mut entry = None;
         let mut forced_provider = explicit_provider_id.map(|s| s.trim().to_ascii_lowercase());
 
+        // 1. `"default"` resolves to the highest-ranked model in the catalog.
         if requested_value == "default" && !catalog.exposed_list.is_empty() {
             entry = Some(catalog.exposed_list[0].clone());
         }
 
+        // 2. Exact or lowercase `<provider>:<raw>` / `<provider>/<raw>` route index lookup.
         if entry.is_none()
             && let Some(hit) = catalog
                 .route_by_provider_and_raw
@@ -677,6 +865,7 @@ impl ProxyState {
             }
         }
 
+        // 3. Split `<provider>/<rest>` or `<provider>:<rest>` when the prefix is a known provider.
         if entry.is_none() {
             let slash = requested_value.find('/');
             let colon = requested_value.find(':');
@@ -715,6 +904,7 @@ impl ProxyState {
             }
         }
 
+        // 4. Bare exposed ID, normalized merge key, or bare raw slug lookup.
         if entry.is_none() {
             entry = catalog
                 .model_by_id
@@ -745,6 +935,8 @@ impl ProxyState {
             }
         }
 
+        // 5. Pick the route (explicit provider > per-model sticky provider > primary route) and
+        //    swap in any effort-specific variant slug when `variants` defines `effort`.
         if let Some(ent) = entry {
             let preferred_from_map = self.selected_provider_by_model.get(&ent.id);
             let route = forced_provider
@@ -772,6 +964,8 @@ impl ProxyState {
             }
         }
 
+        // 6. Uncataloged fallback: normalize `<provider>/<model>` to `<provider>:<model>`, pass
+        //    `<provider>:<model>` through, or qualify bare strings with `forced_provider`/current.
         let colon_idx = requested_value.find(':');
         let slash_idx = requested_value.find('/');
         if let Some(s_idx) = slash_idx
@@ -821,12 +1015,17 @@ impl ProxyState {
         )
     }
 
+    /// Convenience wrapper returning only the J-Code `<provider>:<model>` target for `requested_value`.
     fn resolve_target(&mut self, requested_value: &str) -> String {
         let eff = self.current_effort.clone();
         self.resolve_model_and_provider(requested_value, None, &eff)
             .2
     }
 
+    /// Reverse-maps an outbound J-Code model string back to `(exposed_id, provider_id)` without mutating state.
+    ///
+    /// Handles `None`/empty strings, `"default"`, `<provider>:<raw>` routes, and bare model slugs,
+    /// preserving sticky provider selections when multiple routes share one exposed model ID.
     fn map_raw_to_route(&self, raw_value: Option<&str>) -> (String, String) {
         let fallback_exposed = self
             .last_requested_exposed_id
@@ -937,11 +1136,25 @@ impl ProxyState {
         (exposed_id, fallback_provider)
     }
 
+    // -----------------------------------------------------------------------
+    // Part 2: Outbound config-option / menu rewriting (`model`, `provider`, `account`, `reasoning_effort`)
+    // -----------------------------------------------------------------------
+
+    /// Rewrites J-Code's `configOptions` array into T3 Code's unified `model`, `provider`,
+    /// `reasoning_effort`, and `account` controls.
+    ///
+    /// Maps the current raw model back to its exposed catalog ID, syncs `current_exposed_model_id` /
+    /// `current_provider_prefix` / `current_effort`, detects effort-encoded Antigravity `variants`,
+    /// strips upstream `account`/`provider` entries to prevent duplicates, normalizes labels and
+    /// `thought_level` categories, bounds dropdowns to T3's `256`-model / `64`-choice caps, and
+    /// caches the result in `last_rewritten_config_options`.
     fn rewrite_config_options(&mut self, config_options: &[Value]) -> Vec<Value> {
+        // Resolve the active exposed model/provider from the incoming `model` config option.
         let raw_model_val = config_options
             .iter()
-            .find(|opt| opt.get("id").and_then(|v| v.as_str()) == Some("model"))
-            .and_then(|opt| opt.get("currentValue"))
+            .filter_map(|opt| opt.as_object())
+            .find(|obj| is_model_config_option(obj))
+            .and_then(|obj| obj.get("currentValue"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let mapped = if !raw_model_val.is_empty() {
@@ -965,6 +1178,7 @@ impl ProxyState {
             self.current_provider_prefix = active_provider_for_config.clone();
         }
 
+        // Check whether the selected route encodes reasoning effort as model-slug `variants`.
         let active_variant_map = self
             .bundle
             .catalog
@@ -1011,13 +1225,11 @@ impl ProxyState {
                 continue;
             };
             let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            // Drop any upstream `account`/`provider` selectors; the proxy builds canonical ones.
             if id == "account" || id == "provider" {
                 continue;
             }
-            let cat = obj.get("category").and_then(|v| v.as_str()).unwrap_or("");
-            let is_reasoning =
-                id == "reasoning_effort" || cat == "thought_level" || is_reasoning_option_id(id);
-            if is_reasoning {
+            if is_thought_config_option(obj) {
                 saw_reasoning = true;
                 let mut effective_cur = obj.get("currentValue").cloned().unwrap_or(Value::Null);
                 if let Some(ref ve) = variant_effort {
@@ -1039,7 +1251,9 @@ impl ProxyState {
                     self.current_effort = cv.to_ascii_lowercase();
                 }
 
+                let cur_eff_str = effective_cur.as_str().unwrap_or("");
                 if uses_variant_effort && let Some(ref vm) = active_variant_map {
+                    // Replace upstream effort choices with the route's sorted `variants` keys.
                     let mut keys: Vec<String> = vm.keys().cloned().collect();
                     keys.sort_by(|a, b| {
                         let ia = EFFORT_SORT_ORDER.iter().position(|x| *x == a).unwrap_or(99);
@@ -1047,7 +1261,11 @@ impl ProxyState {
                         ia.cmp(&ib).then_with(|| a.cmp(b))
                     });
                     let mut next = obj.clone();
-                    next.insert("currentValue".to_string(), effective_cur);
+                    next.insert(
+                        "category".to_string(),
+                        Value::String("thought_level".to_string()),
+                    );
+                    next.insert("currentValue".to_string(), effective_cur.clone());
                     let opt_name = obj
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -1056,13 +1274,13 @@ impl ProxyState {
                         "name".to_string(),
                         Value::String(to_title_case_label(opt_name)),
                     );
+                    let opts: Vec<Value> = keys
+                        .into_iter()
+                        .map(|k| json!({ "value": k, "name": format_effort_label(&k, None) }))
+                        .collect();
                     next.insert(
                         "options".to_string(),
-                        Value::Array(
-                            keys.into_iter()
-                                .map(|k| json!({ "value": k, "name": format_effort_label(&k, None) }))
-                                .collect(),
-                        ),
+                        Value::Array(bound_select_options_for_t3(opts, cur_eff_str)),
                     );
                     other_options.push(Value::Object(next));
                     continue;
@@ -1073,6 +1291,7 @@ impl ProxyState {
                     .and_then(|v| v.as_array())
                     .filter(|a| !a.is_empty())
                 {
+                    // Cache J-Code's native effort options so local snapshots retain valid choices.
                     let formatted_opts: Vec<Value> = opts_arr
                         .iter()
                         .map(|o| {
@@ -1107,7 +1326,11 @@ impl ProxyState {
                         })
                         .collect();
                     let mut next = obj.clone();
-                    next.insert("currentValue".to_string(), effective_cur);
+                    next.insert(
+                        "category".to_string(),
+                        Value::String("thought_level".to_string()),
+                    );
+                    next.insert("currentValue".to_string(), effective_cur.clone());
                     let opt_name = obj
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -1116,12 +1339,19 @@ impl ProxyState {
                         "name".to_string(),
                         Value::String(to_title_case_label(opt_name)),
                     );
-                    next.insert("options".to_string(), Value::Array(formatted_opts));
+                    next.insert(
+                        "options".to_string(),
+                        Value::Array(bound_select_options_for_t3(formatted_opts, cur_eff_str)),
+                    );
                     other_options.push(Value::Object(next));
                     continue;
                 }
 
                 let mut next = obj.clone();
+                next.insert(
+                    "category".to_string(),
+                    Value::String("thought_level".to_string()),
+                );
                 next.insert("currentValue".to_string(), effective_cur);
                 if let Some(opt_name) = obj
                     .get("name")
@@ -1137,7 +1367,8 @@ impl ProxyState {
                 continue;
             }
 
-            if id != "model" {
+            if !is_model_config_option(obj) {
+                // Title-case non-model option names/choices and cap dropdown length to 64.
                 if let Some(opts_arr) = obj
                     .get("options")
                     .and_then(|v| v.as_array())
@@ -1173,7 +1404,14 @@ impl ProxyState {
                             Value::Object(next_o)
                         })
                         .collect();
-                    next.insert("options".to_string(), Value::Array(mapped_opts));
+                    let cur_val = obj
+                        .get("currentValue")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    next.insert(
+                        "options".to_string(),
+                        Value::Array(bound_select_options_for_t3(mapped_opts, cur_val)),
+                    );
                     other_options.push(Value::Object(next));
                 } else {
                     other_options.push(opt.clone());
@@ -1181,6 +1419,7 @@ impl ProxyState {
                 continue;
             }
 
+            // Rewrite the `model` selector using the deduplicated catalog bounded to 256 entries.
             if self.bundle.catalog.exposed_list.is_empty() {
                 let mut next = obj.clone();
                 next.insert(
@@ -1215,15 +1454,17 @@ impl ProxyState {
                     }),
                 );
             }
+            let bounded_opts = bound_models_for_t3(options, "value", &active_model_for_config);
             let mut next = obj.clone();
             next.insert(
                 "currentValue".to_string(),
                 Value::String(active_model_for_config.clone()),
             );
-            next.insert("options".to_string(), Value::Array(options));
+            next.insert("options".to_string(), Value::Array(bounded_opts));
             rewritten_model_opt = Some(Value::Object(next));
         }
 
+        // Synthesize a `reasoning_effort` selector if J-Code omitted one for a variant-backed model.
         if uses_variant_effort
             && !saw_reasoning
             && let Some(ref vm) = active_variant_map
@@ -1264,6 +1505,7 @@ impl ProxyState {
             );
         }
 
+        // Order final menu descriptors: `model`, `provider`, remaining options, then `account`.
         let mut rewritten = Vec::new();
         if let Some(m) = rewritten_model_opt {
             rewritten.push(m);
@@ -1281,6 +1523,12 @@ impl ProxyState {
         rewritten
     }
 
+    /// Rewrites an ACP `models` response block (`currentModelId` and `availableModels`).
+    ///
+    /// Reverse-maps `currentModelId` to its exposed catalog ID, populates `availableModels` from
+    /// `bundle.catalog.exposed_list` with conditional `_meta` reasoning metadata (omitting static
+    /// `_meta` on multi-provider models so T3 probes `Provider`/`Account`), ensures `mapped_current`
+    /// is retained, and caps the list to `T3_ACP_MAX_MODELS` (`256`).
     fn rewrite_models_block(&mut self, models: &serde_json::Map<String, Value>) -> Value {
         let raw_cur = models.get("currentModelId").and_then(|v| v.as_str());
         let (mapped_current, mapped_provider) = self.map_raw_to_route(raw_cur);
@@ -1338,15 +1586,103 @@ impl ProxyState {
             );
         }
 
+        let bounded_models = bound_models_for_t3(available_models, "modelId", &mapped_current);
         let mut next = models.clone();
         next.insert("currentModelId".to_string(), Value::String(mapped_current));
-        next.insert(
-            "availableModels".to_string(),
-            Value::Array(available_models),
-        );
+        next.insert("availableModels".to_string(), Value::Array(bounded_models));
         Value::Object(next)
     }
 
+    /// Applies an inbound reasoning-effort change (`session/set_reasoning_effort` or `configId == "reasoning_effort"`).
+    ///
+    /// When the active model/provider encodes effort in model-slug `variants` (e.g. Antigravity
+    /// thinking tiers) and `session_id` is non-empty, rewrites the call into a `model` selection
+    /// (`session/set_config_option` with `configId: "model"`). Otherwise forwards the effort
+    /// request and stores a `PendingReasoningReq` so unsupported-effort errors can be masked.
+    fn apply_reasoning_effort_request(
+        &mut self,
+        msg: Value,
+        val_str: &str,
+        session_id: &str,
+    ) -> Value {
+        let eff = val_str.trim().to_ascii_lowercase();
+        if !eff.is_empty() {
+            let active_exposed = self
+                .last_requested_exposed_id
+                .as_deref()
+                .unwrap_or(&self.current_exposed_model_id);
+            let current_prov = self.current_provider_prefix().to_string();
+            let variant_target = self
+                .bundle
+                .catalog
+                .model_by_id
+                .get(active_exposed)
+                .or_else(|| {
+                    self.bundle
+                        .catalog
+                        .model_by_id
+                        .get(&active_exposed.to_ascii_lowercase())
+                })
+                .and_then(|ent| {
+                    ent.providers
+                        .iter()
+                        .find(|p| p.provider_id == current_prov)
+                        .or_else(|| ent.providers.first())
+                })
+                .and_then(|r| r.variants.as_ref())
+                .and_then(|vm| vm.get(&eff))
+                .cloned();
+
+            if let Some(target_val) = variant_target
+                && !session_id.is_empty()
+            {
+                self.current_effort = eff;
+                let mut next = msg;
+                if let Some(obj_mut) = next.as_object_mut() {
+                    obj_mut.insert(
+                        "method".to_string(),
+                        Value::String("session/set_config_option".to_string()),
+                    );
+                }
+                if let Some(p) = next.get_mut("params").and_then(|v| v.as_object_mut()) {
+                    p.insert("configId".to_string(), Value::String("model".to_string()));
+                    p.insert("value".to_string(), Value::String(target_val));
+                }
+                return next;
+            }
+
+            let prev_effort = self.current_effort.clone();
+            self.current_effort = eff.clone();
+            if let Some(id_key) = msg.get("id").and_then(json_id_key) {
+                self.pending_reasoning_effort_reqs.insert(
+                    id_key,
+                    PendingReasoningReq {
+                        session_id: session_id.to_string(),
+                        requested_value: eff,
+                        prev_effort,
+                    },
+                );
+            }
+        }
+        msg
+    }
+
+    // -----------------------------------------------------------------------
+    // Part 3: Inbound ACP request rewriting (`session/*`, model/effort mapping)
+    // -----------------------------------------------------------------------
+
+    /// Adapts an inbound JSON-RPC request from T3 Code before forwarding it to `jcode acp`.
+    ///
+    /// Handles four request families:
+    /// - `session/new` / `session/load` / `session/resume` / `session/fork`: captures MCP state
+    ///   for `BridgeState`, records pending `cwd` for `new`/`fork`, and replaces `params.mcpServers`
+    ///   with `[]` because J-Code rejects session-scoped MCP server arrays.
+    /// - `session/prompt`: flushes `BridgeState` to disk so `mcp-bridge` / `agy-shim` see fresh
+    ///   auth headers and `cwd`.
+    /// - `session/set_config_option`: translates `provider` switches into `model` routes, delegates
+    ///   reasoning options to `apply_reasoning_effort_request`, and resolves `model` IDs.
+    /// - `session/set_reasoning_effort` / `session/set_model`: translates effort/model targets into
+    ///   J-Code `<provider>:<model>` routing strings.
     fn transform_inbound(&mut self, msg: Value) -> Value {
         let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
             return msg;
@@ -1355,14 +1691,26 @@ impl ProxyState {
             return msg;
         };
 
-        if method == "session/new" || method == "session/load" {
-            self.capture_mcp_state_from_session_params(params, method == "session/new");
-            if method == "session/new"
+        // Session lifecycle requests: persist T3 MCP bridge config & `cwd`, then strip `mcpServers`.
+        if matches!(
+            method,
+            "session/new" | "session/load" | "session/resume" | "session/fork"
+        ) {
+            self.capture_mcp_state_from_session_params(
+                params,
+                matches!(method, "session/new" | "session/fork"),
+            );
+            // Remember the requested `cwd` by request ID until J-Code assigns `sessionId` in the reply.
+            if matches!(method, "session/new" | "session/fork")
                 && let Some(id_key) = msg.get("id").and_then(json_id_key)
                 && let Some(cwd) = params
                     .get("cwd")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        (!self.current_session_cwd.is_empty())
+                            .then_some(self.current_session_cwd.as_str())
+                    })
             {
                 self.pending_session_new_cwd_by_req_id
                     .insert(id_key, cwd.to_string());
@@ -1381,10 +1729,12 @@ impl ProxyState {
             return msg;
         }
 
+        // Refresh `BridgeState` on each prompt in case headers or env changed mid-session.
         if method == "session/prompt" {
             self.sync_t3_mcp_bridge_state();
         }
 
+        // Translate `configOptions` mutations (`provider`, `reasoning_effort`, `model`) to J-Code targets.
         if method == "session/set_config_option" {
             let cfg_id = params
                 .get("configId")
@@ -1417,67 +1767,17 @@ impl ProxyState {
             }
 
             if (cfg_id == "reasoning_effort" || is_reasoning_option_id(cfg_id))
-                && let Some(val_str) = params.get("value").and_then(|v| v.as_str())
+                && let Some(val_str) = params
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
             {
-                let eff = val_str.trim().to_ascii_lowercase();
-                if !eff.is_empty() {
-                    let active_exposed = self
-                        .last_requested_exposed_id
-                        .as_deref()
-                        .unwrap_or(&self.current_exposed_model_id);
-                    let current_prov = self.current_provider_prefix().to_string();
-                    let variant_target = self
-                        .bundle
-                        .catalog
-                        .model_by_id
-                        .get(active_exposed)
-                        .or_else(|| {
-                            self.bundle
-                                .catalog
-                                .model_by_id
-                                .get(&active_exposed.to_ascii_lowercase())
-                        })
-                        .and_then(|ent| {
-                            ent.providers
-                                .iter()
-                                .find(|p| p.provider_id == current_prov)
-                                .or_else(|| ent.providers.first())
-                        })
-                        .and_then(|r| r.variants.as_ref())
-                        .and_then(|vm| vm.get(&eff))
-                        .cloned();
-                    let session_id = params
-                        .get("sessionId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    if let Some(target_val) = variant_target
-                        && !session_id.is_empty()
-                    {
-                        self.current_effort = eff;
-                        let mut next = msg;
-                        if let Some(p) = next.get_mut("params").and_then(|v| v.as_object_mut()) {
-                            p.insert("configId".to_string(), Value::String("model".to_string()));
-                            p.insert("value".to_string(), Value::String(target_val));
-                        }
-                        return next;
-                    }
-
-                    let prev_effort = self.current_effort.clone();
-                    self.current_effort = eff.clone();
-                    if let Some(id_key) = msg.get("id").and_then(json_id_key) {
-                        self.pending_reasoning_effort_reqs.insert(
-                            id_key,
-                            PendingReasoningReq {
-                                session_id,
-                                requested_value: eff,
-                                prev_effort,
-                            },
-                        );
-                    }
-                }
-                return msg;
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return self.apply_reasoning_effort_request(msg, &val_str, &session_id);
             }
 
             if cfg_id == "model"
@@ -1492,13 +1792,35 @@ impl ProxyState {
             }
         }
 
-        if method == "session/set_model"
-            && let Some(model_id) = params.get("modelId").and_then(|v| v.as_str())
+        // Legacy/direct reasoning-effort setter (`session/set_reasoning_effort`).
+        if method == "session/set_reasoning_effort"
+            && let Some(val_str) = params
+                .get("effort")
+                .or_else(|| params.get("reasoningEffort"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
         {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return self.apply_reasoning_effort_request(msg, &val_str, &session_id);
+        }
+
+        // Legacy/direct model setter (`session/set_model`), preserving `modelId` vs `model` key name.
+        if method == "session/set_model"
+            && let Some(model_id) = params
+                .get("modelId")
+                .or_else(|| params.get("model"))
+                .and_then(|v| v.as_str())
+        {
+            let has_model_id = params.contains_key("modelId");
             let target = self.resolve_target(model_id);
             let mut next = msg;
             if let Some(p) = next.get_mut("params").and_then(|v| v.as_object_mut()) {
-                p.insert("modelId".to_string(), Value::String(target));
+                let key = if has_model_id { "modelId" } else { "model" };
+                p.insert(key.to_string(), Value::String(target));
             }
             return next;
         }
@@ -1506,6 +1828,9 @@ impl ProxyState {
         msg
     }
 
+    /// Re-normalizes slash commands and workspace/global `$skill` entries and emits `available_commands_update`.
+    ///
+    /// Returns the emitted command descriptors (or an empty `Vec` when `session_id` is empty).
     fn emit_available_commands_update(
         &mut self,
         session_id: &str,
@@ -1534,6 +1859,10 @@ impl ProxyState {
         available
     }
 
+    /// Formats the combined `<proxy_ver>+jcode.<jcode_ver>` string advertised in `agentInfo.version`.
+    ///
+    /// Strips a leading `'v'`/`'V'` before numeric versions, collapses whitespace with `'-'`, and
+    /// avoids double-prefixing if `jcode_version` already starts with `<proxy_ver>+jcode.`.
     fn format_combined_agent_version(jcode_version: Option<&str>) -> String {
         let pkg_ver = package_version();
         let raw = jcode_version.map(str::trim).unwrap_or("");
@@ -1556,9 +1885,20 @@ impl ProxyState {
         }
     }
 
+    /// Adapts an outbound JSON-RPC response or notification from `jcode acp` before sending to T3 Code.
+    ///
+    /// Performs four outbound translations:
+    /// - Remaps non-auth `-32000` (`JSONRPC_SERVER_ERROR`) errors (including quota/429 and invalid
+    ///   option errors) to `-32602` or `-32603` so T3 Code does not prompt for re-authentication.
+    /// - Correlates `session/new`/`session/fork` replies to `session_cwd_by_session_id`, formats
+    ///   `agentInfo.version`, and enables `mcpCapabilities.http` / `mcpCapabilities.sse`.
+    /// - Rewrites `configOptions` and `models` payloads inside RPC results, params, or `session/update`
+    ///   events using the unified catalog.
+    /// - Normalizes `available_commands_update` with built-in proxy commands and workspace `$skills`.
     fn transform_outbound(&mut self, mut msg: Value) -> Value {
+        // Remap non-auth `-32000` errors so T3 Code treats only true auth errors as login prompts.
         if let Some(err_obj) = msg.get_mut("error").and_then(|v| v.as_object_mut())
-            && err_obj.get("code").and_then(|v| v.as_i64()) == Some(-32000)
+            && err_obj.get("code").and_then(|v| v.as_i64()) == Some(JSONRPC_SERVER_ERROR)
         {
             let err_msg = err_obj
                 .get("message")
@@ -1571,15 +1911,16 @@ impl ProxyState {
                     || lower.contains("invalid value")
                     || lower.contains("invalid option")
                 {
-                    -32602
+                    JSONRPC_INVALID_PARAMS
                 } else {
-                    -32603
+                    JSONRPC_INTERNAL_ERROR
                 };
                 err_obj.insert("code".to_string(), json!(remapped));
                 return msg;
             }
         }
 
+        // Rewrite `result` payloads (`initialize`, `session/new|load|resume|fork`, `session/set_*`).
         if let Some(res_obj) = msg.get("result").and_then(|v| v.as_object()).cloned() {
             if let Some(id_key) = msg.get("id").and_then(json_id_key)
                 && let Some(sid) = res_obj.get("sessionId").and_then(|v| v.as_str())
@@ -1639,6 +1980,7 @@ impl ProxyState {
             }
         }
 
+        // Rewrite outbound notification `params` (`configOptions` or `session/update` payloads).
         if let Some(params) = msg.get("params").and_then(|v| v.as_object()).cloned() {
             if let Some(cfg_opts) = params.get("configOptions").and_then(|v| v.as_array()) {
                 let rewritten = self.rewrite_config_options(cfg_opts);
@@ -1691,6 +2033,12 @@ impl ProxyState {
         msg
     }
 
+    /// Invalidates cached Antigravity ACP sessions and kills stale `agy` children after an account switch.
+    ///
+    /// Marks `session_id` in `pending_ag_runtime_respawn_sessions` (enabling one broken-pipe retry on
+    /// the next prompt), deletes matching `antigravity-acp-sessions/*.json` files whose
+    /// `scope.appSessionId` equals `session_id`, and terminates `agy`/`agy-shim` child processes
+    /// parented to `self.daemon_pid` so J-Code respawns `agy` under the newly selected profile.
     fn reset_antigravity_runtime_for_switch(&mut self, session_id: &str) {
         if !session_id.is_empty() {
             self.pending_ag_runtime_respawn_sessions
@@ -1745,6 +2093,11 @@ impl ProxyState {
         }
     }
 
+    /// Checks before a `session/prompt` whether an external process switched the Antigravity account.
+    ///
+    /// If `read_active_ag_account` differs in identity from `self.session_ag_account`, resets the
+    /// Antigravity runtime for `session_id`, emits an inline notice chunk into the chat stream, and
+    /// updates `self.session_ag_account`.
     fn notify_if_account_switched_externally(&mut self, msg: &Value) {
         if msg.get("method").and_then(|v| v.as_str()) != Some("session/prompt") {
             return;
@@ -1786,6 +2139,11 @@ impl ProxyState {
         }
     }
 
+    /// Reconciles active model/provider state with the current catalog and builds a `configOptions` snapshot.
+    ///
+    /// Falls back to the first model in `exposed_list` if the previous model disappeared after a
+    /// `/provider` or `/clear` catalog reload, refreshes bounded `model` choices, and updates
+    /// `last_rewritten_config_options`.
     fn build_config_options_snapshot(&mut self) -> Vec<Value> {
         let prev_model = self
             .last_requested_exposed_id
@@ -1823,19 +2181,21 @@ impl ProxyState {
         };
         self.current_exposed_model_id = active_model.clone();
 
-        let model_options: Vec<Value> = self
-            .bundle
-            .catalog
-            .exposed_list
-            .iter()
-            .map(|e| json!({ "value": e.id, "name": e.name }))
-            .collect();
+        let model_options: Vec<Value> = bound_models_for_t3(
+            self.bundle
+                .catalog
+                .exposed_list
+                .iter()
+                .map(|e| json!({ "value": e.id, "name": e.name }))
+                .collect(),
+            "value",
+            &active_model,
+        );
         let base: Vec<Value> = self
             .build_fallback_config_options()
             .into_iter()
             .map(|opt| {
-                if opt.get("id").and_then(|v| v.as_str()) == Some("model")
-                    && !model_options.is_empty()
+                if opt.as_object().is_some_and(is_model_config_option) && !model_options.is_empty()
                 {
                     let mut obj = opt.as_object().cloned().unwrap_or_default();
                     obj.insert(
@@ -1853,6 +2213,7 @@ impl ProxyState {
         base
     }
 
+    /// Emits a `session/update` `config_option_update` notification for `session_id` if non-empty.
     fn emit_config_options_update(&mut self, session_id: &str) {
         if session_id.is_empty() {
             return;
@@ -1871,6 +2232,21 @@ impl ProxyState {
         }));
     }
 
+    // -----------------------------------------------------------------------
+    // Part 5: Local `account` / `provider` switching (`config_option_update`)
+    // -----------------------------------------------------------------------
+
+    /// Handles `session/set_config_option` for `"provider"` (validation) and `"account"` (local switch).
+    ///
+    /// Returns `true` when the proxy consumed the request and sent the JSON-RPC response directly;
+    /// returns `false` to let `transform_inbound` rewrite and forward the message to `jcode acp`:
+    /// - `"provider"`: validates that the requested provider supports the active model and replies
+    ///   with JSON-RPC `-32602` if invalid or empty; otherwise returns `false` so `transform_inbound`
+    ///   rewrites it into a `model` switch (`<provider>:<model>`).
+    /// - `"account"`: matches the requested Antigravity account by value, alias, hash, or email,
+    ///   updates `ag_instance_state_path` (plus `antigravity_oauth.json` and `ag_active_path` only
+    ///   when `agy_shim_path` does not exist), resets the Antigravity runtime if the identity changed,
+    ///   replies with updated `configOptions`, and emits a `config_option_update` notification.
     fn handle_local_config_option(&mut self, msg: &Value) -> bool {
         if msg.get("method").and_then(|v| v.as_str()) != Some("session/set_config_option") {
             return false;
@@ -1884,6 +2260,7 @@ impl ProxyState {
             .unwrap_or("");
         let msg_id = msg.get("id").cloned().unwrap_or(Value::Null);
 
+        // Validate `provider` locally; valid selections pass through to `transform_inbound`.
         if cfg_id == "provider" {
             let raw_val = params
                 .get("value")
@@ -1942,6 +2319,7 @@ impl ProxyState {
             return false;
         }
 
+        // Match the requested Antigravity account across value, alias, hash, and email.
         let session_id = params
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -1999,6 +2377,7 @@ impl ProxyState {
         let changed =
             self.session_ag_account.has_identity() && !self.session_ag_account.is_same(&next_state);
 
+        // Persist per-instance state; also update legacy OAuth/global files when `agy-shim` is absent.
         let _ = write_account_state_file(&self.ag_instance_state_path, &next_state);
         if !self.paths.agy_shim_path.exists()
             && acc.mode == crate::accounts::discovery::AccountMode::T3
@@ -2018,6 +2397,7 @@ impl ProxyState {
             let _ = write_account_state_file(&self.ag_active_path, &next_state);
         }
 
+        // Reset cached Antigravity runtime sessions when switching identities, then notify T3 Code.
         self.session_ag_account = next_state;
         if changed && !session_id.is_empty() {
             self.reset_antigravity_runtime_for_switch(&session_id);
@@ -2030,9 +2410,26 @@ impl ProxyState {
             "id": msg_id,
             "result": { "configOptions": config_options }
         }));
+        if !session_id.is_empty() {
+            self.emit_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": self.last_rewritten_config_options
+                    }
+                }
+            }));
+        }
         true
     }
 
+    /// Runs `self.paths.jcode_bin` synchronously with `self.jcode_cli_env` and null stdin.
+    ///
+    /// Returns trimmed UTF-8 stdout on exit status `0`; on non-zero exit returns trimmed stdout if
+    /// non-empty, otherwise trimmed stderr, or a formatted fallback error string.
     fn run_jcode_cli_sync(&self, args: &[&str]) -> Result<String, String> {
         let mut cmd = StdCommand::new(&self.paths.jcode_bin);
         cmd.args(args)
@@ -2061,15 +2458,24 @@ impl ProxyState {
         }
     }
 
+    /// Formats the `/provider` overview showing `acp-config.json` settings, model counts, and auth status.
+    ///
+    /// Queries `jcode auth status --json --no-update` best-effort to annotate each provider row with
+    /// its active `auth_kind`, then appends subcommand usage syntax.
     fn format_provider_summary_lines(&self) -> String {
         let cfg = read_acp_config(&self.paths.jcode_dir);
+        /// Deserialization wrapper for `jcode auth status --json --no-update` output.
         #[derive(Deserialize)]
         struct AuthStatusResp {
+            /// Per-provider authentication summaries reported by J-Code.
             providers: Option<Vec<AuthProvEntry>>,
         }
+        /// Single provider authentication record parsed from `jcode auth status --json`.
         #[derive(Deserialize)]
         struct AuthProvEntry {
+            /// Provider identifier matched case-insensitively against catalog provider IDs.
             id: Option<String>,
+            /// Human-readable auth method summary (e.g., OAuth vs API key).
             auth_kind: Option<String>,
         }
         let mut auth_status_by_id: HashMap<String, Option<String>> = HashMap::new();
@@ -2151,12 +2557,27 @@ impl ProxyState {
         lines.join("\n")
     }
 
+    // -----------------------------------------------------------------------
+    // Part 4: Zero-token local slash commands & leading-space escape
+    // -----------------------------------------------------------------------
+
+    /// Intercepts zero-token local slash commands inside `session/prompt` without calling J-Code's LLM.
+    ///
+    /// Handles `/ag`, `/usage`, `/auth`, `/doctor`, `/mcp`, `/version`, `/tokens`, `/close`,
+    /// `/status`, `/help`, `/reload`, `/clear`, `/skills`, and `/provider`. Messages starting with
+    /// whitespace before `'/'` (such as `" /cmd"`) bypass interception via J-Code's leading-space
+    /// escape.
+    ///
+    /// Return values:
+    /// - `None`: not a local slash command (or escaped with leading whitespace); forward normally.
+    /// - `Some(false)`: handled locally, emitted reply + `stopReason: "end_turn"`, keep proxy running.
+    /// - `Some(true)`: `/close` handled locally; caller should drop child stdin and shut down.
     async fn handle_local_slash_command(&mut self, msg: &Value) -> Option<bool> {
         if msg.get("method").and_then(|v| v.as_str()) != Some("session/prompt") {
             return None;
         }
         let params = msg.get("params")?.as_object()?;
-        let text = params
+        let raw_text = params
             .get("prompt")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -2165,10 +2586,13 @@ impl ProxyState {
                     .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
                     .collect::<Vec<_>>()
                     .join("\n")
-                    .trim()
-                    .to_string()
             })
             .unwrap_or_default();
+        // Ref: refs/jcode/src/cli/acp.rs (leading-space escape: `" /cmd"` sends literal prompt text)
+        if raw_text.starts_with(char::is_whitespace) && raw_text.trim_start().starts_with('/') {
+            return None;
+        }
+        let text = raw_text.trim().to_string();
 
         let matches_cmd = |cmd: &str| text == cmd || text.starts_with(&format!("{cmd} "));
         let is_ag = matches_cmd("/ag");
@@ -2219,6 +2643,7 @@ impl ProxyState {
             self.current_session_cwd.clone()
         };
 
+        // `/close` acknowledges the turn immediately and signals the main loop to shut down.
         if is_close {
             self.emit_chat_chunk(
                 &session_id,
@@ -2235,6 +2660,7 @@ impl ProxyState {
         let mut output = String::new();
         let mut header = String::new();
 
+        // Dispatch each slash command locally and format plain/codeblock output for T3 chat.
         if is_status {
             let active_ag = self.read_active_ag_account();
             let tokens_cfg = read_tokens_config(&self.tokens_config_path);
@@ -2320,11 +2746,7 @@ impl ProxyState {
             all_slash.extend(extra_slash_commands());
             let mut lines = vec!["J-Code Slash Commands (/):".to_string()];
             for c in all_slash {
-                lines.push(format!(
-                    "  /{:<10} {}",
-                    c.name,
-                    c.description.unwrap_or_default()
-                ));
+                lines.push(format!("  /{:<10} {}", c.name, c.description));
             }
             lines.extend([
                 "  /model      Switch or show session model (jcode ACP)".to_string(),
@@ -2371,21 +2793,10 @@ impl ProxyState {
             }
             output = lines.join("\n");
         } else if is_clear {
-            let t3_cache_path = self.paths.t3_dir.join("caches").join("jcode.json");
-            let t3_model_options_path =
-                get_t3_acp_model_options_cache_path(&self.paths.t3_dir, "jcode");
-            let models_dev_cache_path = get_models_dev_cache_path(&self.paths.jcode_dir);
-            let mut cleared_files = Vec::new();
-            for target in [
-                &self.model_catalog_cache_path,
-                &t3_cache_path,
-                &t3_model_options_path,
-                &models_dev_cache_path,
-            ] {
-                if target.exists() && fs::remove_file(target).is_ok() {
-                    cleared_files.push(target.to_string_lossy().into_owned());
-                }
-            }
+            let cleared_files: Vec<String> = clear_model_caches(&self.paths)
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
             maybe_background_refresh_models_dev(&self.bundle.acp_config, &self.paths.jcode_dir);
             self.reload_catalog_bundle(true);
             self.emit_config_options_update(&session_id);
@@ -2501,6 +2912,7 @@ impl ProxyState {
                 output = lines.join("\n");
             }
         } else if is_provider {
+            // Mutate `acp-config.json`, reload the catalog if changed, and push `config_option_update`.
             let raw_arg = text.strip_prefix("/provider").unwrap_or("").trim();
             let parts: Vec<&str> = raw_arg.split_whitespace().collect();
             let sub = parts
@@ -2699,6 +3111,8 @@ impl ProxyState {
                 res
             };
         } else if is_ag {
+            // `/ag source` updates `account_source`; other subcommands run manual `switch-ag` logic
+            // and reset stale Antigravity sessions whenever the active account identity changes.
             let raw_arg = text.strip_prefix("/ag").unwrap_or("").trim();
             let raw_arg = if raw_arg.is_empty() { "list" } else { raw_arg };
             let parts: Vec<String> = raw_arg.split_whitespace().map(str::to_string).collect();
@@ -2798,6 +3212,8 @@ impl ProxyState {
                 }
             }
         } else if is_usage {
+            // Aggregate Antigravity `limits` (via `switch-ag`) and/or `jcode usage --no-update`
+            // (with inverted `% left` progress bars split by provider heading groups).
             let usage_arg = text
                 .strip_prefix("/usage")
                 .unwrap_or("")
@@ -2858,8 +3274,11 @@ impl ProxyState {
                             .replace('█', "□")
                             .replace('░', "■");
 
+                        /// Single provider section parsed from `jcode usage --no-update` (`<Title>\n---`).
                         struct Group {
+                            /// Heading title on the line immediately above the `---` underline.
                             title: String,
+                            /// Paragraph blocks belonging to this provider section (`[0]` holds heading).
                             blocks: Vec<String>,
                         }
                         let mut groups: Vec<Group> = Vec::new();
@@ -2880,13 +3299,20 @@ impl ProxyState {
                         }
 
                         if target_provider == "all" {
-                            let other: Vec<String> = groups
-                                .into_iter()
-                                .filter(|g| !g.title.eq_ignore_ascii_case("antigravity"))
-                                .map(|g| g.blocks.join("\n\n"))
-                                .collect();
-                            if !other.is_empty() {
-                                parts.push(other.join("\n\n"));
+                            if groups.is_empty() {
+                                let fallback_txt = normalized.trim();
+                                if !fallback_txt.is_empty() {
+                                    parts.push(fallback_txt.to_string());
+                                }
+                            } else {
+                                let other: Vec<String> = groups
+                                    .into_iter()
+                                    .filter(|g| !g.title.eq_ignore_ascii_case("antigravity"))
+                                    .map(|g| g.blocks.join("\n\n"))
+                                    .collect();
+                                if !other.is_empty() {
+                                    parts.push(other.join("\n\n"));
+                                }
                             }
                         } else {
                             let matched: Vec<String> = groups
@@ -2929,8 +3355,34 @@ impl ProxyState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Part 7: Main Tokio `select!` loop & isolated daemon startup
+// ---------------------------------------------------------------------------
+
+/// Launches the bidirectional ACP stdio proxy (spawning an isolated temporary `jcode serve`
+/// daemon by default).
+///
+/// Lifecycle overview:
+/// - **Environment & catalog**: injects `JCODE_ANTIGRAVITY_CLI` -> `agy-shim` when present,
+///   triggers a background `models.dev` refresh, loads the fingerprinted multi-provider catalog
+///   (TTL controlled by `T3CODE_JCODE_CATALOG_CACHE_TTL_MS` / `JCODE_CATALOG_CACHE_TTL_MS`,
+///   default `600_000` ms, floor `30_000` ms), and resolves the initial Antigravity account.
+/// - **Daemon isolation**: unless `T3CODE_JCODE_SHARED_DAEMON=1` (`JCODE_SHARED_DAEMON=1`),
+///   `--socket`, or `JCODE_SOCKET` opts into shared mode, creates per-instance temp paths under
+///   `std::env::temp_dir()` (`t3code-jcode-acp-<instance_id>.sock`, bridge state, AG state),
+///   launches `jcode serve --temporary-server --owner-pid <pid>` (`JCODE_TEMP_SERVER=1`,
+///   `JCODE_SERVER_OWNER_PID`), polls briefly for socket readiness, and connects `jcode acp`.
+/// - **Duplex JSON-RPC loop**: runs a `tokio::select!` pump between T3 Code stdin and `jcode acp`
+///   stdout handling `$skill` rewrites, zero-token slash commands, local `account`/`provider`
+///   switching, MCP stripping/bridging, unsupported `reasoning_effort` suppression, a single
+///   broken-pipe retry after an explicit Antigravity account switch (with no automatic 429
+///   account switching), plan updates, and inline/turn token counters.
+/// - **Teardown**: kills/reaps `jcode acp` and runs `IsolationCleanupGuard::cleanup` on `/close`,
+///   stdin EOF, child exit, or `Ctrl+C`, returning the child process exit code (or `1` on early
+///   spawn failure).
 pub async fn run_cli(extra_args: &[String]) -> i32 {
     let paths = AppPaths::from_env();
+    // Inject `agy-shim` via `JCODE_ANTIGRAVITY_CLI` unless the caller already overrode it.
     let jcode_cli_env: Vec<(String, String)> =
         if non_empty_env("JCODE_ANTIGRAVITY_CLI").is_none() && paths.agy_shim_path.exists() {
             vec![(
@@ -2944,11 +3396,15 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     let acp_cfg_boot = read_acp_config(&paths.jcode_dir);
     maybe_background_refresh_models_dev(&acp_cfg_boot, &paths.jcode_dir);
 
+    // Isolate socket + state files per proxy instance unless shared mode or `--socket` is active.
     let instance_id = format!("{}-{}", std::process::id(), random_hex_8());
     let shared_daemon = env_with_fallback("T3CODE_JCODE_SHARED_DAEMON", "JCODE_SHARED_DAEMON")
         .as_deref()
         == Some("1");
-    let has_socket_arg = extra_args.iter().any(|a| a == "--socket");
+    let has_socket_arg = extra_args
+        .iter()
+        .any(|a| a == "--socket" || a.starts_with("--socket="))
+        || non_empty_env("JCODE_SOCKET").is_some();
     let isolated_socket_enabled = !shared_daemon && !has_socket_arg;
 
     let tmp_dir = std::env::temp_dir();
@@ -2969,6 +3425,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         ag_active_path.clone()
     };
 
+    // Load initial model catalog and resolve/seed active Antigravity account state.
     let tokens_config_path = paths.jcode_dir.join("tokens-config.json");
     let model_catalog_cache_path = paths.jcode_dir.join("acp-model-catalog-cache.json");
     let catalog_cache_ttl_ms = env_with_fallback(
@@ -3015,6 +3472,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
 
     let t3_model_reasoning_map = load_t3_model_reasoning_map(&paths.t3_dir);
 
+    // Export both `T3CODE_JCODE_*` and legacy `JCODE_*` state path env vars to child processes.
     let mut child_env: Vec<(String, String)> = jcode_cli_env.clone();
     let bridge_str = bridge_state_path.to_string_lossy().into_owned();
     let ag_state_str = ag_instance_state_path.to_string_lossy().into_owned();
@@ -3029,9 +3487,11 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     ));
     child_env.push(("JCODE_AG_STATE_PATH".to_string(), ag_state_str));
 
+    // In isolated mode, pre-spawn a private temporary `jcode serve` daemon bound to our PID.
     let mut daemon_child_handle: Option<StdChild> = None;
     let mut daemon_pid: Option<u32> = None;
     if isolated_socket_enabled && let Some(ref sock_path) = private_socket_path {
+        let owner_pid_str = std::process::id().to_string();
         let mut d_cmd = StdCommand::new(&paths.jcode_bin);
         d_cmd
             .args([
@@ -3041,15 +3501,30 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                 "--socket",
                 &sock_path.to_string_lossy(),
                 "serve",
+                "--temporary-server",
+                "--owner-pid",
+                &owner_pid_str,
             ])
+            .env("JCODE_TEMP_SERVER", "1")
+            .env("JCODE_SERVER_OWNER_PID", &owner_pid_str)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         for (k, v) in &child_env {
             d_cmd.env(k, v);
         }
-        if let Ok(ch) = d_cmd.spawn() {
+        if let Ok(mut ch) = d_cmd.spawn() {
             daemon_pid = Some(ch.id());
+            // Wait briefly for socket creation so `jcode acp` connects instead of spawning a second daemon.
+            for _ in 0..32 {
+                if sock_path.exists() {
+                    break;
+                }
+                if let Ok(Some(_)) = ch.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
             daemon_child_handle = Some(ch);
         }
     }
@@ -3065,6 +3540,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         cleaned: false,
     }));
 
+    // Spawn `jcode acp` connected to the private socket (when isolated) with piped JSON-RPC stdio.
     let mut child_args: Vec<String> = vec![
         "acp".to_string(),
         "--no-update".to_string(),
@@ -3110,6 +3586,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         }
     };
 
+    // Dedicated writer task serializes all outbound JSON-RPC lines to parent stdout.
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let stdout_writer_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -3174,6 +3651,10 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     let mut close_requested = false;
     let mut exit_code: i32 = 0;
 
+    /// Writes a single NDJSON line plus trailing newline to `child_stdin` and flushes immediately.
+    ///
+    /// Silently no-ops if `stdin` has already been closed or a broken-pipe write error occurs
+    /// during shutdown.
     async fn write_to_child(stdin: &mut Option<ChildStdin>, line: &str) {
         if let Some(w) = stdin.as_mut() {
             if w.write_all(line.as_bytes()).await.is_ok() && w.write_all(b"\n").await.is_ok() {
@@ -3182,8 +3663,10 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         }
     }
 
+    // Main bidirectional JSON-RPC pump between T3 Code stdin and `jcode acp` stdout.
     loop {
         tokio::select! {
+            // Inbound stream: T3 Code -> proxy -> `jcode acp` stdin.
             res = stdin_lines.next_line() => {
                 match res {
                     Ok(Some(line)) => {
@@ -3191,6 +3674,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             continue;
                         }
                         if let Ok(raw_msg) = serde_json::from_str::<Value>(&line) {
+                            // 1. Expand `$skill` invocations using the session's workspace `cwd`.
                             let session_cwd = raw_msg
                                 .get("params")
                                 .and_then(|p| p.get("sessionId"))
@@ -3204,6 +3688,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 &session_cwd,
                                 &state.paths,
                             );
+                            // 2. Intercept local slash commands (`/ag`, `/usage`, `/close`, etc.).
                             if let Some(should_close) = state.handle_local_slash_command(&parsed).await {
                                 if should_close {
                                     close_requested = true;
@@ -3212,12 +3697,16 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 }
                                 continue;
                             }
+                            // 3. Handle local `account` switches and invalid `provider` rejections.
                             if state.handle_local_config_option(&parsed) {
                                 continue;
                             }
+                            // 4. Warn and reset stale `agy` state if another process switched accounts.
                             state.notify_if_account_switched_externally(&parsed);
+                            // 5. Rewrite MCP arrays, `provider`/`model`/`reasoning_effort` requests.
                             let transformed = state.transform_inbound(parsed);
 
+                            // 6. Prune per-session state on `session/cancel` and `session/close`.
                             if transformed.get("method").and_then(|v| v.as_str()) == Some("session/cancel")
                                 && let Some(cancel_sid) = transformed
                                     .get("params")
@@ -3229,6 +3718,24 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                     .retain(|_, entry| entry.session_id != cancel_sid);
                             }
 
+                            if transformed.get("method").and_then(|v| v.as_str()) == Some("session/close")
+                                && let Some(close_sid) = transformed
+                                    .get("params")
+                                    .and_then(|p| p.get("sessionId"))
+                                    .and_then(|v| v.as_str())
+                            {
+                                state.session_cwd_by_session_id.remove(close_sid);
+                                state
+                                    .in_flight_prompts
+                                    .retain(|_, entry| entry.session_id != close_sid);
+                                state
+                                    .pending_ag_runtime_respawn_sessions
+                                    .remove(close_sid);
+                                state.plan_tracker.clear_session(close_sid);
+                                state.token_tracker.clear_session(close_sid);
+                            }
+
+                            // 7. Buffer prompt for broken-pipe respawn retry (if armed) and start token timing.
                             if transformed.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
                                 && let Some(id_val) = transformed.get("id")
                                 && !id_val.is_null()
@@ -3260,6 +3767,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             write_to_child(&mut child_stdin, &line).await;
                         }
                     }
+                    // T3 Code closed stdin: close child stdin and wait up to 500ms before force-kill.
                     Ok(None) | Err(_) => {
                         drop(child_stdin.take());
                         tokio::select! {
@@ -3276,6 +3784,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                 }
             }
 
+            // Outbound stream: `jcode acp` stdout -> proxy -> T3 Code stdout.
             res = child_lines.next_line() => {
                 match res {
                     Ok(Some(line)) => {
@@ -3283,6 +3792,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             continue;
                         }
                         if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
+                            // Part 6a: Suppress unsupported reasoning_effort errors (restoring prior effort)
                             let id_key_opt = parsed.get("id").and_then(json_id_key);
                             if let Some(ref key) = id_key_opt
                                 && let Some(pending) = state.pending_reasoning_effort_reqs.remove(key)
@@ -3302,6 +3812,9 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 }
                             }
 
+                            // Part 6b: Single transparent retry if Antigravity subprocess pipe broke after account switch.
+                            // Quota/429/rate-limit errors are never retried or auto-switched; non-auth `-32000`
+                            // errors are remapped to `-32603`/`-32602` inside `transform_outbound`.
                             if let Some(ref key) = id_key_opt
                                 && let Some(mut entry) = state.in_flight_prompts.remove(key)
                             {
@@ -3321,6 +3834,8 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 state.pending_ag_runtime_respawn_sessions.remove(&entry.session_id);
                             }
 
+                            // Emit turn token footer (when enabled), rewrite outbound payload, annotate
+                            // tool-call token badges, and emit any derived `plan_update` notifications.
                             if id_key_opt.is_some()
                                 && let Some((sid, footer)) = state.token_tracker.handle_prompt_completion(&parsed)
                             {
@@ -3341,6 +3856,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             let _ = state.out_tx.send(line);
                         }
                     }
+                    // Child `jcode acp` exited or closed stdout: capture status and exit loop.
                     Ok(None) | Err(_) => {
                         exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(0);
                         break;
@@ -3348,6 +3864,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                 }
             }
 
+            // Interrupt signal: terminate `jcode acp` before running guard cleanup below.
             _ = tokio::signal::ctrl_c() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -3356,6 +3873,8 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         }
     }
 
+    // Give `jcode acp` a brief grace window after `/close` before killing it, flush stdout, and
+    // run `IsolationCleanupGuard::cleanup` to terminate the private daemon and remove temp files.
     if close_requested {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let _ = child.kill().await;

@@ -1,0 +1,657 @@
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use t3code_jcode_acp::accounts::discovery::{
+    AccountMode, discover_t3_antigravity_accounts, get_t3_acp_auth_cache_path,
+    get_t3_acp_model_options_cache_path, load_t3_antigravity_cache_meta,
+};
+use t3code_jcode_acp::accounts::switch_ag::parse_agy_usage_json;
+use t3code_jcode_acp::acp::catalog::bound_models_for_t3;
+use t3code_jcode_acp::acp::plan::PlanTracker;
+use t3code_jcode_acp::acp::skills::{build_normalized_available_commands, parse_skill_frontmatter};
+use t3code_jcode_acp::acp::types::{ModelReasoningMeta, ReasoningOptionInfo, T3_ACP_MAX_MODELS};
+use t3code_jcode_acp::bridge::mcp_state::{
+    BridgeState, ExtraMcpServer, MCP_PROTOCOL_VERSION_DEFAULT, T3_MCP_GATEWAY_PATH_SEGMENT,
+    build_t3_headers_map, expand_mcp_env_string, find_header_ignore_case, is_mcp_server_enabled,
+    is_remote_mcp_type, parse_acp_mcp_servers,
+};
+use t3code_jcode_acp::core::paths::{
+    AppPaths, REMOVED_ANTIGRAVITY_ENV_KEYS, expand_home_path, is_windows_batch_shim,
+    resolve_windows_path_extensions,
+};
+use t3code_jcode_acp::core::providers::{build_provider_registry, resolve_provider_id};
+
+fn read_ref_optional(rel_path: &str) -> Option<String> {
+    let full = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+    match fs::read_to_string(&full) {
+        Ok(content) => Some(content),
+        Err(err) => {
+            if std::env::var("T3CODE_JCODE_REQUIRE_REFS").as_deref() == Ok("1") {
+                panic!("T3CODE_JCODE_REQUIRE_REFS=1 requires {rel_path}: {err}");
+            }
+            None
+        }
+    }
+}
+
+fn parse_semver_triplet(ver: &str) -> (u64, u64, u64) {
+    let core = ver
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("0.0.0");
+    let mut parts = core.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_rs_files(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn t3code_windows_local_executable_validation_contract() {
+    if let Some(support_ts) = read_ref_optional(
+        "refs/t3code/packages/provider-acp-registry/src/server/AcpRegistrySupport.ts",
+    ) {
+        assert!(support_ts.contains("validateLocalExecutable"));
+        assert!(support_ts.contains("cmd|bat"));
+    }
+    if let Some(shell_ts) = read_ref_optional("refs/t3code/packages/shared/src/shell.ts") {
+        assert!(shell_ts.contains("resolveWindowsPathExtensions"));
+        assert!(shell_ts.contains("PATHEXT"));
+    }
+    if let Some(cfg_ts) = read_ref_optional("refs/t3code/apps/server/src/cli/config.ts") {
+        assert!(cfg_ts.contains("T3CODE_HOME"));
+    }
+
+    assert!(is_windows_batch_shim("C:\\bin\\wrapper.cmd", true));
+    assert!(is_windows_batch_shim("C:\\bin\\wrapper.CMD", true));
+    assert!(is_windows_batch_shim("C:\\bin\\wrapper.bat", true));
+    assert!(is_windows_batch_shim("C:\\bin\\wrapper.BAT", true));
+    assert!(!is_windows_batch_shim(
+        "C:\\bin\\t3code-jcode-acp.exe",
+        true
+    ));
+    assert!(!is_windows_batch_shim("/usr/local/bin/wrapper.cmd", false));
+
+    let exts = resolve_windows_path_extensions(Some(".EXE;.CMD"));
+    assert_eq!(exts, vec![".EXE".to_string(), ".CMD".to_string()]);
+    assert!(!exts.iter().any(|e| e.is_empty()));
+    let home = Path::new("/tmp/test-home");
+    assert_eq!(expand_home_path("~/t3", home), home.join("t3"));
+}
+
+#[test]
+fn t3code_mcp_bridge_headers_and_env_contract() {
+    if let Some(bridge_ts) =
+        read_ref_optional("refs/t3code/apps/server/src/mcp/AcpMcpStdioBridge.ts")
+    {
+        assert!(bridge_ts.contains("T3_ACP_MCP_ENDPOINT"));
+        assert!(bridge_ts.contains("T3_ACP_MCP_AUTHORIZATION"));
+        assert!(bridge_ts.contains("2025-06-18"));
+        assert!(bridge_ts.contains("DELETE"));
+    }
+    if let Some(ctx_ts) =
+        read_ref_optional("refs/t3code/apps/server/src/mcp/McpInvocationContext.ts")
+    {
+        assert!(ctx_ts.contains("t3-tool-exposure"));
+    }
+    if let Some(gw_ts) = read_ref_optional("refs/t3code/apps/server/src/mcp/McpGateway.ts") {
+        assert!(gw_ts.contains("/mcp/up"));
+    }
+    if let Some(adapter_ts) =
+        read_ref_optional("refs/t3code/packages/provider-acp/src/server/adapter.ts")
+    {
+        assert!(adapter_ts.contains("T3_ACP_MCP_ENDPOINT"));
+    }
+
+    assert_eq!(MCP_PROTOCOL_VERSION_DEFAULT, "2025-06-18");
+    assert_eq!(T3_MCP_GATEWAY_PATH_SEGMENT, "/mcp/up/");
+    assert!(is_remote_mcp_type("streamable_http"));
+    assert!(is_remote_mcp_type("sse"));
+    assert!(!is_mcp_server_enabled(
+        json!({ "disabled": true }).as_object().unwrap()
+    ));
+    assert!(!is_mcp_server_enabled(
+        json!({ "enabled": false }).as_object().unwrap()
+    ));
+    assert_eq!(
+        expand_mcp_env_string("tok:${CARGO_PKG_NAME:-fallback}"),
+        "tok:t3code-jcode-acp"
+    );
+    assert_eq!(
+        expand_mcp_env_string("tok:${T3J_REFS_MISSING:-fallback}"),
+        "tok:fallback"
+    );
+
+    let mcp_servers = json!([
+        {
+            "name": "t3-code",
+            "type": "stdio",
+            "command": "node",
+            "args": ["acp-mcp-bridge"],
+            "env": [
+                { "name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:43111/mcp" },
+                { "name": "T3_ACP_MCP_AUTHORIZATION", "value": "Bearer t3-secret-token" }
+            ],
+            "headers": [
+                { "name": "t3-tool-exposure", "value": "deferred" },
+                { "name": "X-Custom-Header", "value": "t3-val" }
+            ]
+        },
+        {
+            "name": "github",
+            "type": "stdio",
+            "command": "node",
+            "args": ["acp-mcp-bridge"],
+            "env": [
+                { "name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:43111/mcp/up/github" },
+                { "name": "T3_ACP_MCP_AUTHORIZATION", "value": "Bearer gw-token" }
+            ]
+        }
+    ]);
+
+    let parsed = parse_acp_mcp_servers(Some(&mcp_servers));
+    assert_eq!(parsed.t3_endpoint, "http://127.0.0.1:43111/mcp");
+    assert_eq!(parsed.t3_authorization, "Bearer t3-secret-token");
+    assert_eq!(parsed.t3_tool_exposure, "deferred");
+    assert_eq!(parsed.other_servers.len(), 1);
+    match &parsed.other_servers[0] {
+        ExtraMcpServer::Http { name, url, headers } => {
+            assert_eq!(name, "github");
+            assert_eq!(url, "http://127.0.0.1:43111/mcp/up/github");
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer gw-token")
+            );
+        }
+        other => panic!("expected gateway server to become Http, got {other:?}"),
+    }
+    assert_eq!(
+        find_header_ignore_case(&parsed.t3_headers, "Authorization"),
+        "Bearer t3-secret-token"
+    );
+    assert_eq!(
+        find_header_ignore_case(&parsed.t3_headers, "T3-Tool-Exposure"),
+        "deferred"
+    );
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "authorization".to_string(),
+        "Bearer override-token".to_string(),
+    );
+    let state = BridgeState {
+        endpoint: parsed.t3_endpoint,
+        authorization: Some(parsed.t3_authorization),
+        tool_exposure: Some(parsed.t3_tool_exposure),
+        headers: Some(overrides),
+        ..BridgeState::default()
+    };
+    let merged = build_t3_headers_map(&state);
+    assert_eq!(
+        find_header_ignore_case(&merged, "Authorization"),
+        "Bearer override-token"
+    );
+    assert_eq!(
+        find_header_ignore_case(&merged, "t3-tool-exposure"),
+        "deferred"
+    );
+}
+
+#[test]
+fn t3code_probe_catalog_and_command_contract() {
+    if let Some(probe_ts) =
+        read_ref_optional("refs/t3code/packages/provider-acp-registry/src/server/probe.ts")
+    {
+        assert!(probe_ts.contains("MAX_MODELS"));
+        assert!(probe_ts.contains("supportsReasoningEffort"));
+        assert!(probe_ts.contains("reasoningEfforts"));
+    }
+    if let Some(testing_ts) =
+        read_ref_optional("refs/t3code/packages/provider-acp-registry/src/testing.ts")
+    {
+        assert!(testing_ts.contains("normalizeAcpRegistryCommands"));
+    }
+    if let Some(schema_v1) =
+        read_ref_optional("refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts")
+    {
+        assert!(schema_v1.contains("PlanEntry"));
+        assert!(schema_v1.contains("priority"));
+    }
+    if let Some(schema_cur) =
+        read_ref_optional("refs/t3code/packages/effect-acp/src/_generated/schema.gen.ts")
+    {
+        assert!(schema_cur.contains("AvailableCommand"));
+    }
+    if let Some(auth_state) = read_ref_optional(
+        "refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts",
+    ) {
+        assert!(auth_state.contains("acp-auth-"));
+    }
+
+    assert_eq!(T3_ACP_MAX_MODELS, 256);
+    let models_input: Vec<Value> = (0..(T3_ACP_MAX_MODELS + 5))
+        .map(|i| json!({ "modelId": format!("m-{i}") }))
+        .collect();
+    let bounded = bound_models_for_t3(
+        models_input,
+        "modelId",
+        &format!("m-{}", T3_ACP_MAX_MODELS + 2),
+    );
+    assert_eq!(bounded.len(), T3_ACP_MAX_MODELS);
+    assert!(
+        bounded
+            .iter()
+            .any(|m| m["modelId"] == format!("m-{}", T3_ACP_MAX_MODELS + 2))
+    );
+
+    let meta = ModelReasoningMeta {
+        supports_reasoning_effort: true,
+        reasoning_effort: Some("high".to_string()),
+        reasoning_efforts: Some(vec![
+            ReasoningOptionInfo {
+                value: "medium".to_string(),
+                label: "Medium".to_string(),
+            },
+            ReasoningOptionInfo {
+                value: "high".to_string(),
+                label: "High".to_string(),
+            },
+        ]),
+    };
+    let meta_val = serde_json::to_value(&meta).expect("serialize ModelReasoningMeta");
+    assert_eq!(meta_val.get("supportsReasoningEffort"), Some(&json!(true)));
+    assert_eq!(meta_val.get("reasoningEffort"), Some(&json!("high")));
+    assert_eq!(
+        meta_val
+            .get("reasoningEfforts")
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let tmp = make_temp_dir("t3j-refs-skills");
+    let home = tmp.join("home");
+    let project = tmp.join("project");
+    fs::create_dir_all(&home).expect("create home dir");
+    fs::create_dir_all(&project).expect("create project dir");
+
+    let mut paths = AppPaths::from_env();
+    paths.home_dir = home.clone();
+    paths.t3_dir = home.join(".t3");
+    paths.jcode_dir = home.join(".jcode");
+    paths.appdata = home.join("appdata");
+    paths.local_appdata = home.join("localappdata");
+
+    assert!(
+        get_t3_acp_auth_cache_path(&paths.t3_dir, "jcode")
+            .to_string_lossy()
+            .contains("acp-auth-")
+    );
+    assert!(
+        get_t3_acp_model_options_cache_path(&paths.t3_dir, "jcode")
+            .to_string_lossy()
+            .contains("acp-model-options-")
+    );
+
+    let raw_cmds = vec![
+        json!({ "name": "compact", "description": "Compact context" }),
+        json!({ "name": "$brainstorming", "description": "Brainstorm feature design" }),
+    ];
+    let mut known = HashSet::new();
+    let normalized = build_normalized_available_commands(
+        Some(&raw_cmds),
+        &mut known,
+        project.to_string_lossy().as_ref(),
+        &paths,
+    );
+
+    let names: Vec<String> = normalized
+        .iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert!(names.iter().any(|n| n == "compact"));
+    assert!(names.iter().any(|n| n == "$brainstorming"));
+    assert!(names.iter().any(|n| n == "ag"));
+    assert!(names.iter().any(|n| n == "usage"));
+    for entry in &normalized {
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            entry.get("description").and_then(Value::as_str).is_some(),
+            "command entry description for {name} must be present"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t3code_antigravity_profile_layout_and_usage_contract() {
+    if let Some(usage_ts) =
+        read_ref_optional("refs/t3code/apps/server/src/provider/antigravityUsageLimits.ts")
+    {
+        assert!(usage_ts.contains("antigravity-acp"));
+        assert!(usage_ts.contains("antigravity-oauth-token"));
+        assert!(usage_ts.contains("usage-home"));
+    }
+    if let Some(install_ts) =
+        read_ref_optional("refs/t3code/apps/server/src/provider/AntigravityInstallation.ts")
+    {
+        assert!(install_ts.contains(".install-complete.json"));
+    }
+    if let Some(auth_sup_ts) =
+        read_ref_optional("refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts")
+    {
+        assert!(auth_sup_ts.contains("GEMINI_API_KEY"));
+    }
+
+    assert!(REMOVED_ANTIGRAVITY_ENV_KEYS.contains(&"GEMINI_API_KEY"));
+
+    let tmp = make_temp_dir("t3j-refs-ag-profile");
+    fs::create_dir_all(tmp.join("caches")).expect("create caches dir");
+    let meta = load_t3_antigravity_cache_meta(&tmp);
+    assert!(!meta.is_empty());
+
+    let hash = "abc123def456";
+    let token_dir = tmp
+        .join("userdata")
+        .join("providers")
+        .join("antigravity")
+        .join(hash)
+        .join("antigravity-acp");
+    fs::create_dir_all(&token_dir).expect("create token dir");
+    fs::write(
+        token_dir.join("antigravity-oauth-token"),
+        serde_json::to_string(&json!({
+            "id_token_email": "alice@example.com",
+            "token": {
+                "access_token": "tok-access",
+                "refresh_token": "tok-refresh",
+                "expiry_timestamp": 1_893_456_000_u64
+            }
+        }))
+        .expect("serialize oauth token"),
+    )
+    .expect("write oauth token");
+
+    let discovered = discover_t3_antigravity_accounts(&tmp);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].mode, AccountMode::T3);
+    assert_eq!(discovered[0].hash, hash);
+    assert_eq!(discovered[0].email, "alice@example.com");
+    assert_eq!(discovered[0].expires_at, 1_893_456_000_000_u64);
+
+    let usage = parse_agy_usage_json(
+        &json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini",
+                        "buckets": [{
+                            "id": "g-5h",
+                            "window": "5h",
+                            "remaining_fraction": 0.75
+                        }]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("parse_agy_usage_json");
+    assert_eq!(usage.windows[0].kind.as_deref(), Some("session"));
+    assert_eq!(usage.windows[0].window_duration_mins, Some(300));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn jcode_acp_protocol_and_mcp_validation_contract() {
+    if let Some(acp_rs) = read_ref_optional("refs/jcode/src/cli/acp.rs") {
+        assert!(acp_rs.contains("\"session/set_config_option\""));
+        assert!(acp_rs.contains("\"session/set_model\""));
+        assert!(acp_rs.contains("\"session/set_reasoning_effort\""));
+        assert!(acp_rs.contains("\"session/fork\""));
+        assert!(acp_rs.contains("\"session/close\""));
+        assert!(acp_rs.contains("\"available_commands_update\""));
+        assert!(acp_rs.contains("\"usage_update\""));
+        assert!(acp_rs.contains("\"todo\" => \"Updating plan\""));
+    }
+    if let Some(session_rt) =
+        read_ref_optional("refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts")
+    {
+        assert!(session_rt.contains("session/fork"));
+    }
+    if let Some(validation_rs) = read_ref_optional("refs/jcode/src/cli/acp_parameter_validation.rs")
+    {
+        assert!(validation_rs.contains("ACP session-scoped MCP servers are not supported"));
+    }
+    if let Some(skill_rs) = read_ref_optional("refs/jcode/crates/jcode-base/src/skill.rs") {
+        assert!(skill_rs.contains("parse_frontmatter_lenient"));
+    }
+    if let Some(mcp_proto_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-base/src/mcp/protocol.rs")
+    {
+        assert!(mcp_proto_rs.contains("JCODE_DISABLE_CLAUDE_MCP"));
+    }
+    if let Some(catalog_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-provider-metadata/src/catalog.rs")
+    {
+        assert!(catalog_rs.contains("moonshotai"));
+        assert!(catalog_rs.contains("302ai"));
+        assert!(catalog_rs.contains("celeris"));
+    }
+    if let Some(lifecycle_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-app-core/src/server/lifecycle.rs")
+    {
+        assert!(lifecycle_rs.contains("JCODE_TEMP_SERVER"));
+        assert!(lifecycle_rs.contains("JCODE_SERVER_OWNER_PID"));
+    }
+    if let Some(socket_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-app-core/src/server/socket.rs")
+    {
+        assert!(socket_rs.contains("debug.sock"));
+    }
+
+    let reg = build_provider_registry(&[]);
+    assert_eq!(resolve_provider_id("moonshot", &reg), "moonshotai");
+    assert_eq!(resolve_provider_id("302ai", &reg), "302ai");
+    assert_eq!(resolve_provider_id("celeris", &reg), "celeris");
+
+    let tmp = make_temp_dir("t3j-refs-skill-fm");
+    let skill_md = tmp.join("SKILL.md");
+    fs::write(
+        &skill_md,
+        "---\nname: test\ndescription: |\n  line1\n  line2\n---\n",
+    )
+    .unwrap();
+    let fm = parse_skill_frontmatter(&skill_md);
+    assert_eq!(
+        fm.get("description").map(String::as_str),
+        Some("line1 line2")
+    );
+    let _ = fs::remove_dir_all(&tmp);
+
+    let mut tracker = PlanTracker::new();
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-todo-1",
+                "title": "Updating plan",
+                "rawInput": {
+                    "plan": { "title": "Release checklist" },
+                    "todos": [
+                        { "content": "Clean root layout", "status": "completed", "priority": "high" },
+                        { "content": "Run contract tests", "status": "in_progress" }
+                    ]
+                }
+            }
+        }
+    });
+
+    let emitted = tracker.maybe_emit_plan_update(&msg);
+    assert_eq!(emitted.len(), 1);
+    let update = emitted[0]
+        .pointer("/params/update")
+        .expect("plan_update update payload");
+    assert_eq!(update.get("sessionUpdate"), Some(&json!("plan_update")));
+    assert_eq!(
+        update.pointer("/plan/planId"),
+        Some(&json!("Release checklist"))
+    );
+    assert_eq!(
+        update
+            .pointer("/plan/entries")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        update.pointer("/plan/entries/1/priority"),
+        Some(&json!("medium"))
+    );
+}
+
+#[test]
+fn jcode_antigravity_cli_shim_and_version_contract() {
+    assert_eq!(parse_semver_triplet("v0.1.14"), (0, 1, 14));
+    assert_eq!(parse_semver_triplet("1.4.9-beta.1"), (1, 4, 9));
+
+    if let Some(auth_rs) = read_ref_optional("refs/jcode/crates/jcode-base/src/auth/antigravity.rs")
+    {
+        assert!(auth_rs.contains("JCODE_ANTIGRAVITY_CLI"));
+    }
+    if let Some(transport_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs")
+    {
+        assert!(transport_rs.contains(".arg(\"acp\")"));
+    }
+    if let Some(t3_pkg_json) = read_ref_optional("refs/t3code/apps/server/package.json") {
+        let t3_pkg: Value =
+            serde_json::from_str(&t3_pkg_json).expect("parse refs/t3code/apps/server/package.json");
+        let t3_ver_str = t3_pkg
+            .get("version")
+            .and_then(Value::as_str)
+            .expect("t3code version string");
+        let t3_ver = parse_semver_triplet(t3_ver_str);
+        assert!(
+            t3_ver >= (0, 1, 14),
+            "expected refs/t3code >= 0.1.14, got {t3_ver_str}"
+        );
+    }
+    if let Some(jcode_cargo) = read_ref_optional("refs/jcode/Cargo.toml") {
+        let mut in_package = false;
+        let mut jcode_ver_str = None;
+        for line in jcode_cargo.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_package = trimmed == "[package]";
+                continue;
+            }
+            if in_package
+                && trimmed.starts_with("version")
+                && let Some((_, rhs)) = trimmed.split_once('=')
+            {
+                jcode_ver_str = Some(rhs.trim().trim_matches('"').to_string());
+                break;
+            }
+        }
+        let jcode_ver_str = jcode_ver_str.expect("jcode Cargo.toml [package] version");
+        let jcode_ver = parse_semver_triplet(&jcode_ver_str);
+        assert!(
+            jcode_ver >= (1, 4, 0),
+            "expected refs/jcode >= 1.4.0, got {jcode_ver_str}"
+        );
+    }
+}
+
+#[test]
+fn src_ref_comments_point_to_valid_upstream_paths() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut rs_files = Vec::new();
+    collect_rs_files(&manifest_dir.join("src"), &mut rs_files);
+    assert!(!rs_files.is_empty());
+
+    let mut ref_paths = Vec::new();
+    for file in rs_files {
+        let content = fs::read_to_string(&file).expect("read src file");
+        for line in content.lines() {
+            if let Some(idx) = line.find("// Ref:") {
+                let tail = line[idx + 7..].trim();
+                for token in tail.split_whitespace() {
+                    let cleaned = token.trim_matches(|c| matches!(c, '(' | ')' | ',' | ';'));
+                    if cleaned.starts_with("refs/") {
+                        assert!(
+                            cleaned.starts_with("refs/t3code/")
+                                || cleaned.starts_with("refs/jcode/"),
+                            "unexpected Ref target {cleaned} in {}",
+                            file.display()
+                        );
+                        ref_paths.push((file.clone(), cleaned.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        !ref_paths.is_empty(),
+        "expected // Ref: comments under src/"
+    );
+
+    let refs_populated = read_ref_optional("refs/t3code/apps/server/package.json").is_some()
+        && read_ref_optional("refs/jcode/Cargo.toml").is_some();
+    if refs_populated {
+        for (src_file, rel_ref) in ref_paths {
+            let target = manifest_dir.join(&rel_ref);
+            assert!(
+                target.is_file(),
+                "{} cites missing upstream file {}",
+                src_file.display(),
+                rel_ref
+            );
+        }
+    }
+}

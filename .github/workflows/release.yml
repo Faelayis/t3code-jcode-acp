@@ -59,6 +59,15 @@ on:
         default: false
         type: boolean
   pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "dist-workspace.toml"
+      - ".github/cliff.toml"
+      - ".github/scripts/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/publish-github-packages.yml"
+      - ".github/workflows/publish-pages.yml"
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
@@ -293,17 +302,22 @@ jobs:
           p = pathlib.Path("README.md")
           text = p.read_text(encoding="utf-8")
           for heading in ("Linux / macOS (x64 & ARM64)", "Windows (PowerShell)", "Cargo (from source)"):
-              text = re.sub(rf"\*\*{re.escape(heading)}\*\*\n```[\s\S]*?```\n\n", "", text)
-          text = re.sub(r" To pin a version, use [^\n]+", "", text)
-          text = re.sub(
-              r"# Linux / macOS \(Shell installer\)[\s\S]*?# npm / Bun / GitHub Packages / Cargo\n",
-              "# npm / Bun / GitHub Packages\n",
-              text,
-          )
-          text = text.replace(" / cargo uninstall t3code-jcode-acp", "")
-          text = re.sub(r"## Architecture\n[\s\S]*?(?=## Commands\n)", "", text)
-          for forbidden in ("Cargo (from source)", "Windows (PowerShell)", "Linux / macOS", "## Architecture"):
+              text = re.sub(rf"\*\*{re.escape(heading)}\*\*\r?\n```[\s\S]*?```\r?\n\r?\n", "", text)
+          text = re.sub(r" To pin a version, use [^\r\n]+", "", text)
+          text = re.sub(r"> `uninstall\.sh` / `uninstall\.ps1`[^\n]*\r?\n\r?\n", "", text)
+          text = re.sub(r"# Linux / macOS \(Shell installer\)[\s\S]*?(?=# npm / Bun)", "", text)
+          text = re.sub(r"(?:\r?\n)+# Cargo\r?\ncargo uninstall t3code-jcode-acp(?=\r?\n)", "", text)
+          text = re.sub(r"## Architecture\r?\n[\s\S]*?(?=## Commands\r?\n)", "", text)
+          for forbidden in (
+              "Cargo (from source)",
+              "Windows (PowerShell)",
+              "Linux / macOS",
+              "cargo uninstall",
+              "## Architecture",
+          ):
               assert forbidden not in text, f"Unexpected section left in npm README: {forbidden}"
+          assert "npm install -g t3code-jcode-acp" in text
+          assert "npm uninstall -g @faelayis/t3code-jcode-acp" in text
           p.write_text(text, encoding="utf-8")
           PY
       - id: cargo-dist

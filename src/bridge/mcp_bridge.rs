@@ -1,6 +1,28 @@
+//! Asynchronous stdio JSON-RPC <-> Streamable HTTP/SSE + stdio MCP multiplexer (`mcp-bridge`).
+//!
+//! Sits between J-Code (reading newline-delimited JSON-RPC over stdin and writing responses/notifications
+//! to stdout) and T3 Code's primary Streamable HTTP MCP server, while optionally multiplexing additional
+//! upstream MCP servers configured in `BridgeState::jcode_extra_mcp_servers`.
+//!
+//! Lifecycle & protocol behavior:
+//! - Bridges J-Code's stdio MCP client to T3 Code's Streamable HTTP server (`Mcp-Session-Id`,
+//!   `MCP-Protocol-Version` defaulting to `2025-06-18`, `Accept`, HTTP `202`/`204` empty acceptance,
+//!   and SSE `\r\n\r\n` / `\r\n\r` / `\n\n` / `\r\r` frame boundaries).
+//! - Multiplexes `tools/list` and `tools/call` across the primary T3 server and extra HTTP, legacy SSE,
+//!   and child-stdio servers under collision-free `<server>__<name>` tool namespaces, while forwarding
+//!   `resources/*`, `prompts/*`, and other non-tool methods directly to the primary T3 endpoint.
+//! - Handles `initialize`, `ping`, `notifications/initialized`, `shutdown`, and malformed JSON (`-32700`
+//!   Parse error) locally, honors `MCP_BRIDGE_META_TIMEOUT_MS` / `MCP_BRIDGE_CALL_TIMEOUT_MS` timeouts,
+//!   and tears down the primary T3 HTTP session with `DELETE` on stdin EOF, `Ctrl+C`, or endpoint change.
+
+// Ref: refs/t3code/apps/server/src/mcp/AcpMcpStdioBridge.ts (protocolVersion 2025-06-18, -32700 parse error, HTTP DELETE)
+// Ref: refs/t3code/apps/server/src/mcp/McpHttpServer.ts (mcp-session-id, mcp-protocol-version, allowSessionTermination)
+// Ref: refs/t3code/packages/shared/src/mcpResponsePayloads.ts (SSE delimiter regex, HTTP 202/204 handling)
+// Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (McpClient::shutdown notification, numeric id preservation)
+
 use crate::bridge::mcp_state::{
-    BridgeState, ExtraMcpServer, build_t3_headers_map, read_bridge_state_from_path,
-    resolve_bridge_state_path,
+    BridgeState, ExtraMcpServer, MCP_PROTOCOL_VERSION_DEFAULT, build_t3_headers_map,
+    read_bridge_state_from_path, resolve_bridge_state_path,
 };
 use crate::core::paths::{AppPaths, non_empty_env, package_version};
 use futures_util::StreamExt;
@@ -15,43 +37,80 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
+/// Reads an optional millisecond timeout from environment variable `name`, returning `fallback_ms`
+/// when the variable is unset, blank, or fails to parse as `u64`.
+///
+/// A parsed value of `0` is preserved intentionally so downstream helpers (`timeout_duration` /
+/// `timeout_dur`) can treat `0` as an effectively unbounded 24-hour request timeout.
 fn parse_timeout_env(name: &str, fallback_ms: u64) -> u64 {
     non_empty_env(name)
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(fallback_ms)
 }
 
+/// Decoded Server-Sent Events (SSE) frame extracted from an upstream `text/event-stream` response.
 #[derive(Debug, Clone)]
 struct SseEvent {
+    /// SSE `event` field name, defaulting to `"message"` when omitted or empty.
     event: String,
+    /// Concatenated `data:` field lines joined with `'\n'`.
     data: String,
 }
 
+// Ref: refs/t3code/packages/shared/src/mcpResponsePayloads.ts (SSE_EVENT_SEPARATOR: \r\n\r\n | \n\n | \r\r)
+/// Scans `buf` for the earliest SSE frame boundary, returning `(byte_index, separator_len)`.
+///
+/// Recognizes `\r\n\r\n` (4 bytes), `\r\n\r` (3 bytes for mixed CRLF + bare CR blank line),
+/// `\r\r` (2 bytes), and `\n\n` (2 bytes) so incremental chunked streams from heterogeneous HTTP
+/// servers split frames consistently without waiting for EOF.
+fn find_next_sse_separator(buf: &str) -> Option<(usize, usize)> {
+    let bytes = buf.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            // Standard CRLF-CRLF double newline boundary.
+            if i + 3 < bytes.len() && bytes[i + 2] == b'\r' && bytes[i + 3] == b'\n' {
+                return Some((i, 4));
+            }
+            // Mixed boundary: CRLF line ending followed immediately by a bare CR blank line.
+            if i + 2 < bytes.len() && bytes[i + 2] == b'\r' {
+                return Some((i, 3));
+            }
+        } else if (bytes[i] == b'\r' && bytes[i + 1] == b'\r')
+            || (bytes[i] == b'\n' && bytes[i + 1] == b'\n')
+        {
+            // Bare CR-CR or LF-LF frame separator.
+            return Some((i, 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Drains all complete SSE event blocks from `buffer`, retaining any incomplete trailing frame.
+///
+/// Enables incremental streaming across arbitrary TCP chunk splits: partial frames stay in `buffer`
+/// until subsequent bytes deliver one of the separators matched by `find_next_sse_separator`.
 fn split_complete_sse_blocks(buffer: &mut String) -> Vec<String> {
     let mut blocks = Vec::new();
-    loop {
-        let crlf_idx = buffer.find("\r\n\r\n").map(|i| (i, 4usize));
-        let lf_idx = buffer.find("\n\n").map(|i| (i, 2usize));
-        let sep = match (crlf_idx, lf_idx) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some((idx, len)) = sep else {
-            break;
-        };
+    while let Some((idx, len)) = find_next_sse_separator(buffer) {
         blocks.push(buffer[..idx].to_string());
         buffer.drain(..idx + len);
     }
     blocks
 }
 
+/// Parses a single raw SSE event block into an `SseEvent`, returning `None` if no `data:` lines exist.
+///
+/// Normalizes `\r\n` and bare `\r` line endings to `\n`, ignores empty and `:` comment lines,
+/// strips at most one leading space after `:`, defaults `event` to `"message"`, and joins multiple
+/// `data:` lines with `'\n'`.
 fn parse_sse_block(block: &str) -> Option<SseEvent> {
     let mut event_name = "message".to_string();
     let mut data_lines = Vec::new();
-    for raw_line in block.split('\n') {
-        let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    // Normalize CRLF and bare CR line endings before splitting fields so mixed-EOL frames parse uniformly.
+    let normalized = block.replace("\r\n", "\n").replace('\r', "\n");
+    for raw_line in normalized.split('\n') {
         if raw_line.is_empty() || raw_line.starts_with(':') {
             continue;
         }
@@ -59,6 +118,7 @@ fn parse_sse_block(block: &str) -> Option<SseEvent> {
             Some(idx) => (&raw_line[..idx], &raw_line[idx + 1..]),
             None => (raw_line, ""),
         };
+        // Per the WHATWG SSE spec, remove a single optional space immediately following ':'.
         let value = raw_val.strip_prefix(' ').unwrap_or(raw_val);
         if field == "event" {
             event_name = if value.is_empty() {
@@ -80,6 +140,10 @@ fn parse_sse_block(block: &str) -> Option<SseEvent> {
     }
 }
 
+/// Decodes JSON-RPC message payloads from an SSE event's `data` string.
+///
+/// Ignores blank payloads, `"[DONE]"` stream-termination markers, and non-JSON text. Top-level JSON
+/// arrays (JSON-RPC batches) are flattened into individual `Value` elements in order.
 fn parse_sse_json_payloads(data: &str) -> Vec<Value> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
@@ -95,6 +159,11 @@ fn parse_sse_json_payloads(data: &str) -> Vec<Value> {
     }
 }
 
+/// Incrementally consumes an HTTP `text/event-stream` response and invokes `on_event` per parsed frame.
+///
+/// Accumulates raw bytes to avoid corrupting multi-byte UTF-8 characters split across network chunks,
+/// extracts complete SSE blocks via `split_complete_sse_blocks`, and flushes any remaining unterminated
+/// tail block at EOF by appending a synthetic `"\n\n"` separator. Returns transport errors as `Err(String)`.
 async fn consume_sse_stream<F>(res: reqwest::Response, mut on_event: F) -> Result<(), String>
 where
     F: FnMut(SseEvent),
@@ -105,6 +174,7 @@ where
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| e.to_string())?;
         buf.extend_from_slice(&chunk);
+        // Decode only the longest valid UTF-8 prefix so multi-byte code points spanning chunks stay buffered.
         match std::str::from_utf8(&buf) {
             Ok(valid) => {
                 text_buf.push_str(valid);
@@ -126,13 +196,14 @@ where
             }
         }
     }
+    // Flush any trailing incomplete UTF-8 byte sequence lossily once the stream reaches EOF.
     if !buf.is_empty() {
         text_buf.push_str(&String::from_utf8_lossy(&buf));
     }
+    // Append a synthetic double-newline so a final SSE event missing a trailing blank line still dispatches.
     if !text_buf.trim().is_empty() {
-        for block in text_buf.split("\n\n") {
-            let block = block.trim_end_matches('\r');
-            if let Some(ev) = parse_sse_block(block) {
+        for block in split_complete_sse_blocks(&mut format!("{text_buf}\n\n")) {
+            if let Some(ev) = parse_sse_block(&block) {
                 on_event(ev);
             }
         }
@@ -140,16 +211,26 @@ where
     Ok(())
 }
 
+/// Consumes a Streamable HTTP MCP response and invokes `on_payload` for every JSON-RPC payload received.
+///
+/// Treats HTTP `202 Accepted` and `204 No Content` as valid empty acknowledgements (typical for
+/// `notifications/initialized` and other notifications), streams `text/event-stream` responses through
+/// `consume_sse_stream`, and otherwise parses single JSON objects or batch arrays from the body.
 async fn consume_mcp_http_response<F>(res: reqwest::Response, mut on_payload: F)
 where
     F: FnMut(Value),
 {
+    // HTTP 202 Accepted and 204 No Content signify empty notification/request acceptance per MCP Streamable HTTP.
+    if matches!(res.status().as_u16(), 202 | 204) {
+        return;
+    }
     let ct = res
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    // Dispatch SSE streams frame-by-frame rather than buffering the entire HTTP body.
     if ct.contains("text/event-stream") {
         let _ = consume_sse_stream(res, |ev| {
             for payload in parse_sse_json_payloads(&ev.data) {
@@ -177,6 +258,8 @@ where
     }
 }
 
+/// Converts a sorted `BTreeMap` of HTTP header strings into a `reqwest::header::HeaderMap`,
+/// silently ignoring entries whose name or value is not valid HTTP header syntax.
 fn to_reqwest_headers(map: &BTreeMap<String, String>) -> HeaderMap {
     let mut hm = HeaderMap::new();
     for (k, v) in map {
@@ -190,6 +273,10 @@ fn to_reqwest_headers(map: &BTreeMap<String, String>) -> HeaderMap {
     hm
 }
 
+/// Sanitizes an extra MCP server name into a deterministic tool-namespace prefix.
+///
+/// Lowercases `name`, preserves ASCII `[a-z0-9_-]`, collapses runs of unsupported characters into a
+/// single `'_'`, trims leading/trailing `'_'`, and falls back to `"mcp"` if the result would be empty.
 fn sanitize_server_prefix(name: &str) -> String {
     let mut cleaned = String::new();
     let mut last_underscore = true;
@@ -210,6 +297,9 @@ fn sanitize_server_prefix(name: &str) -> String {
     }
 }
 
+/// Returns `true` when `method` is a fast lifecycle or discovery call (`initialize`,
+/// `notifications/initialized`, `ping`, `*/list`, or missing method) so callers use `meta_timeout_ms`
+/// instead of the long `call_timeout_ms` tool-execution budget.
 fn is_meta_method(method: Option<&str>) -> bool {
     let Some(m) = method else {
         return true;
@@ -217,18 +307,27 @@ fn is_meta_method(method: Option<&str>) -> bool {
     m == "initialize" || m == "notifications/initialized" || m == "ping" || m.ends_with("/list")
 }
 
+/// Cloneable sender that serializes JSON-RPC frames onto the single stdout writer task.
+///
+/// Using a single MPSC consumer prevents concurrent response tasks and upstream notification streams
+/// from interleaving partial JSON lines on J-Code's stdio pipe.
 #[derive(Clone)]
 struct OutputWriter {
+    /// Unbounded channel transmitting single-line JSON strings to the stdout writer task.
     tx: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl OutputWriter {
+    /// Serializes `val` as compact single-line JSON and enqueues it for stdout output, ignoring errors.
     fn write_json(&self, val: &Value) {
         if let Ok(s) = serde_json::to_string(val) {
             let _ = self.tx.send(s);
         }
     }
 
+    /// Emits a JSON-RPC 2.0 error response with `code` and `message` when `id` is present and non-null.
+    ///
+    /// JSON-RPC notifications (omitted or `null` `id`) never receive an error reply.
     fn respond_error(&self, id: Option<&Value>, message: &str, code: i64) {
         let Some(id_val) = id else {
             return;
@@ -244,22 +343,36 @@ impl OutputWriter {
     }
 }
 
+/// Mutable Streamable HTTP session and SSE subscription state for the primary T3 Code MCP endpoint.
 #[derive(Default)]
 struct PrimaryState {
+    /// Active `Mcp-Session-Id` assigned by T3 Code's HTTP server.
     session_id: Option<String>,
+    /// Negotiated `MCP-Protocol-Version` (initialized from J-Code's request or `2025-06-18`).
     protocol_version: Option<String>,
+    /// Serialized `(endpoint, headers)` key from `endpoint_session_key` matching the initialized session.
     init_negotiated_key: Option<String>,
+    /// Cached `result.capabilities` returned by T3 Code during `initialize` for merging capabilities.
     upstream_capabilities: Option<Value>,
+    /// Most recent `BridgeState` snapshot retained for sending `DELETE` headers during teardown.
+    last_state: Option<BridgeState>,
+    /// Active background `GET` SSE notification stream keyed by `"<endpoint>|<session_id>"`.
     sse_task: Option<(String, tokio::task::JoinHandle<()>)>,
 }
 
 impl PrimaryState {
+    /// Aborts any active primary `GET` SSE notification task and clears `sse_task`.
     fn stop_sse(&mut self) {
         if let Some((_, handle)) = self.sse_task.take() {
             handle.abort();
         }
     }
 
+    /// Constructs outbound HTTP headers for T3 Code requests from `BridgeState` and active session state.
+    ///
+    /// Merges configured authorization/tool-exposure/custom headers via `build_t3_headers_map`,
+    /// sets `Accept` (and `Content-Type: application/json` when `include_content_type` is `true`),
+    /// and attaches `Mcp-Session-Id` and `MCP-Protocol-Version` (`2025-06-18` or negotiated) when known.
     fn build_headers(
         &self,
         state: &BridgeState,
@@ -267,6 +380,8 @@ impl PrimaryState {
         include_content_type: bool,
     ) -> BTreeMap<String, String> {
         let mut headers = build_t3_headers_map(state);
+        // Advertise accepted response media types (`application/json, text/event-stream` on POST,
+        // `text/event-stream` on GET SSE) per MCP 2025-06-18 Streamable HTTP.
         headers.insert("accept".to_string(), accept.to_string());
         if include_content_type {
             headers.insert("content-type".to_string(), "application/json".to_string());
@@ -281,21 +396,31 @@ impl PrimaryState {
     }
 }
 
+/// Computes a fingerprint string over `state.endpoint` and merged T3 headers to detect bridge-state changes.
 fn endpoint_session_key(state: &BridgeState) -> String {
     serde_json::to_string(&(&state.endpoint, build_t3_headers_map(state))).unwrap_or_default()
 }
 
+/// Central runtime coordinating the primary T3 Code HTTP session and multiplexed extra MCP servers.
 struct BridgeRuntime {
+    /// Shared `reqwest::Client` reused across primary T3 HTTP requests and extra HTTP/SSE upstreams.
     http: reqwest::Client,
+    /// Thread-safe JSON-RPC line emitter targeting bridge stdout.
     writer: OutputWriter,
+    /// Timeout in milliseconds for metadata/lifecycle RPCs (`MCP_BRIDGE_META_TIMEOUT_MS`, default `30_000`; `0` = 24h).
     meta_timeout_ms: u64,
+    /// Timeout in milliseconds for tool calls and other non-meta RPCs (`MCP_BRIDGE_CALL_TIMEOUT_MS`, default `600_000`; `0` = 24h).
     call_timeout_ms: u64,
+    /// Serializes session initialization, headers, and teardown for the primary T3 Code HTTP endpoint.
     primary: AsyncMutex<PrimaryState>,
+    /// Active upstream clients for `BridgeState::jcode_extra_mcp_servers`, keyed by lowercase server name.
     extra_clients: AsyncMutex<HashMap<String, Arc<UpstreamClient>>>,
+    /// Routing table mapping exposed `<prefix>__<name>` (or `<prefix>__<name>_<n>`) tool names to `(UpstreamClient, original_name)`.
     tool_route_map: Mutex<HashMap<String, (Arc<UpstreamClient>, String)>>,
 }
 
 impl BridgeRuntime {
+    /// Creates a `BridgeRuntime` with a shared `reqwest::Client` and configured meta/call timeouts.
     fn new(writer: OutputWriter, meta_timeout_ms: u64, call_timeout_ms: u64) -> Self {
         let http = reqwest::Client::builder()
             .build()
@@ -311,6 +436,7 @@ impl BridgeRuntime {
         }
     }
 
+    /// Converts a millisecond timeout `ms` into a `Duration`, mapping `0` to a 24-hour sentinel.
     fn timeout_duration(&self, ms: u64) -> Duration {
         if ms == 0 {
             Duration::from_secs(3600 * 24)
@@ -319,6 +445,11 @@ impl BridgeRuntime {
         }
     }
 
+    /// Sends one JSON-RPC payload via HTTP `POST` to the primary T3 Code MCP endpoint.
+    ///
+    /// Attaches MCP `2025-06-18` Streamable HTTP headers (`Accept: application/json, text/event-stream`,
+    /// `Content-Type: application/json`, `Mcp-Session-Id`, and `MCP-Protocol-Version`) and records any
+    /// newly assigned `Mcp-Session-Id` returned in the HTTP response headers.
     async fn post_to_primary(
         &self,
         state: &BridgeState,
@@ -338,6 +469,7 @@ impl BridgeRuntime {
             .send()
             .await
             .map_err(|e| e.to_string())?;
+        // Capture or refresh the T3 Code Streamable HTTP session ID when provided by the server.
         if let Some(sid) = res
             .headers()
             .get("mcp-session-id")
@@ -351,6 +483,13 @@ impl BridgeRuntime {
         Ok(res)
     }
 
+    /// Ensures a background HTTP `GET` SSE listener is running for the active primary T3 session.
+    ///
+    /// Uses `<endpoint>|<session_id>` as a deduplication key so at most one SSE stream is active per
+    /// session. Servers that reject `GET` (such as `405 Method Not Allowed`) or return a non-SSE
+    /// `Content-Type` exit the background task silently. Upstream notifications received on this
+    /// stream are forwarded to stdout, and `notifications/tools/list_changed` clears `tool_route_map`
+    /// so subsequent tool calls/listings pick up updated tools.
     async fn maybe_start_primary_sse(self: &Arc<Self>, state: &BridgeState) {
         if state.endpoint.is_empty() {
             return;
@@ -411,6 +550,53 @@ impl BridgeRuntime {
         guard.sse_task = Some((key, handle));
     }
 
+    // Ref: refs/t3code/apps/server/src/mcp/AcpMcpStdioBridge.ts (terminate HTTP DELETE)
+    /// Terminates the active primary T3 Code Streamable HTTP session cleanly via HTTP `DELETE`.
+    ///
+    /// Aborts any running `GET` SSE listener, clears cached session credentials under `primary`,
+    /// and—if both a `session_id` and non-empty `last_state.endpoint` existed—sends an HTTP `DELETE`
+    /// with `Mcp-Session-Id` and `MCP-Protocol-Version` headers (bounded by a 1500 ms timeout so
+    /// bridge shutdown on stdin EOF or signal never hangs).
+    async fn terminate_primary_session(&self) {
+        let req_info = {
+            let mut guard = self.primary.lock().await;
+            guard.stop_sse();
+            let sid = guard.session_id.take();
+            guard.init_negotiated_key = None;
+            guard.upstream_capabilities = None;
+            let st = guard.last_state.clone();
+            if let (Some(session_id), Some(state)) = (sid, st)
+                && !state.endpoint.is_empty()
+            {
+                // Include T3 auth/custom headers alongside MCP session headers so T3 Code accepts DELETE.
+                let mut hdrs = build_t3_headers_map(&state);
+                hdrs.insert("mcp-session-id".to_string(), session_id);
+                if let Some(ref pv) = guard.protocol_version {
+                    hdrs.insert("mcp-protocol-version".to_string(), pv.clone());
+                }
+                Some((state.endpoint, hdrs))
+            } else {
+                None
+            }
+        };
+        if let Some((endpoint, hdrs)) = req_info {
+            let _ = self
+                .http
+                .delete(&endpoint)
+                .headers(to_reqwest_headers(&hdrs))
+                .timeout(Duration::from_millis(1500))
+                .send()
+                .await;
+        }
+    }
+
+    /// Lazily performs the MCP `initialize` / `notifications/initialized` handshake with T3 Code.
+    ///
+    /// Returns `Ok(())` immediately when `state.endpoint` is empty (extra-server-only mode) or when
+    /// `endpoint_session_key(state)` already matches the active session. If endpoint or header config
+    /// changed since the previous session, terminates the stale session with HTTP `DELETE` first,
+    /// negotiates `protocolVersion` (defaulting to `MCP_PROTOCOL_VERSION_DEFAULT` = `"2025-06-18"`),
+    /// caches `capabilities`, sends `notifications/initialized`, and starts the `GET` SSE stream.
     async fn ensure_primary_initialized(
         self: &Arc<Self>,
         state: &BridgeState,
@@ -419,18 +605,29 @@ impl BridgeRuntime {
             return Ok(());
         }
         let key = endpoint_session_key(state);
+        let (already_ready, needs_terminate) = {
+            let guard = self.primary.lock().await;
+            (
+                guard.init_negotiated_key.as_deref() == Some(&key),
+                guard.session_id.is_some() && guard.init_negotiated_key.as_deref() != Some(&key),
+            )
+        };
+        if already_ready {
+            return Ok(());
+        }
+        if needs_terminate {
+            self.terminate_primary_session().await;
+        }
         let pv_hint = {
             let mut guard = self.primary.lock().await;
-            if guard.init_negotiated_key.as_deref() == Some(&key) {
-                return Ok(());
-            }
             guard.stop_sse();
             guard.session_id = None;
             guard.upstream_capabilities = None;
+            guard.last_state = Some(state.clone());
             guard
                 .protocol_version
                 .clone()
-                .unwrap_or_else(|| "2025-03-26".to_string())
+                .unwrap_or_else(|| MCP_PROTOCOL_VERSION_DEFAULT.to_string())
         };
 
         let init_body = json!({
@@ -481,6 +678,7 @@ impl BridgeRuntime {
             guard.init_negotiated_key = Some(key);
         }
 
+        // Complete the MCP handshake; T3 Code typically acknowledges with HTTP 202/204 empty body.
         let _ = self
             .post_to_primary(
                 state,
@@ -493,6 +691,12 @@ impl BridgeRuntime {
         Ok(())
     }
 
+    /// Sends one JSON-RPC message to T3 Code's primary MCP endpoint and collects all response payloads.
+    ///
+    /// Automatically initializes the session if needed, retries once after re-initializing when an
+    /// active session triggers HTTP `400` or `404` (indicating a stale or evicted server session),
+    /// refreshes `protocol_version` if returned, and parses JSON or SSE responses (returning empty
+    /// `Vec` for HTTP `202`/`204` notifications).
     async fn request_primary(
         self: &Arc<Self>,
         state: &BridgeState,
@@ -503,6 +707,7 @@ impl BridgeRuntime {
         let body_str = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         let mut res = self.post_to_primary(state, &body_str, timeout_ms).await?;
         let has_sid = self.primary.lock().await.session_id.is_some();
+        // HTTP 400/404 when a session ID was attached usually means T3 Code expired/restarted the session.
         if !res.status().is_success() && matches!(res.status().as_u16(), 400 | 404) && has_sid {
             drop(res);
             self.primary.lock().await.init_negotiated_key = None;
@@ -536,6 +741,10 @@ impl BridgeRuntime {
         Ok(payloads)
     }
 
+    /// Reconciles live `extra_clients` against `BridgeState::jcode_extra_mcp_servers`.
+    ///
+    /// Matches servers case-insensitively by name and compares serialized config signatures so
+    /// unchanged extra servers stay connected while modified or removed servers are closed cleanly.
     async fn sync_extra_clients(
         self: &Arc<Self>,
         servers: Option<&Vec<ExtraMcpServer>>,
@@ -586,8 +795,10 @@ impl BridgeRuntime {
         active
     }
 
+    /// Tears down the primary T3 Code session (`DELETE`), closes all extra upstream clients,
+    /// and clears the multiplexed tool routing map.
     async fn close_all(&self) {
-        self.primary.lock().await.stop_sse();
+        self.terminate_primary_session().await;
         let clients: Vec<Arc<UpstreamClient>> = {
             let mut guard = self.extra_clients.lock().await;
             guard.drain().map(|(_, v)| v).collect()
@@ -600,6 +811,14 @@ impl BridgeRuntime {
         }
     }
 
+    /// Serves `tools/list` by combining primary T3 Code tools with multiplexed extra-server tools.
+    ///
+    /// Queries the primary T3 endpoint first (forwarding any interleaved notifications and returning
+    /// upstream errors directly). When `extra_clients` is non-empty and the request has no pagination
+    /// `cursor`, fetches tools from all extra servers concurrently, namespaces each extra tool as
+    /// `<prefix>__<name>` (appending `_2`, `_3`, ... on collision), prefixes descriptions with
+    /// `[<server_name>]`, and refreshes `tool_route_map` for subsequent `tools/call` dispatch.
+    /// Paginated (`cursor`) listings return only primary tools to preserve upstream cursor semantics.
     async fn list_tools_with_multiplex(
         self: &Arc<Self>,
         state: &BridgeState,
@@ -643,6 +862,7 @@ impl BridgeRuntime {
             }
         }
 
+        // Preserve upstream pagination cursors by passing paginated requests through without extra merging.
         let has_cursor = msg
             .get("params")
             .and_then(|p| p.get("cursor"))
@@ -668,6 +888,7 @@ impl BridgeRuntime {
         let settled = futures_util::future::join_all(futs).await;
 
         for (client, res) in settled {
+            // Skip unreachable extra servers so one broken upstream never hides T3 or healthy tools.
             let Ok(tools) = res else {
                 continue;
             };
@@ -680,6 +901,7 @@ impl BridgeRuntime {
                 else {
                     continue;
                 };
+                // Namespace extra tools as `<prefix>__<name>`, disambiguating duplicates with `_2`, `_3`, ...
                 let base_name = format!("{prefix}__{tool_name}");
                 let mut exposed_name = base_name.clone();
                 let mut suffix = 2usize;
@@ -720,6 +942,10 @@ impl BridgeRuntime {
         Ok(json!({ "jsonrpc": "2.0", "id": msg_id, "result": primary_result }))
     }
 
+    /// Lazily populates `tool_route_map` from extra MCP servers without calling T3 Code's primary endpoint.
+    ///
+    /// Invoked when `tools/call` receives a `<prefix>__<name>` tool while `tool_route_map` is empty
+    /// (for example after `notifications/tools/list_changed` invalidated the map or before `tools/list`).
     async fn refresh_extra_routes_only(self: &Arc<Self>, state: &BridgeState) {
         let extra_clients = self
             .sync_extra_clients(state.jcode_extra_mcp_servers.as_ref())
@@ -754,8 +980,24 @@ impl BridgeRuntime {
         }
     }
 
+    /// Dispatches one JSON-RPC line from J-Code stdio (local lifecycle, tool routing, or primary HTTP forward).
+    ///
+    /// Routing behavior:
+    /// - Malformed JSON lines emit a JSON-RPC `-32700` Parse error (`"id": null`) and keep the bridge alive.
+    /// - `initialize`, `notifications/initialized`, `ping`, and `shutdown` are handled locally without
+    ///   requiring an active `BridgeState` (`ping`/`shutdown` reply `{}` only when `id` is non-null).
+    /// - Missing bridge state returns `-32001` for all other requests.
+    /// - `tools/list` and `<prefix>__<name>` `tools/call` multiplex across primary T3 and extra servers;
+    ///   unrouted `tools/call`, `resources/*`, `prompts/*`, and all other MCP methods forward directly to
+    ///   the primary T3 endpoint (or return `-32001` when `state.endpoint` is empty, `-32603` on error).
     async fn handle_message(self: &Arc<Self>, line: &str, state_path: &std::path::Path) {
+        // Emit JSON-RPC -32700 Parse error and keep the stdin loop alive when a line is invalid JSON.
         let Ok(msg) = serde_json::from_str::<Value>(line) else {
+            self.writer.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Parse error" }
+            }));
             return;
         };
         let id = msg.get("id").cloned();
@@ -766,7 +1008,7 @@ impl BridgeRuntime {
                 .get("params")
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("2025-03-26")
+                .unwrap_or(MCP_PROTOCOL_VERSION_DEFAULT)
                 .to_string();
             {
                 self.primary.lock().await.protocol_version = Some(requested_version.clone());
@@ -808,8 +1050,11 @@ impl BridgeRuntime {
             return;
         }
 
-        if method == "notifications/initialized" || method == "ping" {
-            if method == "ping"
+        // Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (McpClient::shutdown sends `shutdown` notification)
+        // Handle `notifications/initialized`, `ping`, and `shutdown` locally without HTTP forwarding;
+        // notifications without an id stay silent while requests with a non-null id receive `{}`.
+        if method == "notifications/initialized" || method == "ping" || method == "shutdown" {
+            if (method == "ping" || method == "shutdown")
                 && let Some(ref id_val) = id
                 && !id_val.is_null()
             {
@@ -867,6 +1112,8 @@ impl BridgeRuntime {
                 } else {
                     None
                 };
+                // Prefixed extra tool matched in `tool_route_map`: dispatch to that UpstreamClient
+                // with the stripped original tool name and restore J-Code's JSON-RPC request id.
                 if let Some((client, original_name)) = route {
                     let args = msg
                         .get("params")
@@ -891,6 +1138,8 @@ impl BridgeRuntime {
                 return Ok(());
             }
 
+            // Primary tools/call plus resources/*, prompts/*, and all other non-tool MCP methods
+            // forward directly to T3 Code's primary Streamable HTTP server.
             let timeout_ms = if is_meta_method(Some(method)) {
                 self.meta_timeout_ms
             } else {
@@ -914,62 +1163,110 @@ impl BridgeRuntime {
     }
 }
 
+/// Transport-agnostic client managing one extra MCP server (`Http`, `Sse`, or `Stdio`)
+/// configured in `BridgeState::jcode_extra_mcp_servers`.
 struct UpstreamClient {
+    /// Configured display name of the upstream server (used for prefixing tools and error messages).
     server_name: String,
+    /// Serialized `ExtraMcpServer` JSON used by `sync_extra_clients` to detect configuration edits.
     signature: String,
+    /// Shared HTTP client for Streamable HTTP and legacy SSE upstreams.
     http: reqwest::Client,
+    /// Bridge stdout writer used to forward server-initiated JSON-RPC notifications to J-Code.
     writer: OutputWriter,
+    /// Timeout in milliseconds for `initialize`, `tools/list`, and SSE endpoint discovery.
     meta_timeout_ms: u64,
+    /// Timeout in milliseconds for `tools/call` executions.
     call_timeout_ms: u64,
+    /// Active transport backend (`Http`, `Sse`, or `Stdio`) and its mutable connection state.
     kind: UpstreamKind,
+    /// Monotonic counter generating unique string JSON-RPC IDs (`<prefix>_<seq>`) per request.
     req_seq: AtomicU64,
 }
 
+/// Process launch configuration and runtime state for a child-process stdio extra MCP server.
 struct StdioUpstreamConfig {
+    /// Executable command or binary path to spawn.
     command: String,
+    /// Command-line arguments passed to the child MCP server.
     args: Vec<String>,
+    /// Additional environment variables injected into the child process.
     env: BTreeMap<String, String>,
+    /// Mutable child process handle, stdin pipe, stdout reader task, and pending request map.
     state: AsyncMutex<UpstreamStdioState>,
 }
 
+/// Transport variant and connection state for an extra `UpstreamClient`.
 enum UpstreamKind {
+    /// Streamable HTTP MCP endpoint (`POST` JSON-RPC with optional SSE/JSON responses).
     Http {
+        /// Base Streamable HTTP endpoint URL.
         url: String,
+        /// Custom static HTTP headers (such as `Authorization` from T3 MCP Gateway or user config).
         headers: BTreeMap<String, String>,
+        /// Mutable session ID, negotiated protocol version, and initialization flag.
         state: AsyncMutex<UpstreamHttpState>,
     },
+    /// Legacy HTTP+SSE MCP server (`GET` event stream emitting an `endpoint` URL for `POST` RPCs).
     Sse {
+        /// Initial SSE stream `GET` URL.
         url: String,
+        /// Custom static HTTP headers applied to both the `GET` stream and `POST` calls.
         headers: BTreeMap<String, String>,
+        /// Mutable `post_endpoint`, background SSE reader task, and pending RPC map.
         state: AsyncMutex<UpstreamSseState>,
     },
+    /// Local child process speaking newline-delimited JSON-RPC over stdin/stdout.
     Stdio(Box<StdioUpstreamConfig>),
 }
 
+/// Session state for a Streamable HTTP extra MCP server.
 #[derive(Default)]
 struct UpstreamHttpState {
+    /// Upstream `Mcp-Session-Id` captured from server HTTP response headers.
     session_id: Option<String>,
+    /// Negotiated `MCP-Protocol-Version` (defaults to `MCP_PROTOCOL_VERSION_DEFAULT` = `"2025-06-18"`).
     protocol_version: String,
+    /// Whether `initialize` and `notifications/initialized` have completed for the current session.
     initialized: bool,
 }
 
+/// Shared correlation table mapping string JSON-RPC request IDs to `oneshot` response waiters.
+///
+/// Used by asynchronous transports (`Sse` and `Stdio`) where replies arrive on a background reader
+/// task rather than directly on the write/POST path.
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
 
+/// Runtime connection state for a legacy HTTP+SSE extra MCP server.
 struct UpstreamSseState {
+    /// Resolved RPC `POST` URL announced by the server's initial SSE `endpoint` event.
     post_endpoint: Option<String>,
+    /// Whether the SSE stream connected, received `endpoint`, and finished `initialize`.
     initialized: bool,
+    /// In-flight JSON-RPC requests awaiting responses on the SSE stream or inline `POST` body.
     pending: PendingMap,
+    /// Background Tokio task consuming the server's `GET` SSE stream.
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Runtime process handles and RPC correlation state for a child stdio extra MCP server.
 struct UpstreamStdioState {
+    /// Spawned child process handle (killed on restart or `close`).
     child: Option<Child>,
+    /// Write half of the child's stdin pipe for sending newline-delimited JSON-RPC requests.
     stdin: Option<ChildStdin>,
+    /// Whether `initialize` and `notifications/initialized` completed for the current child process.
     initialized: bool,
+    /// In-flight JSON-RPC requests awaiting matching `id` lines from the child's stdout.
     pending: PendingMap,
+    /// Background Tokio task reading newline-delimited JSON-RPC lines from child stdout.
     reader_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Drains `pending` and delivers `Err(reason)` to all callers awaiting an SSE or stdio reply.
+///
+/// Called when an upstream stream closes, restarts, or exits so callers fail fast instead of
+/// hanging until their request timeout expires.
 fn reject_all_pending(pending: &PendingMap, reason: &str) {
     if let Ok(mut guard) = pending.lock() {
         for (_, tx) in guard.drain() {
@@ -978,6 +1275,10 @@ fn reject_all_pending(pending: &PendingMap, reason: &str) {
     }
 }
 
+/// Delivers an inbound JSON-RPC response `msg` to the matching waiter in `pending`.
+///
+/// Matches solely on string `"id"` values (produced by `UpstreamClient::next_id`), silently
+/// ignoring unmatched or non-string IDs.
 fn resolve_pending_msg(pending: &PendingMap, msg: Value) {
     let Some(id_str) = msg.get("id").and_then(|v| v.as_str()) else {
         return;
@@ -990,6 +1291,10 @@ fn resolve_pending_msg(pending: &PendingMap, msg: Value) {
 }
 
 impl UpstreamClient {
+    /// Constructs an uninitialized `UpstreamClient` from an `ExtraMcpServer` definition.
+    ///
+    /// Preserves `signature` for config-change detection by `sync_extra_clients` and initializes
+    /// Streamable HTTP `protocol_version` to `MCP_PROTOCOL_VERSION_DEFAULT` (`"2025-06-18"`).
     fn from_server(
         srv: ExtraMcpServer,
         signature: String,
@@ -1005,7 +1310,7 @@ impl UpstreamClient {
                 headers,
                 state: AsyncMutex::new(UpstreamHttpState {
                     session_id: None,
-                    protocol_version: "2025-03-26".to_string(),
+                    protocol_version: MCP_PROTOCOL_VERSION_DEFAULT.to_string(),
                     initialized: false,
                 }),
             },
@@ -1046,11 +1351,13 @@ impl UpstreamClient {
         }
     }
 
+    /// Generates a unique string JSON-RPC request ID formatted as `"<prefix>_<seq>"`.
     fn next_id(&self, prefix: &str) -> String {
         let n = self.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
         format!("{prefix}_{n}")
     }
 
+    /// Converts a millisecond timeout `ms` into a `Duration`, mapping `0` to a 24-hour sentinel.
     fn timeout_dur(ms: u64) -> Duration {
         if ms == 0 {
             Duration::from_secs(3600 * 24)
@@ -1059,6 +1366,7 @@ impl UpstreamClient {
         }
     }
 
+    /// Queries `tools/list` on this extra server (using `meta_timeout_ms`) and returns its tool array.
     async fn list_tools(&self) -> Result<Vec<Value>, String> {
         let resp = match &self.kind {
             UpstreamKind::Http {
@@ -1111,6 +1419,7 @@ impl UpstreamClient {
             .unwrap_or_default())
     }
 
+    /// Executes `tools/call` on this extra server using the unprefixed `tool_name` and `call_timeout_ms`.
     async fn call_tool(&self, tool_name: &str, args: Value) -> Result<Value, String> {
         let params = json!({ "name": tool_name, "arguments": args });
         match &self.kind {
@@ -1151,6 +1460,8 @@ impl UpstreamClient {
         }
     }
 
+    /// Closes this upstream transport cleanly, aborting background tasks, killing child processes,
+    /// and rejecting any pending `PendingMap` waiters.
     async fn close(&self) {
         match &self.kind {
             UpstreamKind::Http { state, .. } => {
@@ -1188,6 +1499,11 @@ impl UpstreamClient {
         }
     }
 
+    /// Sends an HTTP `POST` JSON-RPC message to a Streamable HTTP extra server.
+    ///
+    /// Attaches `Content-Type: application/json`, `Accept: application/json, text/event-stream`,
+    /// `Mcp-Session-Id` (when set), and `MCP-Protocol-Version` headers, and saves any updated
+    /// `Mcp-Session-Id` header returned by the upstream server.
     async fn http_post(
         &self,
         url: &str,
@@ -1235,6 +1551,10 @@ impl UpstreamClient {
         Ok(res)
     }
 
+    /// Ensures a Streamable HTTP extra server has completed `initialize` and `notifications/initialized`.
+    ///
+    /// Adopts the upstream `protocolVersion` if returned, ignores the HTTP `202`/`204` acknowledgement
+    /// on `notifications/initialized`, and marks `state.initialized = true`.
     async fn http_ensure_initialized(
         &self,
         url: &str,
@@ -1305,6 +1625,11 @@ impl UpstreamClient {
         Ok(())
     }
 
+    /// Sends one JSON-RPC request to a Streamable HTTP extra server and returns the matching response.
+    ///
+    /// Re-initializes and retries once when an active session returns HTTP `400` or `404`, forwards
+    /// any interleaved server notifications to J-Code stdout, and returns an error if the HTTP response
+    /// carries no payload matching the generated string request ID.
     async fn http_send_request(
         &self,
         url: &str,
@@ -1321,6 +1646,7 @@ impl UpstreamClient {
             .http_post(url, headers, state, &body, timeout_ms)
             .await?;
         let has_sid = state.lock().await.session_id.is_some();
+        // Retry once after re-initializing if an active session ID was rejected with HTTP 400/404.
         if !res.status().is_success() && matches!(res.status().as_u16(), 400 | 404) && has_sid {
             drop(res);
             state.lock().await.initialized = false;
@@ -1354,6 +1680,12 @@ impl UpstreamClient {
         })
     }
 
+    /// Connects and initializes a legacy HTTP+SSE extra MCP server, returning `(post_endpoint, pending)`.
+    ///
+    /// Opens the `GET` stream with `Accept: text/event-stream`, waits up to `meta_timeout_ms` for the
+    /// server's SSE `endpoint` event (resolving relative paths against `url`), spawns the background
+    /// reader task to route responses into `pending` and notifications to stdout, and completes the
+    /// `initialize` / `notifications/initialized` handshake over `post_endpoint`.
     async fn sse_ensure_initialized(
         &self,
         url: &str,
@@ -1405,6 +1737,7 @@ impl UpstreamClient {
             let ep_tx_ref = Arc::clone(&ep_tx_opt);
             let pending_ref = Arc::clone(&pending);
             let stream_res = consume_sse_stream(res, |ev| {
+                // Legacy HTTP+SSE servers announce their POST RPC target via an `endpoint` event.
                 if ev.event == "endpoint" {
                     let raw_ep = ev.data.trim();
                     if !raw_ep.is_empty()
@@ -1460,7 +1793,7 @@ impl UpstreamClient {
                 &pending_clone,
                 "initialize",
                 json!({
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": MCP_PROTOCOL_VERSION_DEFAULT,
                     "capabilities": {},
                     "clientInfo": {
                         "name": "t3code-jcode-acp-mcp-bridge",
@@ -1493,6 +1826,12 @@ impl UpstreamClient {
         Ok((ep, pending_clone))
     }
 
+    /// Posts one JSON-RPC request to an SSE server's `post_endpoint` and awaits its correlated reply.
+    ///
+    /// Registers a `oneshot` channel in `pending` before issuing the `POST` so responses arriving
+    /// either inline in the HTTP `POST` body (or `202`/`204` empty acceptances) or asynchronously on
+    /// the background `GET` SSE stream resolve the caller cleanly, and removes stale `pending` entries
+    /// on HTTP error or timeout.
     async fn sse_post_rpc(
         &self,
         post_endpoint: &str,
@@ -1526,6 +1865,7 @@ impl UpstreamClient {
 
         match post_res {
             Ok(res) if res.status().is_success() => {
+                // Consume inline JSON/SSE payloads if provided; HTTP 202/204 leaves resolution to the GET SSE task.
                 consume_mcp_http_response(res, |payload| {
                     if payload.get("id").is_some_and(|v| !v.is_null()) {
                         resolve_pending_msg(pending, payload);
@@ -1567,6 +1907,7 @@ impl UpstreamClient {
         }
     }
 
+    /// Ensures the legacy SSE extra server is connected and executes one JSON-RPC request.
     async fn sse_send_request(
         &self,
         url: &str,
@@ -1581,6 +1922,11 @@ impl UpstreamClient {
             .await
     }
 
+    /// Spawns and initializes a child-process stdio extra MCP server if not already running.
+    ///
+    /// Kills any stale child, starts `cfg.command` with piped `stdin`/`stdout` and suppressed
+    /// `stderr`, spawns a background line reader that routes replies through `pending` and forwards
+    /// child notifications to J-Code stdout, and performs `initialize` + `notifications/initialized`.
     async fn stdio_ensure_initialized(&self, cfg: &StdioUpstreamConfig) -> Result<(), String> {
         let mut guard = cfg.state.lock().await;
         if guard.initialized && guard.stdin.is_some() {
@@ -1644,7 +1990,7 @@ impl UpstreamClient {
                 &cfg.state,
                 "initialize",
                 json!({
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": MCP_PROTOCOL_VERSION_DEFAULT,
                     "capabilities": {},
                     "clientInfo": {
                         "name": "t3code-jcode-acp-mcp-bridge",
@@ -1672,6 +2018,10 @@ impl UpstreamClient {
         Ok(())
     }
 
+    /// Writes one newline-delimited JSON-RPC request to a stdio child process and awaits its reply.
+    ///
+    /// Inserts a `oneshot` waiter into `pending` before writing so early replies cannot race, and
+    /// cleans up the `pending` entry if writing fails or `timeout_ms` elapses.
     async fn stdio_raw_request(
         &self,
         state: &AsyncMutex<UpstreamStdioState>,
@@ -1723,6 +2073,7 @@ impl UpstreamClient {
         }
     }
 
+    /// Ensures the stdio child process is spawned and initialized, then executes `stdio_raw_request`.
     async fn stdio_send_request(
         &self,
         cfg: &StdioUpstreamConfig,
@@ -1736,6 +2087,17 @@ impl UpstreamClient {
     }
 }
 
+/// Runs the `mcp-bridge` stdio JSON-RPC server loop and returns the process exit code (`0`).
+///
+/// Resolves the bridge state file via `T3CODE_JCODE_BRIDGE_STATE_PATH` / `JCODE_T3_BRIDGE_STATE_PATH`
+/// (defaulting to `<jcode_dir>/t3-mcp-bridge.json`) and request timeouts via
+/// `MCP_BRIDGE_META_TIMEOUT_MS` (default `30_000` ms) and `MCP_BRIDGE_CALL_TIMEOUT_MS` (default
+/// `600_000` ms). Spawns a dedicated stdout writer task and dispatches each non-empty stdin line on
+/// its own Tokio task.
+///
+/// On stdin EOF, waits up to 5 seconds for in-flight RPCs to finish; on `Ctrl+C`, aborts in-flight
+/// tasks immediately. Before exiting, calls `close_all` to send HTTP `DELETE` to T3 Code's primary
+/// MCP session, stop all extra upstream servers, and flush pending stdout lines.
 pub async fn run_cli() -> i32 {
     let paths = AppPaths::from_env();
     let state_path = resolve_bridge_state_path(&paths.jcode_dir);
@@ -1792,6 +2154,7 @@ pub async fn run_cli() -> i32 {
         }
     }
 
+    // Drain in-flight tasks gracefully on stdin EOF (up to 5 s) or abort them immediately on Ctrl+C.
     if interrupted {
         for h in in_flight {
             h.abort();
@@ -1803,6 +2166,7 @@ pub async fn run_cli() -> i32 {
         )
         .await;
     }
+    // Always terminate the primary T3 Code HTTP session (DELETE) and close extra upstreams on exit.
     runtime.close_all().await;
     drop(runtime);
     let _ = tokio::time::timeout(Duration::from_millis(200), writer_task).await;

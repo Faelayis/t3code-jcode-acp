@@ -1,4 +1,19 @@
-use crate::acp::types::DiscoveredSkill;
+//! Multi-root `$skill` discovery, lenient YAML frontmatter parsing, slash-command normalization,
+//! and leading-space-safe prompt rewriting.
+//!
+//! Search & rewrite rules:
+//! - Scans project skill folders, Skillshare, `~/.agents/skills`, `~/.jcode/skills`, and sibling agent roots.
+//! - Guarantees non-empty string `description` and bounded `input.hint` on every advertised command.
+//! - Rewrites `$skill` references in user text while honoring J-Code's leading-space escape (`" $skill"`).
+
+// Ref: refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts (AvailableCommand requires description)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeAcpRegistryCommands, $ skill prefix, MAX_ID_LENGTH=128, MAX_DESCRIPTION_LENGTH=1024)
+// Ref: refs/t3code/packages/provider-core/src/server/orchestrationInstructions.ts (t3AcpPromptWithInstructions <user_request>)
+// Ref: refs/jcode/src/cli/acp.rs (resolve_acp_skill_invocation, leading-space escape)
+// Ref: refs/jcode/src/cli/acp/session_configuration.rs (BUILTIN_ACP_COMMANDS: model, models, effort)
+// Ref: refs/jcode/crates/jcode-base/src/skill.rs (parse_frontmatter_lenient)
+
+use crate::acp::types::{DiscoveredSkill, T3_ACP_MAX_DESCRIPTION_LENGTH, T3_ACP_MAX_ID_LENGTH};
 use crate::core::paths::AppPaths;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -8,6 +23,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+/// Relative subdirectories scanned under a workspace root for project-scoped skills and commands.
+///
+/// Ordered from J-Code and shared `.agents` locations down through sibling coding agents so
+/// project-specific overrides take precedence over global directories.
 pub const PROJECT_SKILL_SUBDIRS: &[&[&str]] = &[
     &[".jcode", "skills"],
     &[".agents", "skills"],
@@ -19,61 +38,75 @@ pub const PROJECT_SKILL_SUBDIRS: &[&[&str]] = &[
     &[".opencode", "skills"],
 ];
 
+/// Built-in ACP and proxy-intercepted slash command names kept un-prefixed (without leading `$`).
+///
+/// Combines real `jcode acp` built-ins (`model`, `models`, `effort`) with local proxy slash
+/// commands (`ag`, `usage`, `tokens`, `close`, `status`, etc.); all other discovered commands
+/// are normalized with a `$` prefix for T3 Code's skill menu.
 pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
-    "ag", "usage", "tokens", "close", "swarm", "compact", "memory", "auth", "doctor", "mcp",
-    "version", "model", "models", "effort", "clear", "help", "status", "config", "new", "resume",
-    "quit", "exit", "login", "logout", "reload", "provider", "skills",
+    "ag", "usage", "tokens", "close", "status", "help", "reload", "clear", "skills", "provider",
+    "auth", "doctor", "mcp", "version", "model", "models", "effort", "swarm", "compact", "memory",
 ];
 
+/// Returns `true` if `name` matches one of `BUILTIN_SLASH_COMMANDS` (case-insensitive).
 pub fn is_builtin_slash_command(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     BUILTIN_SLASH_COMMANDS.contains(&lower.as_str())
 }
 
+/// Optional input placeholder displayed next to a slash or `$skill` command in T3 Code's palette.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandInputHint {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
+    /// Short argument usage hint (truncated to `T3_ACP_MAX_DESCRIPTION_LENGTH` during normalization).
+    pub hint: String,
 }
 
+/// Descriptor serialized into ACP `available_commands_update` notifications for T3 Code.
+///
+/// Every command emitted to T3 Code must carry a non-empty `description` string because
+/// `effect-acp`'s schema drops the entire notification if `description` is omitted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvailableCommand {
+    /// Command identifier without leading `/` (or prefixed with `$` for non-builtin skills).
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    /// Non-empty human-readable description shown in T3 Code's command autocomplete menu.
+    pub description: String,
+    /// Optional argument hint object `{ hint }`; omitted when the command takes no arguments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<CommandInputHint>,
 }
 
+/// Builds the `AvailableCommand` descriptor for the proxy's local `/ag` Antigravity account command.
 pub fn ag_command() -> AvailableCommand {
     AvailableCommand {
         name: "ag".to_string(),
-        description: Some(
+        description:
             "List or switch Google Antigravity account (<alias|email|number|jcode>, sync, --live)"
                 .to_string(),
-        ),
         input: Some(CommandInputHint {
-            hint: Some(
-                "list | --live | <alias|email|number|jcode> | sync | source <auto|t3|jcode>"
-                    .to_string(),
-            ),
+            hint: "list | --live | <alias|email|number|jcode> | sync | source <auto|t3|jcode>"
+                .to_string(),
         }),
     }
 }
 
+/// Builds the `AvailableCommand` descriptor for the proxy's local `/usage` provider quota command.
 pub fn usage_command() -> AvailableCommand {
     AvailableCommand {
         name: "usage".to_string(),
-        description: Some(
+        description:
             "Show live usage limits for the active model's provider (or /usage all for every provider)"
                 .to_string(),
-        ),
         input: Some(CommandInputHint {
-            hint: Some("[all | <provider>]".to_string()),
+            hint: "[all | <provider>]".to_string(),
         }),
     }
 }
 
+/// Builds the remaining local and J-Code-assisted slash command descriptors advertised to T3 Code.
+///
+/// Commands labeled `(0 tokens)` are answered locally by the proxy without starting a model turn,
+/// while `/swarm`, `/compact`, and `/memory` are translated into J-Code interactions.
 pub fn extra_slash_commands() -> Vec<AvailableCommand> {
     let specs: &[(&str, &str, Option<&str>)] = &[
         (
@@ -155,14 +188,17 @@ pub fn extra_slash_commands() -> Vec<AvailableCommand> {
         .iter()
         .map(|(name, desc, hint)| AvailableCommand {
             name: (*name).to_string(),
-            description: Some((*desc).to_string()),
+            description: (*desc).to_string(),
             input: hint.map(|h| CommandInputHint {
-                hint: Some(h.to_string()),
+                hint: h.to_string(),
             }),
         })
         .collect()
 }
 
+/// Returns the ordered list of candidate skill directories underneath `cwd`.
+///
+/// Returns an empty vector when `cwd` is empty so global-only sessions skip relative lookups.
 pub fn get_project_skill_roots(cwd: &str) -> Vec<PathBuf> {
     if cwd.is_empty() {
         return Vec::new();
@@ -180,6 +216,13 @@ pub fn get_project_skill_roots(cwd: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Returns all skill discovery directories ordered by precedence and deduplicated.
+///
+/// Order:
+/// 1. Workspace roots from `get_project_skill_roots(session_cwd)`.
+/// 2. `<jcode_dir>/skills`, `~/.agents/skills`, `~/.claude/skills`, `~/.claude/commands`.
+/// 3. Skillshare shared skills (`%APPDATA%/skillshare/skills` on Windows;
+///    `~/.config/skillshare/skills` and `~/.local/share/skillshare/skills` on POSIX).
 pub fn get_skill_search_roots(session_cwd: &str, paths: &AppPaths) -> Vec<PathBuf> {
     let mut roots = get_project_skill_roots(session_cwd);
     roots.push(paths.jcode_dir.join("skills"));
@@ -215,20 +258,53 @@ pub fn get_skill_search_roots(session_cwd: &str, paths: &AppPaths) -> Vec<PathBu
     unique
 }
 
+/// Captures a leading YAML frontmatter block fenced by `---` lines.
 static FRONTMATTER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^---\r?\n([\s\S]*?)\r?\n---").expect("valid regex"));
-static FM_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9_-]+)\s*:\s*(.*)$").expect("valid regex"));
+/// Matches a `$skill` token at byte 0 of a user message (`$name [rest]`).
+///
+/// Deliberately does not consume leading whitespace so `" $skill"` honors ACP's literal leading-space escape.
 static LEADING_DOLLAR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*\$([a-zA-Z0-9][a-zA-Z0-9_-]*)(?:\s+([\s\S]*))?$").expect("valid regex")
+    Regex::new(r"^\$([a-zA-Z0-9][a-zA-Z0-9_-]*)(?:\s+([\s\S]*))?$").expect("valid regex")
 });
+/// Matches inline `$skill` references preceded by start-of-string or whitespace and followed by whitespace or punctuation.
 static INLINE_DOLLAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(^|\s)\$([a-zA-Z0-9][a-zA-Z0-9_-]*)(?:$|\s|[.,!?:;])").expect("valid regex")
 });
+/// Extracts the inner user body wrapped inside T3 Code's `<user_request>...</user_request>` instruction envelope.
 static USER_REQ_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(<user_request>\r?\n?)([\s\S]*?)(\r?\n?</user_request>)").expect("valid regex")
 });
 
+/// Strips matching outer single or double quotes around a trimmed frontmatter value.
+fn unquote_frontmatter_value(value: &str) -> String {
+    let v = value.trim();
+    if v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+    {
+        return v[1..v.len() - 1].to_string();
+    }
+    v.to_string()
+}
+
+/// Parses a top-level `key: rest` frontmatter header line, rejecting indented, comment, or list lines.
+fn parse_top_level_frontmatter_key(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with([' ', '\t', '#', '-']) {
+        return None;
+    }
+    let (key, rest) = line.split_once(':')?;
+    let valid = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    (valid && (rest.is_empty() || rest.starts_with([' ', '\t']))).then_some((key, rest))
+}
+
+// Ref: refs/jcode/crates/jcode-base/src/skill.rs (parse_frontmatter_lenient)
+/// Leniently parses `SKILL.md` YAML frontmatter, supporting indented, `>`, and `|` multiline scalars.
+///
+/// Groups continuation lines beneath their top-level `key:` header, folds non-empty lines with
+/// single spaces, strips outer quotes, and ignores unreadable files or missing frontmatter fences.
 pub fn parse_skill_frontmatter(skill_file_path: &Path) -> HashMap<String, String> {
     let mut fm = HashMap::new();
     let Ok(raw) = fs::read_to_string(skill_file_path) else {
@@ -237,23 +313,49 @@ pub fn parse_skill_frontmatter(skill_file_path: &Path) -> HashMap<String, String
     let Some(caps) = FRONTMATTER_RE.captures(&raw) else {
         return fm;
     };
+    let mut entries: Vec<(&str, Vec<&str>)> = Vec::new();
     for line in caps[1].lines() {
         let line = line.trim_end_matches('\r');
-        let Some(m) = FM_LINE_RE.captures(line) else {
-            continue;
-        };
-        let key = m[1].to_string();
-        let mut val = m[2].trim();
-        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-        {
-            val = &val[1..val.len() - 1];
+        if let Some((key, rest)) = parse_top_level_frontmatter_key(line) {
+            entries.push((key, vec![rest]));
+        } else if let Some((_, lines)) = entries.last_mut() {
+            lines.push(line);
         }
-        fm.insert(key, val.to_string());
+    }
+    for (key, lines) in entries {
+        let first = lines[0].trim();
+        let head = if first.starts_with(['>', '|']) {
+            ""
+        } else {
+            first
+        };
+        let joined = std::iter::once(head)
+            .chain(lines[1..].iter().map(|line| line.trim()))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let val = unquote_frontmatter_value(&joined);
+        if !val.is_empty() {
+            fm.insert(key.to_string(), val);
+        }
     }
     fm
 }
 
+/// Truncates `s` to at most `max` Unicode scalar values without splitting UTF-8 codepoints.
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+/// Walks `roots` in precedence order to discover unique `DiscoveredSkill` definitions.
+///
+/// Supports direct `<root>/<skill>/SKILL.md`, one nested group level
+/// `<root>/<group>/<skill>/SKILL.md`, and `.md` command files inside directories named `commands`.
+/// Deduplicates case-insensitively on the resolved skill name so earlier roots take priority.
 pub fn discover_skills_in_roots(roots: &[PathBuf]) -> Vec<DiscoveredSkill> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
@@ -336,6 +438,10 @@ pub fn discover_skills_in_roots(roots: &[PathBuf]) -> Vec<DiscoveredSkill> {
     found
 }
 
+/// Resolves the first matching `SKILL.md` or `commands/<name>.md` path for `skill_name`.
+///
+/// Searches `get_skill_search_roots(session_cwd, paths)` in priority order, checking exact
+/// direct paths, case-insensitive directory/file matches, and one nested subdirectory level.
 pub fn find_skill_file_path(
     skill_name: &str,
     session_cwd: &str,
@@ -399,6 +505,16 @@ pub fn find_skill_file_path(
     None
 }
 
+/// Normalizes J-Code's `available_commands_update` list and injects proxy + discovered commands.
+///
+/// Normalization rules:
+/// - Built-in commands (`is_builtin_slash_command`) keep plain names, while all other commands
+///   are prefixed with `$` and drop any entry exceeding `T3_ACP_MAX_ID_LENGTH` (`128`).
+/// - Guarantees a non-empty `description` string on every command (appending the resolved skill
+///   file path when found) and truncates `description` and `input.hint` to
+///   `T3_ACP_MAX_DESCRIPTION_LENGTH` (`1024`).
+/// - Appends newly discovered skills from project/global roots, prepends local proxy commands
+///   (`ag_command`, `usage_command`, `extra_slash_commands`), and records bare names into `known_commands`.
 pub fn build_normalized_available_commands(
     raw_commands: Option<&[Value]>,
     known_commands: &mut HashSet<String>,
@@ -410,40 +526,66 @@ pub fn build_normalized_available_commands(
 
     for c in existing {
         let Some(obj) = c.as_object() else {
-            normalized.push(c.clone());
             continue;
         };
         let Some(raw_name) = obj
             .get("name")
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            normalized.push(c.clone());
             continue;
         };
-        let bare = raw_name.strip_prefix('$').unwrap_or(raw_name);
+        let bare = raw_name.strip_prefix('$').unwrap_or(raw_name).trim();
+        if bare.is_empty() {
+            continue;
+        }
+        let final_name = if !is_builtin_slash_command(bare) {
+            format!("${bare}")
+        } else {
+            bare.to_string()
+        };
+        if final_name.len() > T3_ACP_MAX_ID_LENGTH {
+            continue;
+        }
         known_commands.insert(bare.to_string());
         known_commands.insert(bare.to_ascii_lowercase());
 
         let mut next = obj.clone();
-        if !is_builtin_slash_command(bare) {
-            let skill_path = find_skill_file_path(bare, session_cwd, paths);
-            let base_desc = obj
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let desc = match skill_path {
+        let base_desc = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let desc = if !is_builtin_slash_command(bare) {
+            match find_skill_file_path(bare, session_cwd, paths) {
                 Some(sp) if !base_desc.is_empty() => format!("{base_desc} ({sp})"),
                 Some(sp) => sp,
                 None => base_desc.to_string(),
-            };
-            next.insert("name".to_string(), Value::String(format!("${bare}")));
-            if !desc.is_empty() {
-                next.insert("description".to_string(), Value::String(desc));
             }
         } else {
-            next.insert("name".to_string(), Value::String(bare.to_string()));
+            base_desc.to_string()
+        };
+        next.insert("name".to_string(), Value::String(final_name));
+        // Always emit string description; omitting it causes effect-acp to drop the whole notification.
+        next.insert(
+            "description".to_string(),
+            Value::String(truncate_chars(&desc, T3_ACP_MAX_DESCRIPTION_LENGTH)),
+        );
+        match next
+            .get("input")
+            .and_then(|v| v.get("hint"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| truncate_chars(h, T3_ACP_MAX_DESCRIPTION_LENGTH))
+        {
+            Some(hint) => {
+                next.insert("input".to_string(), json!({ "hint": hint }));
+            }
+            None => {
+                next.remove("input");
+            }
         }
         normalized.push(Value::Object(next));
     }
@@ -458,9 +600,11 @@ pub fn build_normalized_available_commands(
         })
         .collect();
 
+    // Record all discovered local skills not already advertised by the J-Code subprocess.
     for discovered in discover_skills_in_roots(&get_skill_search_roots(session_cwd, paths)) {
-        let dollar_name = format!("${}", discovered.name);
-        if existing_names.contains(&dollar_name.to_ascii_lowercase())
+        let dollar_name = format!("${}", discovered.name.trim());
+        if dollar_name.len() > T3_ACP_MAX_ID_LENGTH
+            || existing_names.contains(&dollar_name.to_ascii_lowercase())
             || existing_names.contains(&discovered.name.to_ascii_lowercase())
         {
             continue;
@@ -475,11 +619,12 @@ pub fn build_normalized_available_commands(
         };
         normalized.push(json!({
             "name": dollar_name,
-            "description": desc,
+            "description": truncate_chars(&desc, T3_ACP_MAX_DESCRIPTION_LENGTH),
             "input": { "hint": "request for this skill (optional)" }
         }));
     }
 
+    // Prepend local proxy slash commands (`ag`, `usage`, `status`, etc.) unless already present.
     let mut injected = Vec::new();
     let mut all_local = vec![ag_command(), usage_command()];
     all_local.extend(extra_slash_commands());
@@ -494,14 +639,20 @@ pub fn build_normalized_available_commands(
     injected
 }
 
+/// Classification of a `$name` token resolved from a user prompt.
 enum ResolvedSkillKind {
+    /// Matches a built-in slash command (`BUILTIN_SLASH_COMMANDS`); rewritten to `/<name>`.
     Builtin(String),
+    /// Matches an on-disk skill file or a command registered in `known_commands`.
     Skill {
+        /// Original command/skill name token after `$`.
         name: String,
+        /// Filesystem path to `SKILL.md` / `.md` if resolved on disk.
         skill_path: Option<String>,
     },
 }
 
+/// Resolves a `$name` token against built-in slash commands, on-disk skill roots, and `known_commands`.
 fn resolve_skill(
     name: &str,
     known_commands: &HashSet<String>,
@@ -522,6 +673,13 @@ fn resolve_skill(
     None
 }
 
+/// Rewrites `$skill` and `$builtin` invocations inside a single user-message segment.
+///
+/// Honors J-Code's leading-space escape (`" $skill"` passes through untouched). Otherwise:
+/// - A leading `$name [rest]` rewrites built-ins to `"/<name> [rest]"` and skills to an explicit
+///   instruction directing J-Code to load and run the skill (with file path hint when found).
+/// - Inline `$name` tokens rewrite built-ins to `"/<name>"` and skills to `"Load and use skill ..."`,
+///   leaving preceding whitespace and trailing delimiters intact.
 pub fn rewrite_user_message_dollar_skills(
     segment: &str,
     known_commands: &HashSet<String>,
@@ -529,6 +687,10 @@ pub fn rewrite_user_message_dollar_skills(
     paths: &AppPaths,
 ) -> String {
     if !segment.contains('$') {
+        return segment.to_string();
+    }
+    // Ref: refs/jcode/src/cli/acp.rs (leading-space escape: `" $skill"` sends literal prompt text)
+    if segment.starts_with(char::is_whitespace) && segment.trim_start().starts_with('$') {
         return segment.to_string();
     }
     if let Some(caps) = LEADING_DOLLAR_RE.captures(segment) {
@@ -594,6 +756,11 @@ pub fn rewrite_user_message_dollar_skills(
     out
 }
 
+/// Rewrites `$skill` references inside prompt text while preserving T3 orchestration wrappers.
+///
+/// When `<user_request>...</user_request>` is present, only the inner user section (and only text
+/// after `\nUser message:\n` if a handoff header is present) is rewritten so system instructions
+/// outside the user message remain unmodified.
 pub fn rewrite_dollar_skills_in_text(
     text: &str,
     known_commands: &HashSet<String>,
@@ -634,6 +801,8 @@ pub fn rewrite_dollar_skills_in_text(
     rewrite_user_message_dollar_skills(text, known_commands, session_cwd, paths)
 }
 
+/// Rewrites all `"type": "text"` blocks inside a `session/prompt` JSON-RPC request via
+/// `rewrite_dollar_skills_in_text`, returning a cloned value only when at least one block changed.
 pub fn rewrite_prompt_dollar_skills(
     msg: &Value,
     known_commands: &HashSet<String>,

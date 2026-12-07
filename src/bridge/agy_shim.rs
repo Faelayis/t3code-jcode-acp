@@ -1,13 +1,43 @@
+//! Multi-call wrapper around the `agy` CLI (`JCODE_ANTIGRAVITY_CLI`) providing profile isolation
+//! and MCP server injection across the T3 Code <-> J-Code pipeline.
+//!
+//! When the ACP proxy spawns J-Code's daemon, it sets `JCODE_ANTIGRAVITY_CLI` to the installed
+//! `agy-shim` binary so J-Code's internal `agy acp` child inherits the active account mode and
+//! receives T3 Code's session MCP servers over stdio.
+//!
+//! Mode matrix:
+//! - **T3 profile mode**: resolves `<t3_dir>/userdata/providers/antigravity/<hash>`, injects
+//!   `--gemini-dir` and `--app-data-dir antigravity-acp`, exports `GEMINI_HOME`,
+//!   `AGY_ACP_FORCE_FILE_STORAGE=1`, `SSH_CONNECTION` fallback, and optional Linux CA bundle,
+//!   and scrubs conflicting env keys (`REMOVED_ANTIGRAVITY_ENV_KEYS`). Passes `--login` without
+//!   `--dangerously-skip-permissions`.
+//! - **J-Code account mode**: skips `--gemini-dir`, `--app-data-dir`, `GEMINI_HOME`, and env
+//!   scrubbing so `agy` uses native credentials directly, while ALWAYS proxying inbound
+//!   `session/new`, `session/load`, `session/resume`, and `session/fork` requests over stdio
+//!   to inject `t3-code`, T3 session MCPs, and J-Code extra stdio MCPs.
+//! - `--help`/`-h`/`--version`/`-V`: forwarded untouched with `AGY_CLI_DISABLE_AUTO_UPDATE=true`
+//!   and inherited stdio (no runtime flags, no profile isolation, no stdio proxying).
+
+// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (antigravityEnvironment, removedEnvironmentKeys)
+// Ref: refs/t3code/apps/server/src/provider/Drivers/AntigravityDriver.ts (--login without --dangerously-skip-permissions)
+// Ref: refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts (session/new|load|resume|fork)
+// Ref: refs/jcode/crates/jcode-base/src/auth/antigravity.rs (JCODE_ANTIGRAVITY_CLI)
+// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs (AcpClient::spawn `acp`)
+
 use crate::accounts::discovery::{
     discover_t3_antigravity_accounts, find_t3_hash_by_email, find_t3_profile_dir_by_hash,
     read_account_state_file,
 };
 use crate::bridge::mcp_state::{
-    HeaderEntry, build_t3_headers_map, normalize_key_value_list, read_bridge_state_from_path,
+    HeaderEntry, build_t3_headers_map, expand_mcp_env_string, is_mcp_server_enabled,
+    is_remote_mcp_type, normalize_key_value_list, read_bridge_state_from_path,
     resolve_bridge_state_path, to_header_entries,
 };
 use crate::core::config::{AccountSource, read_acp_config};
-use crate::core::paths::{AppPaths, env_with_fallback, non_empty_env};
+use crate::core::paths::{
+    ANTIGRAVITY_SSH_CONNECTION_FALLBACK, AppPaths, apply_scrubbed_antigravity_env_std,
+    env_with_fallback, non_empty_env, resolve_antigravity_ca_bundle,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -16,14 +46,33 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Minimal view of `<jcode_dir>/antigravity_oauth.json` used to match a native OAuth email
+/// against discovered T3 Antigravity profile directories.
 #[derive(Deserialize)]
 struct AgOauthEmailOnly {
+    /// Authenticated Google account email address stored by J-Code's native OAuth flow.
     email: Option<String>,
 }
 
+/// Resolves the T3 Antigravity profile directory when T3 account mode is active, or returns
+/// `None` when native `jcode` account mode should be used instead.
+///
+/// Precedence order:
+/// 1. `T3CODE_JCODE_AG_PROFILE_HASH` (fallback `JCODE_AG_PROFILE_HASH`) environment override.
+/// 2. Per-thread active account state file at `T3CODE_JCODE_AG_STATE_PATH` (fallback
+///    `JCODE_AG_STATE_PATH`); immediately returns `None` when `mode == "jcode"`.
+/// 3. Global `acp-config.json` setting `accountSource == "jcode"` (forces native mode).
+/// 4. Global `<jcode_dir>/ag-active.json` state file (respecting `jcode` mode unless
+///    `accountSource == "t3"`), matching by `hash` first and `email` second.
+/// 5. `<jcode_dir>/antigravity_oauth.json` email matched to a T3 profile hash.
+/// 6. First discovered T3 Antigravity profile under `<t3_dir>/userdata/providers/antigravity/`.
+///
+/// Returning `None` disables `--gemini-dir`/`--app-data-dir`/`GEMINI_HOME` isolation and env
+/// scrubbing in `run_cli`, while still preserving stdio MCP server injection.
 pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
     let acp_config = read_acp_config(&paths.jcode_dir);
 
+    // 1. Explicit per-process profile hash override takes highest priority.
     if let Some(env_hash) =
         env_with_fallback("T3CODE_JCODE_AG_PROFILE_HASH", "JCODE_AG_PROFILE_HASH")
         && let Some(dir) = find_t3_profile_dir_by_hash(&env_hash, &paths.t3_dir)
@@ -31,6 +80,7 @@ pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
         return Some(dir);
     }
 
+    // 2. Per-thread state written by the ACP proxy overrides global state and supports `jcode` mode.
     if let Some(inst_path) = env_with_fallback("T3CODE_JCODE_AG_STATE_PATH", "JCODE_AG_STATE_PATH")
         && let Some(inst) = read_account_state_file(Path::new(&inst_path))
     {
@@ -50,10 +100,12 @@ pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
         }
     }
 
+    // 3. Explicit `accountSource = "jcode"` forces native credentials with no profile directory.
     if acp_config.account_source == AccountSource::Jcode {
         return None;
     }
 
+    // 4. Shared global account pointer (`~/.jcode/ag-active.json`) written by `switch-ag` or proxy.
     if let Some(active) = read_account_state_file(&paths.jcode_dir.join("ag-active.json")) {
         if active.is_jcode() && acp_config.account_source != AccountSource::T3 {
             return None;
@@ -71,6 +123,7 @@ pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
         }
     }
 
+    // 5. Fallback: match J-Code's native OAuth email to an existing T3 profile directory.
     if let Ok(content) = fs::read_to_string(paths.jcode_dir.join("antigravity_oauth.json"))
         && let Ok(oauth) = serde_json::from_str::<AgOauthEmailOnly>(&content)
         && let Some(email) = oauth
@@ -84,11 +137,17 @@ pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
         return Some(dir);
     }
 
+    // 6. Final fallback: pick the first discovered T3 profile (or `None` if none exist -> jcode mode).
     discover_t3_antigravity_accounts(&paths.t3_dir)
         .first()
         .and_then(|acc| find_t3_profile_dir_by_hash(&acc.hash, &paths.t3_dir))
 }
 
+/// Reads enabled MCP server names from `<profile_dir>/config/mcp_config.json` (lowercased).
+///
+/// Checks both `"mcpServers"` and `"servers"` objects and skips disabled entries via
+/// `is_mcp_server_enabled`. Used during ACP `session/*` rewriting so the shim does not inject
+/// duplicate definitions for servers already configured statically in the T3 Antigravity profile.
 fn read_profile_mcp_names(profile_dir: Option<&Path>) -> HashSet<String> {
     let mut names = HashSet::new();
     let Some(dir) = profile_dir else {
@@ -109,12 +168,10 @@ fn read_profile_mcp_names(profile_dir: Option<&Path>) -> HashSet<String> {
         return names;
     };
     for (name, val) in obj {
-        if let Some(entry) = val.as_object() {
-            if entry.get("disabled").and_then(|v| v.as_bool()) == Some(true)
-                || entry.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-            {
-                continue;
-            }
+        if let Some(entry) = val.as_object()
+            && !is_mcp_server_enabled(entry)
+        {
+            continue;
         }
         let trimmed = name.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
@@ -124,6 +181,14 @@ fn read_profile_mcp_names(profile_dir: Option<&Path>) -> HashSet<String> {
     names
 }
 
+/// Reads enabled local stdio MCP server entries from `<jcode_dir>/mcp.json` formatted for ACP
+/// `params.mcpServers` injection.
+///
+/// Inspects `"servers"` (falling back to `"mcpServers"`), excludes `"t3-code"` (which is injected
+/// directly as an HTTP server from `BridgeState`) as well as disabled or remote (`http`/`sse`/
+/// `streamable*` or `url`-bearing) entries, and expands `${VAR}` / `${VAR:-default}` expressions
+/// in `command`, `args`, and `env` via `expand_mcp_env_string`. Each returned JSON object carries
+/// `"name"`, `"command"`, `"args"`, and `"env"` as ACP `[{ "name", "value" }]` `HeaderEntry` items.
 fn read_jcode_stdio_servers(jcode_dir: &Path) -> Vec<Value> {
     let mut result = Vec::new();
     let mcp_path = jcode_dir.join("mcp.json");
@@ -133,21 +198,24 @@ fn read_jcode_stdio_servers(jcode_dir: &Path) -> Vec<Value> {
     let Ok(parsed) = serde_json::from_str::<Value>(&content) else {
         return result;
     };
-    let Some(servers) = parsed.get("servers").and_then(|v| v.as_object()) else {
+    let Some(servers) = parsed
+        .get("servers")
+        .or_else(|| parsed.get("mcpServers"))
+        .and_then(|v| v.as_object())
+    else {
         return result;
     };
 
     for (raw_name, raw_cfg) in servers {
         let name = raw_name.trim();
+        // Skip `"t3-code"` here because the shim injects T3's live HTTP endpoint from BridgeState.
         if name.is_empty() || name.eq_ignore_ascii_case("t3-code") {
             continue;
         }
         let Some(cfg) = raw_cfg.as_object() else {
             continue;
         };
-        if cfg.get("disabled").and_then(|v| v.as_bool()) == Some(true)
-            || cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-        {
+        if !is_mcp_server_enabled(cfg) {
             continue;
         }
         let srv_type = cfg
@@ -155,16 +223,17 @@ fn read_jcode_stdio_servers(jcode_dir: &Path) -> Vec<Value> {
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        if srv_type == "http" || srv_type == "sse" || cfg.get("url").is_some_and(|v| v.is_string())
-        {
+        // Only local stdio servers are converted here; remote servers without T3 proxy metadata are skipped.
+        if is_remote_mcp_type(&srv_type) || cfg.get("url").is_some_and(|v| v.is_string()) {
             continue;
         }
-        let command = cfg
+        let command_raw = cfg
             .get("command")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        if command.is_empty() {
+        let command = expand_mcp_env_string(command_raw);
+        if command.trim().is_empty() {
             continue;
         }
         let args: Vec<String> = cfg
@@ -172,11 +241,15 @@ fn read_jcode_stdio_servers(jcode_dir: &Path) -> Vec<Value> {
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter_map(|v| v.as_str().map(expand_mcp_env_string))
                     .collect()
             })
             .unwrap_or_default();
-        let env: Vec<HeaderEntry> = to_header_entries(&normalize_key_value_list(cfg.get("env")));
+        let env_map = normalize_key_value_list(cfg.get("env"))
+            .into_iter()
+            .map(|(k, v)| (k, expand_mcp_env_string(&v)))
+            .collect();
+        let env: Vec<HeaderEntry> = to_header_entries(&env_map);
         result.push(json!({
             "name": name,
             "command": command,
@@ -187,11 +260,23 @@ fn read_jcode_stdio_servers(jcode_dir: &Path) -> Vec<Value> {
     result
 }
 
+/// Builds the list of ACP `mcpServers` entries to append to an inbound `session/*` request while
+/// deduplicating against existing request entries and profile-static MCP configs.
+///
+/// Injection priority (all deduplicated case-insensitively by server name):
+/// 1. Primary `"t3-code"` Streamable HTTP server from `BridgeState.endpoint` and
+///    `build_t3_headers_map` (carrying `Authorization` and `t3-tool-exposure`).
+/// 2. Extra session MCP servers captured by the ACP proxy in `BridgeState.session_mcp_servers`
+///    (`Stdio`, `Http`, and `Sse` variants, including T3 Gateway `/mcp/up/<name>` servers).
+/// 3. Local stdio MCP servers discovered from `<jcode_dir>/mcp.json` (`read_jcode_stdio_servers`).
+///
+/// Runs identically in both T3 profile mode and `jcode` account mode (`profile_dir == None`).
 fn collect_injected_mcp_servers(
     existing_params_servers: &[Value],
     profile_dir: Option<&Path>,
     paths: &AppPaths,
 ) -> Vec<Value> {
+    // Seed deduplication set with profile-static MCPs and any servers already in `params.mcpServers`.
     let mut existing_names = read_profile_mcp_names(profile_dir);
     for srv in existing_params_servers {
         if let Some(name) = srv.get("name").and_then(|v| v.as_str()) {
@@ -207,6 +292,7 @@ fn collect_injected_mcp_servers(
     let state = read_bridge_state_from_path(&bridge_state_path);
 
     if let Some(ref st) = state {
+        // Inject T3 Code's primary HTTP endpoint directly as `"t3-code"` when available.
         if !st.endpoint.is_empty() && existing_names.insert("t3-code".to_string()) {
             let headers = to_header_entries(&build_t3_headers_map(st));
             injected.push(json!({
@@ -217,6 +303,7 @@ fn collect_injected_mcp_servers(
             }));
         }
 
+        // Append T3 session MCP servers (already normalized across Stdio, Http, and Sse variants).
         if let Some(ref session_srvs) = st.session_mcp_servers {
             for srv in session_srvs {
                 let lower = srv.name().trim().to_ascii_lowercase();
@@ -258,6 +345,7 @@ fn collect_injected_mcp_servers(
         }
     }
 
+    // Finally merge user stdio servers from `~/.jcode/mcp.json` not already provided above.
     for srv in read_jcode_stdio_servers(&paths.jcode_dir) {
         if let Some(name) = srv.get("name").and_then(|v| v.as_str()) {
             let lower = name.to_ascii_lowercase();
@@ -270,12 +358,25 @@ fn collect_injected_mcp_servers(
     injected
 }
 
+/// Inspects a single newline-delimited JSON-RPC line sent to `agy acp` and appends injected MCP
+/// servers when the method is `"session/new"`, `"session/load"`, `"session/resume"`, or
+/// `"session/fork"`.
+///
+/// Uses a fast substring pre-check before JSON parsing so high-volume streaming messages (such as
+/// prompts or tool payloads) bypass deserialization. Preserves all existing entries in
+/// `params.mcpServers` and returns the original `line` unchanged on non-session methods, invalid
+/// JSON, non-object `params`, or when no additional MCP servers apply.
 pub fn maybe_rewrite_session_mcp_line(
     line: &str,
     profile_dir: Option<&Path>,
     paths: &AppPaths,
 ) -> String {
-    if !line.contains("\"session/new\"") && !line.contains("\"session/load\"") {
+    // Fast-path guard: skip JSON parsing unless one of the four ACP session lifecycle methods appears.
+    if !line.contains("\"session/new\"")
+        && !line.contains("\"session/load\"")
+        && !line.contains("\"session/resume\"")
+        && !line.contains("\"session/fork\"")
+    {
         return line.to_string();
     }
     let Ok(mut msg) = serde_json::from_str::<Value>(line) else {
@@ -284,7 +385,10 @@ pub fn maybe_rewrite_session_mcp_line(
     let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
         return line.to_string();
     };
-    if method != "session/new" && method != "session/load" {
+    if !matches!(
+        method,
+        "session/new" | "session/load" | "session/resume" | "session/fork"
+    ) {
         return line.to_string();
     }
     let Some(params) = msg.get("params").and_then(|v| v.as_object()) else {
@@ -299,6 +403,7 @@ pub fn maybe_rewrite_session_mcp_line(
     if injected.is_empty() {
         return line.to_string();
     }
+    // Preserve caller-supplied entries first, then append T3/J-Code injected servers.
     let mut combined = original_servers;
     combined.extend(injected);
     if let Some(params_mut) = msg.get_mut("params").and_then(|v| v.as_object_mut()) {
@@ -307,6 +412,8 @@ pub fn maybe_rewrite_session_mcp_line(
     serde_json::to_string(&msg).unwrap_or_else(|_| line.to_string())
 }
 
+/// Returns `true` if `args` contains any flag in `names` as an exact token (`--flag`) or with
+/// an inline value (`--flag=value`).
 fn has_flag(args: &[String], names: &[&str]) -> bool {
     args.iter().any(|arg| {
         names
@@ -315,6 +422,27 @@ fn has_flag(args: &[String], names: &[&str]) -> bool {
     })
 }
 
+/// Entrypoint for `agy-shim`: enforces profile/environment isolation for `agy` and optionally
+/// proxies stdin JSON-RPC to inject MCP servers on ACP session startup/resumption.
+///
+/// Behavior by invocation:
+/// - `args[0] == "--resolve-profile"`: prints the active T3 profile directory (if any) and exits `0`.
+/// - `acp` with `--help`, `-h`, `--version`, or `-V`: disables auto-update and passes arguments
+///   straight through with inherited stdio (no `--gemini-dir`, no `--login` handling, no proxying).
+/// - `acp` with `--login`: when in T3 profile mode, applies profile isolation (`--gemini-dir`,
+///   `--app-data-dir antigravity-acp`, `GEMINI_HOME`, `SSH_CONNECTION` fallback, `SSL_CERT_FILE`,
+///   env scrubbing) while intentionally omitting `--dangerously-skip-permissions`, and inherits stdio.
+/// - Normal `acp` runtime in **T3 profile mode**: applies full profile isolation plus
+///   `--dangerously-skip-permissions`, and proxies stdin line-by-line via
+///   [`maybe_rewrite_session_mcp_line`].
+/// - Normal `acp` runtime in **`jcode` account mode** (`resolve_active_profile_dir` returns
+///   `None`): skips `--gemini-dir`, `--app-data-dir`, `GEMINI_HOME`, and env scrubbing so `agy`
+///   uses native J-Code credentials, while STILL proxying stdin to inject `t3-code` and extra
+///   MCP servers on `session/new`, `session/load`, `session/resume`, and `session/fork`.
+/// - Any non-`acp` subcommand (such as `usage --json`): passes through with inherited stdio and
+///   `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+///
+/// Returns the child exit status code, or `1` if spawning fails or the child terminates via signal.
 pub fn run_cli(args: &[String]) -> i32 {
     let paths = AppPaths::from_env();
     if args.first().map(String::as_str) == Some("--resolve-profile") {
@@ -325,44 +453,63 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let is_acp_command = args.first().map(String::as_str) == Some("acp");
-    let is_passthrough_acp_flag = args.iter().skip(1).any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--help" | "-h" | "--version" | "-V" | "--login"
-        )
-    });
+    let is_info_flag = args
+        .iter()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"));
+    let is_login_flag = args.iter().skip(1).any(|arg| arg == "--login");
+    // Both info flags (`--help`/`--version`) and `--login` bypass stdio JSON-RPC proxying,
+    // though `--login` still receives T3 profile directory and environment isolation below.
+    let is_passthrough_acp_flag = is_info_flag || is_login_flag;
 
     let mut final_args: Vec<String> = args.to_vec();
     let mut active_profile_dir: Option<PathBuf> = None;
     let mut extra_env: Vec<(&str, String)> = vec![("AGY_CLI_DISABLE_AUTO_UPDATE", "true".into())];
+    let mut scrub_env = false;
 
-    if is_acp_command {
+    if is_acp_command && !is_info_flag {
         active_profile_dir = resolve_active_profile_dir(&paths);
+        // T3 profile mode (`Some(dir)`) vs `jcode` account mode (`None`):
+        // Only isolate `--gemini-dir`, `--app-data-dir`, `GEMINI_HOME`, and env when targeting a
+        // T3 profile; in `jcode` mode `agy` authenticates natively while still keeping MCP injection.
         if let Some(ref dir) = active_profile_dir {
+            let dir_str = dir.to_string_lossy().into_owned();
             let rest = &args[1..];
             let mut injected = vec!["acp".to_string()];
             if !has_flag(rest, &["--gemini-dir", "--gemini_dir"]) {
                 injected.push("--gemini-dir".to_string());
-                injected.push(dir.to_string_lossy().into_owned());
+                injected.push(dir_str.clone());
             }
             if !has_flag(rest, &["--app-data-dir", "--app_data_dir"]) {
                 injected.push("--app-data-dir".to_string());
                 injected.push("antigravity-acp".to_string());
             }
-            if !has_flag(rest, &["--dangerously-skip-permissions"]) {
+            // Match T3 AntigravityDriver: pass `--login` interactively without skipping permissions.
+            if !is_login_flag && !has_flag(rest, &["--dangerously-skip-permissions"]) {
                 injected.push("--dangerously-skip-permissions".to_string());
             }
             injected.extend(rest.iter().cloned());
             final_args = injected;
+            // Scrub `REMOVED_ANTIGRAVITY_ENV_KEYS` and isolate `GEMINI_HOME` + file storage + TLS/SSH fallback.
+            scrub_env = true;
+            extra_env.push(("GEMINI_HOME", dir_str));
             extra_env.push(("AGY_ACP_FORCE_FILE_STORAGE", "1".to_string()));
-            let ssh_conn =
-                non_empty_env("SSH_CONNECTION").unwrap_or_else(|| "127.0.0.1 0 127.0.0.1 0".into());
+            let ssh_conn = non_empty_env("SSH_CONNECTION")
+                .unwrap_or_else(|| ANTIGRAVITY_SSH_CONNECTION_FALLBACK.into());
             extra_env.push(("SSH_CONNECTION", ssh_conn));
+            if let Some(ca_bundle) = resolve_antigravity_ca_bundle() {
+                extra_env.push(("SSL_CERT_FILE", ca_bundle));
+            }
         }
     }
 
+    // Always proxy stdin for runtime `acp` sessions (both T3 and `jcode` account modes) so
+    // `session/new`, `session/load`, `session/resume`, and `session/fork` get T3/J-Code MCP servers.
     let should_proxy_stdin = is_acp_command && !is_passthrough_acp_flag;
     let mut cmd = Command::new(&paths.agy_bin);
+    if scrub_env {
+        apply_scrubbed_antigravity_env_std(&mut cmd);
+    }
     cmd.args(&final_args);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -390,6 +537,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         let mut child_stdin = child.stdin.take();
         let child_stdout = child.stdout.take();
 
+        // Forward `agy acp` stdout verbatim back to J-Code without buffering line-by-line edits.
         let stdout_thread = child_stdout.map(|out| {
             std::thread::spawn(move || {
                 let mut out_reader = BufReader::new(out);
@@ -399,6 +547,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             })
         });
 
+        // Rewrite inbound JSON-RPC lines from J-Code to inject `t3-code` and extra MCP servers
+        // on `session/new`, `session/load`, `session/resume`, and `session/fork`.
         let profile_for_rewrite = active_profile_dir.clone();
         let paths_for_rewrite = paths.clone();
         let stdin_thread = std::thread::spawn(move || {
@@ -427,6 +577,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 line.clear();
             }
+            // Close child stdin explicitly on parent EOF so `agy acp` can exit cleanly.
             drop(child_stdin);
         });
 

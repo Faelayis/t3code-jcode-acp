@@ -1,10 +1,27 @@
+//! Unified multi-provider ACP model catalog assembly, fingerprinting, and T3 Registry bounding.
+//!
+//! Pipeline:
+//! 1. Load live/cached `jcode provider list` and `jcode model list` routes, encoding `OpenRouter/<Pin>`
+//!    as `openrouter:<model>@<pin>` and separating API-key vs OAuth dual-auth (`anthropic-api`/`openai-api`).
+//! 2. Group Antigravity effort-suffixed slugs into shared `variants` while keeping `gpt-oss-*` standalone.
+//! 3. Omit static `_meta.reasoningEfforts` when a model exposes multiple providers so T3 probes `Provider`/`Account`.
+//! 4. Bound exposed model lists to `T3_ACP_MAX_MODELS` (`256`) while retaining the active model ID.
+
+// Ref: refs/jcode/src/cli/commands/model_routes.rs (OpenRouter/<Subprovider>)
+// Ref: refs/jcode/src/cli/commands.rs (ModelListReport, ModelListRouteReport)
+// Ref: refs/jcode/crates/jcode-provider-core/src/reasoning.rs (split_antigravity_model_effort, gpt-oss-* exclusion)
+// Ref: refs/jcode/crates/jcode-base/src/provider/mod.rs (MultiProvider::set_model, <model>@<pin>)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acpRegistryModelsToDiscover)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeModels, MAX_MODELS=256)
+
 use crate::acp::labels::{
     EFFORT_SORT_ORDER, EFFORT_SUFFIX_RE, PREFERRED_EFFORT_ORDER, compare_model_names,
     extract_bare_model_slug, format_effort_label, is_excluded_model, normalize_merge_key,
 };
 use crate::acp::types::{
     CatalogCachePayload, JcodeModelRoute, ModelCatalog, ModelReasoningMeta, ProviderRoute,
-    ReasoningOptionInfo, RouteMatchHit, T3ReasoningSpec, UnifiedModelEntry,
+    ReasoningOptionInfo, RouteMatchHit, T3_ACP_MAX_ID_LENGTH, T3_ACP_MAX_MODELS, T3ReasoningSpec,
+    UnifiedModelEntry,
 };
 use crate::core::config::{
     AcpConfig, CatalogFingerprintParams, compute_catalog_fingerprint, read_acp_config,
@@ -24,11 +41,14 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+/// JSON response wrapper returned by `jcode model list --json --no-update`.
 #[derive(Deserialize)]
 struct ModelListResponse {
+    /// Optional array of model/provider routes reported by the J-Code CLI.
     routes: Option<Vec<JcodeModelRoute>>,
 }
 
+/// Atomically persists the live model routes, provider metadata, and catalog fingerprint to disk.
 fn write_catalog_cache(
     cache_path: &Path,
     routes: &[JcodeModelRoute],
@@ -44,6 +64,9 @@ fn write_catalog_cache(
     let _ = atomic_write_json_pretty(cache_path, &payload);
 }
 
+/// Invokes `jcode model list --json --no-update` and parses its available model routes.
+///
+/// Returns an empty list if spawning fails, the process exits non-zero, or stdout is invalid JSON.
 fn fetch_jcode_model_routes(
     jcode_bin: &str,
     env_pairs: &[(String, String)],
@@ -65,6 +88,9 @@ fn fetch_jcode_model_routes(
         .unwrap_or_default()
 }
 
+/// Spawns a detached background thread to refresh an expired catalog cache without blocking startup.
+///
+/// Only overwrites `cache_path` when `jcode model list` returns at least one route.
 fn refresh_catalog_cache_async(
     cache_path: std::path::PathBuf,
     fingerprint: String,
@@ -80,13 +106,36 @@ fn refresh_catalog_cache_async(
     });
 }
 
+/// Assembled catalog state, resolved ACP configuration, display-name resolver, and provider registry.
 pub struct LoadedCatalogBundle {
+    /// Unified, indexed model catalog ready for ACP `availableModels` and routing lookups.
     pub catalog: ModelCatalog,
+    /// Effective ACP configuration (persisted `acp-config.json` merged with runtime env overrides).
     pub acp_config: AcpConfig,
+    /// Three-layer model display-name resolver (`T3` caches, `models.dev`, and `J-Code` caches).
     pub name_resolver: ModelNameResolver,
+    /// Canonical provider metadata and alias lookup table built from live and builtin providers.
     pub provider_registry: ProviderRegistry,
 }
 
+/// Loads, normalizes, merges, and indexes the multi-provider J-Code model catalog for T3 Code.
+///
+/// Cache behavior:
+/// - Reads `model_catalog_cache_path` when `bypass_cache` is `false` and the SHA-256 catalog
+///   fingerprint matches; if `cached_at` exceeds `cache_ttl_ms`, serves the cached snapshot
+///   immediately and triggers `refresh_catalog_cache_async` in the background.
+/// - On cache miss or `bypass_cache`, queries `jcode provider list` and `jcode model list`
+///   synchronously and writes the updated cache when non-empty routes are returned.
+///
+/// Route normalization and merging:
+/// - Separates `OpenRouter/<Pin>` subprovider pins into explicit `"openrouter:<model>@<pin>"`
+///   targets (while skipping empty/`auto` pins or already-pinned `@` slugs) and folds the
+///   catalog prefix to `"openrouter"`.
+/// - Splits dual-auth routes (`method` containing `"api"`) into `"anthropic-api"` / `"openai-api"`.
+/// - Collapses Antigravity effort-suffixed slugs (excluding `gpt-oss-*`) into shared `variants`
+///   and chooses a default route via `PREFERRED_EFFORT_ORDER`.
+/// - Merges cross-provider equivalents via `normalize_merge_key` while disambiguating
+///   same-provider collisions under `"<prefix>/<default_raw>"`.
 pub fn load_catalog(
     paths: &AppPaths,
     bypass_cache: bool,
@@ -111,6 +160,8 @@ pub fn load_catalog(
     let mut live_providers: Vec<JcodeProviderInfo> = Vec::new();
     let mut cache_hit = false;
 
+    // Fast-path: reuse cached catalog when the environment fingerprint still matches; refresh
+    // asynchronously in the background if the cached snapshot is older than `cache_ttl_ms`.
     if !bypass_cache
         && let Ok(content) = fs::read_to_string(model_catalog_cache_path)
         && let Ok(cached) = serde_json::from_str::<CatalogCachePayload>(&content)
@@ -130,6 +181,7 @@ pub fn load_catalog(
         }
     }
 
+    // Cache miss or forced bypass (`/reload`, `/clear`, `/provider`): query J-Code CLI live.
     if !cache_hit {
         live_providers = load_jcode_providers(&paths.jcode_bin, jcode_cli_env);
         routes = fetch_jcode_model_routes(&paths.jcode_bin, jcode_cli_env);
@@ -158,18 +210,53 @@ pub fn load_catalog(
         if model.is_empty() || provider.is_empty() {
             continue;
         }
-        let prefix = resolve_provider_id(&provider, &provider_registry);
+        // Encode `OpenRouter/<Pin>` subprovider pins into an explicit `openrouter:<model>@<pin>`
+        // target while keeping the provider menu collapsed under the single `"openrouter"` ID.
+        let mut route_target = None;
+        let mut display_provider = provider.clone();
+        let mut prefix = if let Some((head, tail)) = provider.split_once('/')
+            && head.trim().eq_ignore_ascii_case("openrouter")
+        {
+            let pin = tail.trim();
+            if !pin.is_empty() && !pin.eq_ignore_ascii_case("auto") && !model.contains('@') {
+                route_target = Some(format!("openrouter:{model}@{pin}"));
+            }
+            display_provider = "OpenRouter".to_string();
+            "openrouter".to_string()
+        } else {
+            resolve_provider_id(&provider, &provider_registry)
+        };
+        // Distinguish API-key routes from OAuth subscriptions on dual-auth providers.
+        if let Some(method_str) = r.method.as_deref() {
+            let method_lower = method_str.to_ascii_lowercase();
+            if prefix == "claude" && method_lower.contains("api") {
+                prefix = "anthropic-api".to_string();
+                display_provider = "Anthropic API".to_string();
+            } else if prefix == "openai" && method_lower.contains("api") {
+                prefix = "openai-api".to_string();
+                display_provider = "OpenAI API".to_string();
+            }
+        }
         if prefix.is_empty() {
             continue;
         }
         provider_prefixes.insert(prefix.clone());
         provider_display_names
             .entry(prefix.clone())
-            .or_insert(provider);
+            .or_insert(display_provider);
         if is_excluded_model(&model) {
             continue;
         }
-        by_provider_id.entry(prefix).or_default().push(model);
+        // Carry explicit `openrouter:<model>@<pin>` targets through `by_provider_id` using `\0`
+        // (guaranteed absent from model IDs) so non-Antigravity normalization preserves the pin.
+        let encoded = match route_target {
+            Some(tgt) => format!("{model}\u{0}{tgt}"),
+            None => model,
+        };
+        let list = by_provider_id.entry(prefix).or_default();
+        if !list.contains(&encoded) {
+            list.push(encoded);
+        }
     }
 
     let all_discovered_providers: Vec<String> = by_provider_id.keys().cloned().collect();
@@ -178,6 +265,8 @@ pub fn load_catalog(
     let mut models_by_provider: HashMap<String, (String, usize)> = HashMap::new();
     let mut unified_by_key: HashMap<String, UnifiedModelEntry> = HashMap::new();
 
+    // Merge routes across providers via `normalize_merge_key`; if two distinct raw models from
+    // the same provider collapse onto one key, split the newcomer into `<prefix>/<default_raw>`.
     let add_route_to_unified = |unified_by_key: &mut HashMap<String, UnifiedModelEntry>,
                                 prefix: &str,
                                 bare_slug: &str,
@@ -207,6 +296,7 @@ pub fn load_catalog(
                 providers: Vec::new(),
                 entry_key,
             });
+        // Prefer dotted version notation (e.g. `claude-sonnet-4.5` over `claude-sonnet-4-5`) for the exposed ID.
         if !is_collision && !entry.id.contains('.') && bare_slug.contains('.') {
             entry.id = bare_slug.to_string();
         }
@@ -232,13 +322,18 @@ pub fn load_catalog(
         let models = by_provider_id.get(prefix).cloned().unwrap_or_default();
 
         if prefix == "antigravity" {
+            /// Temporary accumulator grouping Antigravity effort-suffixed slugs by base model name.
             struct AgGroup {
+                /// Map from lowercase effort level (e.g. `"medium"`, `"high"`) to raw Antigravity slug.
                 variants: HashMap<String, String>,
+                /// Un-suffixed or standalone model slug (including `gpt-oss-*` models with `-medium` in their upstream name).
                 standalone: Option<String>,
             }
             let mut groups: HashMap<String, AgGroup> = HashMap::new();
             for raw in models {
-                if let Some(caps) = EFFORT_SUFFIX_RE.captures(&raw) {
+                if let Some(caps) = EFFORT_SUFFIX_RE.captures(&raw)
+                    && !caps[1].to_ascii_lowercase().starts_with("gpt-oss-")
+                {
                     let base = caps[1].to_string();
                     let effort = caps[2].to_string();
                     let grp = groups.entry(base).or_insert_with(|| AgGroup {
@@ -305,11 +400,18 @@ pub fn load_catalog(
                 );
             }
         } else {
-            let mut sorted_models = models;
-            sorted_models.sort_by(|a, b| compare_model_names(a, b));
-            models_by_provider.insert(prefix.clone(), (provider_display_name, sorted_models.len()));
-            for raw in sorted_models {
+            let mut decoded: Vec<(String, Option<String>)> = models
+                .into_iter()
+                .map(|entry| match entry.split_once('\u{0}') {
+                    Some((raw, tgt)) => (raw.to_string(), Some(tgt.to_string())),
+                    None => (entry, None),
+                })
+                .collect();
+            decoded.sort_by(|(a, _), (b, _)| compare_model_names(a, b));
+            models_by_provider.insert(prefix.clone(), (provider_display_name, decoded.len()));
+            for (raw, explicit_target) in decoded {
                 let bare = extract_bare_model_slug(&raw).to_string();
+                let jcode_target = explicit_target.unwrap_or_else(|| format!("{prefix}:{raw}"));
                 add_route_to_unified(
                     &mut unified_by_key,
                     prefix,
@@ -317,7 +419,7 @@ pub fn load_catalog(
                     ProviderRoute {
                         provider_id: prefix.clone(),
                         provider_label: provider_label.clone(),
-                        jcode_target: format!("{prefix}:{raw}"),
+                        jcode_target,
                         default_raw: raw.clone(),
                         variants: None,
                         raw_slugs: vec![raw],
@@ -327,6 +429,7 @@ pub fn load_catalog(
         }
     }
 
+    // Sort exposed entries by configured provider order first, then version/family via `compare_model_names`.
     let provider_rank: HashMap<&str, usize> = ordered_provider_ids
         .iter()
         .enumerate()
@@ -345,6 +448,7 @@ pub fn load_catalog(
         ra.cmp(&rb).then_with(|| compare_model_names(&a.id, &b.id))
     });
 
+    // Build reverse-lookup indexes covering exact/lowercase exposed IDs, raw slugs, and bare slugs.
     let mut model_by_id = HashMap::new();
     let mut route_by_provider_and_raw = HashMap::new();
     let mut raw_bare_to_exposed = HashMap::new();
@@ -437,6 +541,8 @@ pub fn load_catalog(
     }
 }
 
+/// Formats a human-readable display name for `exposed_id`, preferring cached `ModelCatalog` entries
+/// and falling back to `format_model_display_name` on the bare slug.
 pub fn format_exposed_model_name(
     exposed_id: &str,
     catalog: &ModelCatalog,
@@ -457,6 +563,66 @@ pub fn format_exposed_model_name(
     format_model_display_name(extract_bare_model_slug(trimmed), Some(name_resolver))
 }
 
+/// Validates an opaque ACP identifier (`modelId`, command name, or option ID), returning `Some(value)`
+/// only when it is non-empty, has no leading/trailing whitespace, and fits within `max_len` bytes.
+pub fn bounded_opaque_id(value: &str, max_len: usize) -> Option<&str> {
+    if !value.is_empty() && value == value.trim() && value.len() <= max_len {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeModels)
+/// Caps serialized ACP model lists to `T3_ACP_MAX_MODELS` (`256`) and drops invalid IDs exceeding
+/// `T3_ACP_MAX_ID_LENGTH` (`128`), guaranteeing `current_model_id` survives truncation.
+///
+/// Mirrors T3 Code's `probe.ts` `MAX_MODELS = 256` limit (while select-option dropdowns are
+/// separately capped to `T3_ACP_MAX_OPTION_CHOICES` = `64` in the proxy).
+pub fn bound_models_for_t3(
+    models: Vec<serde_json::Value>,
+    id_key: &str,
+    current_model_id: &str,
+) -> Vec<serde_json::Value> {
+    let mut seen = HashSet::new();
+    let mut bounded = Vec::new();
+    let mut current_candidate: Option<serde_json::Value> = None;
+
+    for item in models {
+        let Some(id) = item
+            .get(id_key)
+            .and_then(|v| v.as_str())
+            .and_then(|s| bounded_opaque_id(s, T3_ACP_MAX_ID_LENGTH))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !current_model_id.is_empty() && id == current_model_id && current_candidate.is_none() {
+            current_candidate = Some(item.clone());
+        }
+        if bounded.len() < T3_ACP_MAX_MODELS && seen.insert(id) {
+            bounded.push(item);
+        }
+    }
+
+    // Preserve the active model at the final slot if it fell past the 256-entry cutoff.
+    if !current_model_id.is_empty()
+        && bounded.len() == T3_ACP_MAX_MODELS
+        && !seen.contains(current_model_id)
+        && let Some(cur_item) = current_candidate
+    {
+        bounded[T3_ACP_MAX_MODELS - 1] = cur_item;
+    }
+    bounded
+}
+
+/// Computes optional static `_meta` reasoning metadata for an `availableModels` entry.
+///
+/// Whenever `entry.providers` is non-empty (all live multi-provider catalog entries), this
+/// intentionally returns `None` so T3 Code probes models dynamically and discovers per-model
+/// `Provider` (and `Account`) config options instead of short-circuiting on static metadata.
+/// When `entry.providers` is empty, falls back to T3's cached `T3ReasoningSpec` (filtered by
+/// `advertised_jcode_effort_options`) and then to `advertised_jcode_effort_options` directly.
 pub fn build_model_reasoning_meta(
     entry: &UnifiedModelEntry,
     t3_model_reasoning_map: &HashMap<String, T3ReasoningSpec>,

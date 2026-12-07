@@ -1,20 +1,34 @@
-use crate::commands::setup::clear_model_caches;
+//! Uninstallation (`t3code-jcode-acp uninstall` / `remove`): cleanly strips T3 provider wiring
+//! (global and `projectSettingsOverrides`), `servers["t3-code"]`, `agy-shim` + `.old.*` backups,
+//! and model caches, optionally purging config/state while keeping user OAuth credentials.
+
+// Ref: refs/t3code/apps/server/src/serverSettings.ts (fromLenientJson, projectSettingsOverrides)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
+// Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
+
+use crate::commands::setup::{clear_model_caches, model_cache_paths, parse_json_lenient};
 use crate::core::config::get_acp_config_path;
 use crate::core::paths::{AppPaths, atomic_write_json_pretty};
-use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+/// Summary of changes performed (or simulated under `--dry-run`) by `run_uninstall`.
 #[derive(Debug, Clone)]
 pub struct UninstallResult {
+    /// Whether filesystem mutations were skipped because `--dry-run` or `--help` was passed.
     pub dry_run: bool,
+    /// Whether `--purge` was enabled to also delete wrapper config and state files.
     pub purge: bool,
+    /// `true` when `providerInstances.jcode` was found in global or per-project T3 settings.
     pub removed_t3_provider: bool,
+    /// `true` when `servers["t3-code"]` was found in `~/.jcode/mcp.json`.
     pub removed_mcp_server: bool,
+    /// Sorted list of removed (or would-be-removed) shim binaries, cache files, and purged state files.
     pub removed_files: Vec<PathBuf>,
 }
 
+/// Prints CLI usage and available flags for `t3code-jcode-acp uninstall` to stdout.
 fn print_uninstall_help() {
     println!(
         "t3code-jcode-acp uninstall — Remove J-Code ACP & MCP bridge wiring
@@ -30,6 +44,20 @@ Options:
     );
 }
 
+/// Removes wrapper wiring, `agy-shim` copies, and model/auth caches (or previews removals under `--dry-run`).
+///
+/// Supported flags in `args`:
+/// - `--help` / `-h`: print usage and return an empty `dry_run: true` result without touching disk.
+/// - `--dry-run`: inspect targets and report what would change without modifying or deleting files.
+/// - `--purge`: additionally remove wrapper config/state files (`acp-config.json`, `tokens-config.json`,
+///   `ag-active.json`, `t3-mcp-bridge.json`).
+/// - `--quiet` / `-q`: suppress stdout summary output.
+///
+/// Always strips `providerInstances.jcode` from both top-level T3 `settings.json` and per-project
+/// `projectSettingsOverrides[*]`, removes `servers["t3-code"]` from `~/.jcode/mcp.json`, deletes
+/// `agy-shim` plus any `.old.*` Windows replacement backups, and removes all 5 cache files from
+/// `model_cache_paths` (including T3's `acp-auth-*` and `acp-model-options-*` caches). User OAuth
+/// credentials (`antigravity_oauth.json`) and unrelated providers/MCP servers are preserved.
 pub fn run_uninstall(args: &[String], paths: &AppPaths) -> UninstallResult {
     let mut purge = false;
     let mut dry_run = false;
@@ -55,27 +83,52 @@ pub fn run_uninstall(args: &[String], paths: &AppPaths) -> UninstallResult {
         }
     }
 
+    // 1. Strip `providerInstances.jcode` from global settings and any `projectSettingsOverrides[*]`.
+    // Lenient parsing preserves JSONC settings, and invalid/missing files are skipped safely.
     let mut removed_t3_provider = false;
     let t3_settings_path = paths.t3_dir.join("userdata").join("settings.json");
     if let Ok(content) = fs::read_to_string(&t3_settings_path)
-        && let Ok(mut parsed) = serde_json::from_str::<Value>(&content)
+        && let Ok(mut parsed) = parse_json_lenient(&content)
         && let Some(root) = parsed.as_object_mut()
-        && let Some(instances) = root
+    {
+        if let Some(instances) = root
             .get_mut("providerInstances")
             .and_then(|v| v.as_object_mut())
-        && instances.contains_key("jcode")
-    {
-        removed_t3_provider = true;
-        if !dry_run {
-            instances.remove("jcode");
+            && instances.contains_key("jcode")
+        {
+            removed_t3_provider = true;
+            if !dry_run {
+                instances.remove("jcode");
+            }
+        }
+        // T3 Code also stores per-workspace provider overrides under `projectSettingsOverrides.<projectId>`.
+        if let Some(proj_overrides) = root
+            .get_mut("projectSettingsOverrides")
+            .and_then(|v| v.as_object_mut())
+        {
+            for proj_val in proj_overrides.values_mut() {
+                if let Some(instances) = proj_val
+                    .get_mut("providerInstances")
+                    .and_then(|v| v.as_object_mut())
+                    && instances.contains_key("jcode")
+                {
+                    removed_t3_provider = true;
+                    if !dry_run {
+                        instances.remove("jcode");
+                    }
+                }
+            }
+        }
+        if removed_t3_provider && !dry_run {
             let _ = atomic_write_json_pretty(&t3_settings_path, &parsed);
         }
     }
 
+    // 2. Remove only `servers["t3-code"]` from `~/.jcode/mcp.json`, leaving user MCP servers intact.
     let mut removed_mcp_server = false;
     let mcp_path = paths.jcode_dir.join("mcp.json");
     if let Ok(content) = fs::read_to_string(&mcp_path)
-        && let Ok(mut parsed) = serde_json::from_str::<Value>(&content)
+        && let Ok(mut parsed) = parse_json_lenient(&content)
         && let Some(root) = parsed.as_object_mut()
         && let Some(servers) = root.get_mut("servers").and_then(|v| v.as_object_mut())
         && servers.contains_key("t3-code")
@@ -87,6 +140,7 @@ pub fn run_uninstall(args: &[String], paths: &AppPaths) -> UninstallResult {
         }
     }
 
+    // 3. Remove `agy-shim` (both Unix and Windows names) plus any `.old.*` Windows atomic-swap backups.
     let mut removed_files = Vec::new();
     let shim_dir = paths
         .agy_shim_path
@@ -117,12 +171,10 @@ pub fn run_uninstall(args: &[String], paths: &AppPaths) -> UninstallResult {
         }
     }
 
+    // 4. Clear J-Code and T3 caches, including `acp-auth-<hash>.json` and
+    // `acp-model-options-<hash>.json`, so stale provider auth/model state does not linger.
     if dry_run {
-        for target in [
-            paths.jcode_dir.join("acp-model-catalog-cache.json"),
-            paths.t3_dir.join("caches").join("jcode.json"),
-            paths.jcode_dir.join("models-dev-names-cache.json"),
-        ] {
+        for target in model_cache_paths(paths) {
             if target.exists() {
                 removed_files.push(target);
             }
@@ -131,6 +183,7 @@ pub fn run_uninstall(args: &[String], paths: &AppPaths) -> UninstallResult {
         removed_files.extend(clear_model_caches(paths));
     }
 
+    // 5. Optionally purge wrapper config/state while keeping `antigravity_oauth.json` untouched.
     if purge {
         for target in [
             get_acp_config_path(&paths.jcode_dir),
