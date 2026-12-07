@@ -2,7 +2,7 @@
 
 Detailed breakdown of how `t3code-jcode-acp` maps **T3 Code** features, tools, UI surfaces, MCP servers, subagents, preview panels, and **J-Code** harness capabilities.
 
-For minimum supported versions and upstream breaking changes, see the [Version Compatibility Matrix](accounts-and-compatibility.md#compatibility).
+For minimum supported versions and upstream breaking changes, see the [Version Compatibility Matrix](accounts-and-compatibility.md#compatibility) and [Compatibility Notes](compatibility-notes.md).
 
 - **✅ Full** — Supported end-to-end with verified protocol translation or passthrough.
 - **⚠️ Workaround** — Upstream host UI limitation with a zero-token or CLI alternative.

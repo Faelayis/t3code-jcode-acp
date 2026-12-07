@@ -141,28 +141,22 @@ Running through **`t3code-jcode-acp`** gives [T3 Code](https://t3.codes) the ups
 
 ## Feature Comparison & Compatibility
 
-`t3code-jcode-acp` brings **T3 Code's UI/tools** and **J-Code's multi-provider Rust harness** together in one thread. See [Feature Compatibility](docs/feature-compatibility.md) for the full RPC, MCP tool, protocol bound, and workaround breakdown.
+`t3code-jcode-acp` brings **T3 Code's UI/tools** and **J-Code's multi-provider Rust harness** together in one thread. Click any capability for details in [Feature Compatibility](docs/feature-compatibility.md) or any `[#]` note for explanations in [Compatibility Notes](docs/compatibility-notes.md).
 
 | Capability | T3 Built-in Drivers | Standalone J-Code | T3 + `t3code-jcode-acp` |
-| --- | --- | --- | --- |
-| [**ACP Lifecycle & Windows Setup**](docs/feature-compatibility.md#t3-code)[^1] | ✅ Built-in | ⚠️ Raw `jcode acp` | ✅ Full lifecycle + `.exe` setup |
-| [**T3 Tools (PR, CI, Issues, Worktrees, Queue)**](docs/feature-compatibility.md#t3-tools)[^2] | ✅ Native | ❌ | ✅ Via `t3-code` MCP |
-| [**Preview, HTML Visuals & Mobile Devices**](docs/feature-compatibility.md#preview)[^2] | ✅ Native | ❌ | ✅ Via `t3-code` MCP |
-| [**MCP Gateway & Extra Multiplexing**](docs/feature-compatibility.md#mcp) | ✅ Native | ⚠️ Manual `~/.jcode` | ✅ `mcp-bridge` + `agy-shim` |
-| [**Model, Provider & Account Menus**](docs/feature-compatibility.md#ui)[^3] | ⚠️ Model / effort | — *(TUI only)* | ✅ **J-Code** tab + live menus |
-| [**Tasks UI, Inline Tokens & Compaction**](docs/feature-compatibility.md#ui) | ⚠️ Driver-dependent | — *(TUI only)* | ✅ `plan_update`, inline tok, `>=35%` |
-| [**55+ Providers & Multi-Account Routing**](docs/feature-compatibility.md#ai)[^4] | ❌ 1 vendor/thread | ✅ OAuth + `agy` | ✅ Mid-thread pools + manual `agy` |
-| [**Slash Commands & `$skill` Palette**](docs/feature-compatibility.md#ai)[^5] | ⚠️ Driver-dependent | ✅ TUI commands | ✅ 14 zero-tok, 6 fwd, 8+ roots |
-| [**Subagents & Orchestration**](docs/feature-compatibility.md#subagent)[^2] | ✅ T3 orchestrator | ✅ `/swarm` only | ✅ Both T3 orchestrator & `/swarm` |
-| [**Isolated Daemon & J-Code Harness**](docs/feature-compatibility.md#j-code)[^5] | ❌ | ✅ `agentgrep` / KV | ✅ Per-thread daemon + harness |
-| [**Thinking Stream (`agent_thought_chunk`)**](docs/feature-compatibility.md#ui)[^3] | ✅ Native UI | ✅ TUI / ❌ ACP | ❌ Awaits upstream `jcode` |
-| [**T3 Sidebar Quota Panel**](docs/feature-compatibility.md#ui)[^3] | ✅ Built-in drivers | — | ⚠️ Use `/usage` or `/ag` |
-
-[^1]: **Versions:** T3 Code `>= 0.1.14`, J-Code `>= 1.4.0`, optional `agy >= 1.5.22` — see [Version Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility).
-[^2]: **Timeouts:** `install` sets `timeout_secs: 600` on `servers["t3-code"]` (`MCP_BRIDGE_CALL_TIMEOUT_MS=600000`) to avoid J-Code's 30s default.
-[^3]: **UI Limits:** Menus bound to `256` models / `64` choices; `agent_thought_chunk` awaits upstream `jcode`; sidebar quota probes built-in drivers only — see [UI details](docs/feature-compatibility.md#ui).
-[^4]: **ToS-Safe:** Antigravity switching is manual-only (no polling or 429 auto-switch; non-auth `-32000` remapped) — see [Antigravity Accounts](docs/accounts-and-compatibility.md#antigravity-accounts--manual-switching).
-[^5]: **Opt-outs:** Leading space (`" /cmd"`, `" $skill"`) sends literally; `T3CODE_JCODE_SHARED_DAEMON=1` shares one daemon.
+| --- | :---: | :---: | :---: |
+| [**ACP & Windows Setup**](docs/feature-compatibility.md#t3-code) | ✅ | ⚠️ [\[1\]](docs/compatibility-notes.md#1-acp-and-windows-setup) | ✅ [\[1\]](docs/compatibility-notes.md#1-acp-and-windows-setup) |
+| [**T3 Built-in Tools**](docs/feature-compatibility.md#t3-tools) | ✅ | ❌ | ✅ [\[2\]](docs/compatibility-notes.md#2-t3-tools-and-mcp-timeouts) |
+| [**Preview & Devices**](docs/feature-compatibility.md#preview) | ✅ | ❌ | ✅ [\[2\]](docs/compatibility-notes.md#2-t3-tools-and-mcp-timeouts) |
+| [**MCP Multiplexing**](docs/feature-compatibility.md#mcp) | ✅ | ⚠️ [\[3\]](docs/compatibility-notes.md#3-mcp-multiplexing) | ✅ [\[3\]](docs/compatibility-notes.md#3-mcp-multiplexing) |
+| [**Model & Account Menus**](docs/feature-compatibility.md#ui) | ⚠️ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | — [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | ✅ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) |
+| [**Tasks & Token UI**](docs/feature-compatibility.md#ui) | ⚠️ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | — [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | ✅ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) |
+| [**55+ Providers & Pools**](docs/feature-compatibility.md#ai) | ❌ [\[5\]](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity) | ✅ [\[5\]](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity) | ✅ [\[5\]](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity) |
+| [**Commands & `$skills`**](docs/feature-compatibility.md#ai) | ⚠️ [\[6\]](docs/compatibility-notes.md#6-commands-skills-and-opt-outs) | ✅ [\[6\]](docs/compatibility-notes.md#6-commands-skills-and-opt-outs) | ✅ [\[6\]](docs/compatibility-notes.md#6-commands-skills-and-opt-outs) |
+| [**Subagents & Swarm**](docs/feature-compatibility.md#subagent) | ✅ [\[7\]](docs/compatibility-notes.md#7-subagents-and-swarm) | ✅ [\[7\]](docs/compatibility-notes.md#7-subagents-and-swarm) | ✅ [\[7\]](docs/compatibility-notes.md#7-subagents-and-swarm) |
+| [**Isolated J-Code Daemon**](docs/feature-compatibility.md#j-code) | ❌ | ✅ [\[8\]](docs/compatibility-notes.md#8-isolated-daemon-and-harness) | ✅ [\[8\]](docs/compatibility-notes.md#8-isolated-daemon-and-harness) |
+| [**Thinking Stream**](docs/feature-compatibility.md#ui) | ✅ | ⚠️ [\[9\]](docs/compatibility-notes.md#9-thinking-stream) | ❌ [\[9\]](docs/compatibility-notes.md#9-thinking-stream) |
+| [**Sidebar Quota Panel**](docs/feature-compatibility.md#ui) | ✅ [\[10\]](docs/compatibility-notes.md#10-sidebar-quota-panel) | — | ⚠️ [\[10\]](docs/compatibility-notes.md#10-sidebar-quota-panel) |
 
 ## Documentation
 
@@ -170,6 +164,7 @@ Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` and [**J-Code**](https://jc
 
 - [Documentation Index](docs/README.md) — Overview of all guides
 - [Feature Compatibility](docs/feature-compatibility.md) — Full T3 Code × J-Code matrix across ACP lifecycle, T3 tools, MCP, UI, AI, subagents, J-Code harness, and Preview
+- [Compatibility Notes](docs/compatibility-notes.md) — Versions, MCP timeouts, UI protocol bounds, ToS-safe policy, and opt-outs
 - [Architecture](docs/architecture.md) — Multi-call dispatch, per-thread daemon isolation, `mcp-bridge`, `agy-shim`, and model catalog pipeline
 - [Commands, Skills & Configuration](docs/commands-and-config.md) — CLI subcommands, local/forwarded slash commands, `$skill` roots, `acp-config.json`, and environment variables
 - [Accounts, Compatibility & Troubleshooting](docs/accounts-and-compatibility.md) — J-Code OAuth account menus, manual Antigravity switching, compatibility matrix, caches, and troubleshooting
