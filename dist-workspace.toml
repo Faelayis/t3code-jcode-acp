@@ -28,7 +28,7 @@ install-updater = false
 # Which actions to run on pull requests
 pr-run-mode = "plan"
 # Publish jobs to run in CI
-publish-jobs = ["npm", "./publish-github-packages"]
+publish-jobs = ["npm", "./publish-github-packages", "./publish-pages"]
 # Release workflow extends cargo-dist CI with workflow_dispatch + release bump
 allow-dirty = ["ci"]
 
@@ -37,3 +37,4 @@ aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
 
 [dist.github-custom-job-permissions]
 publish-github-packages = { contents = "read", packages = "write", id-token = "write" }
+publish-pages = { contents = "read", pages = "write", id-token = "write" }

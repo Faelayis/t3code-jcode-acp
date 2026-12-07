@@ -1,0 +1,110 @@
+name: Publish GitHub Pages
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to latest release)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  publish-pages:
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Fetch release installer artifacts
+        if: ${{ inputs.plan != '' }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: installers/
+          merge-multiple: true
+      - name: Download release installers from GitHub Release
+        if: ${{ inputs.plan == '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p installers
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern 't3code-jcode-acp-installer.sh' \
+              --pattern 't3code-jcode-acp-installer.ps1' \
+              --dir installers
+          else
+            gh release download --repo "$GITHUB_REPOSITORY" \
+              --pattern 't3code-jcode-acp-installer.sh' \
+              --pattern 't3code-jcode-acp-installer.ps1' \
+              --dir installers
+          fi
+      - name: Stage GitHub Pages site
+        shell: bash
+        env:
+          PLAN: ${{ inputs.plan }}
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -s installers/t3code-jcode-acp-installer.sh
+          test -s installers/t3code-jcode-acp-installer.ps1
+
+          mkdir -p _site
+          cp installers/t3code-jcode-acp-installer.sh _site/install.sh
+          cp installers/t3code-jcode-acp-installer.ps1 _site/install.ps1
+
+          cat > _site/index.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>t3code-jcode-acp</title>
+            <meta http-equiv="refresh" content="0; url=https://github.com/${GITHUB_REPOSITORY}">
+            <link rel="canonical" href="https://github.com/${GITHUB_REPOSITORY}">
+          </head>
+          <body>
+            <p>Redirecting to <a href="https://github.com/${GITHUB_REPOSITORY}">github.com/${GITHUB_REPOSITORY}</a>&hellip;</p>
+          </body>
+          </html>
+          EOF
+
+          if [ -n "$PLAN" ]; then
+            PUBLISHED_TAG="$(printf '%s' "$PLAN" | jq -r '.announcement_tag // "unknown"')"
+          elif [ -n "$TAG" ]; then
+            PUBLISHED_TAG="$TAG"
+          else
+            PUBLISHED_TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          fi
+
+          {
+            echo "### Published GitHub Pages Installers (\`${PUBLISHED_TAG}\`)"
+            echo '```text'
+            sha256sum _site/install.sh _site/install.ps1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

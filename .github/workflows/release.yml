@@ -18,6 +18,7 @@ permissions:
   "contents": "write"
   "packages": "write"
   "id-token": "write"
+  "pages": "write"
 
 # This task will run whenever you push a git tag that looks like a version
 # like "1.0.0", "v0.1.0-prerelease.1", "my-app/0.1.0", "releases/v1.0.0", etc.
@@ -411,16 +412,32 @@ jobs:
       "id-token": "write"
       "packages": "write"
 
+  custom-publish-pages:
+    needs:
+      - plan
+      - host
+    if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
+    uses: ./.github/workflows/publish-pages.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+    # publish jobs get escalated permissions
+    permissions:
+      "contents": "read"
+      "id-token": "write"
+      "pages": "write"
+
   announce:
     needs:
       - plan
       - host
       - publish-npm
       - custom-publish-github-packages
+      - custom-publish-pages
     # use "always() && ..." to allow us to wait for all publish jobs while
     # still allowing individual publish jobs to skip themselves (for prereleases).
     # "host" however must run to completion, no skipping allowed!
-    if: ${{ always() && needs.host.result == 'success' && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') && (needs.custom-publish-github-packages.result == 'skipped' || needs.custom-publish-github-packages.result == 'success') }}
+    if: ${{ always() && needs.host.result == 'success' && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') && (needs.custom-publish-github-packages.result == 'skipped' || needs.custom-publish-github-packages.result == 'success') && (needs.custom-publish-pages.result == 'skipped' || needs.custom-publish-pages.result == 'success') }}
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
