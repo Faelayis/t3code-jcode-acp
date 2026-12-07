@@ -455,6 +455,12 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
         .unwrap(),
     )
     .unwrap();
+    // Exclude `openai-2` from pool failover so Claude uses `Auto` while OpenAI uses `Default`.
+    fs::write(
+        jcode_dir.join("account-pool.json"),
+        serde_json::to_string(&json!({ "excluded": ["openai:openai-2"] })).unwrap(),
+    )
+    .unwrap();
 
     let log_file = tmp.join("jcode-oauth.log");
     let mut child = Command::new(bin_exe())
@@ -473,6 +479,8 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
         .env_remove("JCODE_ANTIGRAVITY_CLI")
         .env_remove("JCODE_AG_STATE_PATH")
         .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_CROSS_PROVIDER_FAILOVER")
+        .env_remove("JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -551,6 +559,10 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
         .collect();
     assert_eq!(claude_acc_vals, vec!["auto", "claude-1", "claude-2"]);
     assert_eq!(claude_acc["options"][0]["name"], "Auto (alice@example.com)");
+    assert_eq!(
+        claude_acc["options"][0]["description"],
+        "Use J-Code active account & pool failover"
+    );
 
     // 3. Pin `claude-2` via Account dropdown -> rewrites to `claude-oauth@claude-2:claude-opus-4.6`.
     writeln!(
@@ -612,7 +624,7 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
     let auto_acc = auto_opts.iter().find(|o| o["id"] == "account").unwrap();
     assert_eq!(auto_acc["currentValue"], "auto");
 
-    // 6. Switch to OpenAI (`gpt-5.6-luna`) -> Account shows `auto`, `openai-1`, `openai-2` (JWT email).
+    // 6. Switch to OpenAI (`gpt-5.6-luna`) -> pool excluded `openai-2`, so Account shows `default`.
     writeln!(
         stdin,
         "{}",
@@ -630,7 +642,12 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
         .as_array()
         .unwrap();
     let oai_acc = oai_opts.iter().find(|o| o["id"] == "account").unwrap();
-    assert_eq!(oai_acc["currentValue"], "auto");
+    assert_eq!(oai_acc["currentValue"], "default");
+    assert_eq!(oai_acc["options"][0]["name"], "Default (alice@example.com)");
+    assert_eq!(
+        oai_acc["options"][0]["description"],
+        "Use J-Code active account"
+    );
     assert_eq!(oai_acc["options"][2]["value"], "openai-2");
     assert_eq!(oai_acc["options"][2]["name"], "bob@example.com");
 
@@ -655,7 +672,7 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
         "openai-2"
     );
 
-    // 7. Unknown OpenAI account fails locally with JSON-RPC -32602.
+    // Explicit `"default"` and legacy `"auto"` both reset cleanly to `"default"` on OpenAI.
     writeln!(
         stdin,
         "{}",
@@ -663,12 +680,61 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
             "jsonrpc": "2.0",
             "id": 9,
             "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": "default" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let def_reset_msgs = read_until_id(&mut reader, 9);
+    let def_reset_opts = def_reset_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        def_reset_opts
+            .iter()
+            .find(|o| o["id"] == "account")
+            .unwrap()["currentValue"],
+        "default"
+    );
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": "auto" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let legacy_reset_msgs = read_until_id(&mut reader, 10);
+    let legacy_reset_opts = legacy_reset_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        legacy_reset_opts
+            .iter()
+            .find(|o| o["id"] == "account")
+            .unwrap()["currentValue"],
+        "default"
+    );
+
+    // 7. Unknown OpenAI account fails locally with JSON-RPC -32602.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/set_config_option",
             "params": { "sessionId": "sess-1", "configId": "account", "value": "openai-999" }
         })
     )
     .unwrap();
     stdin.flush().unwrap();
-    let err_msgs = read_until_id(&mut reader, 9);
+    let err_msgs = read_until_id(&mut reader, 11);
     assert_eq!(err_msgs.last().unwrap()["error"]["code"], -32602);
 
     // 8. Switch to Z.AI (`glm-5`) -> Account menu is hidden.
@@ -677,14 +743,14 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
         "{}",
         json!({
             "jsonrpc": "2.0",
-            "id": 10,
+            "id": 12,
             "method": "session/set_config_option",
             "params": { "sessionId": "sess-1", "configId": "model", "value": "glm-5" }
         })
     )
     .unwrap();
     stdin.flush().unwrap();
-    let zai_msgs = read_until_id(&mut reader, 10);
+    let zai_msgs = read_until_id(&mut reader, 12);
     let zai_opts = zai_msgs.last().unwrap()["result"]["configOptions"]
         .as_array()
         .unwrap();
@@ -696,14 +762,14 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
         "{}",
         json!({
             "jsonrpc": "2.0",
-            "id": 11,
+            "id": 13,
             "method": "session/prompt",
             "params": { "sessionId": "sess-1", "prompt": [{ "type": "text", "text": "/close" }] }
         })
     )
     .unwrap();
     stdin.flush().unwrap();
-    let _ = read_until_id(&mut reader, 11);
+    let _ = read_until_id(&mut reader, 13);
     drop(stdin);
     assert!(child.wait().unwrap().success());
 
@@ -712,6 +778,7 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
     assert!(log_str.contains("\"claude-oauth@claude-2:claude-haiku-4.5\""));
     assert!(log_str.contains("\"claude-oauth:claude-haiku-4.5\""));
     assert!(log_str.contains("\"openai-oauth@openai-2:gpt-5.6-luna\""));
+    assert!(log_str.contains("\"openai-oauth:gpt-5.6-luna\""));
 
     let _ = fs::remove_dir_all(tmp);
 }

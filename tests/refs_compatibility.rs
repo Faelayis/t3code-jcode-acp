@@ -578,6 +578,18 @@ fn jcode_acp_protocol_and_mcp_validation_contract() {
         assert!(codex_auth_rs.contains("openai_accounts"));
         assert!(codex_auth_rs.contains("active_openai_account"));
     }
+    if let Some(env_overrides_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-base/src/config/env_overrides.rs")
+    {
+        assert!(env_overrides_rs.contains("JCODE_CROSS_PROVIDER_FAILOVER"));
+        assert!(env_overrides_rs.contains("JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER"));
+    }
+    if let Some(account_pool_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-base/src/auth/account_pool.rs")
+    {
+        assert!(account_pool_rs.contains("account-pool.json"));
+        assert!(account_pool_rs.contains("excluded"));
+    }
 
     let oauth_tmp = make_temp_dir("t3j-refs-oauth");
     fs::write(

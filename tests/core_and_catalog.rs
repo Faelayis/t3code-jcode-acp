@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use t3code_jcode_acp::accounts::discovery::{
     AntigravityUsageWindow, discover_jcode_oauth_accounts, discover_t3_antigravity_accounts,
-    load_t3_antigravity_cache_meta,
+    is_jcode_oauth_pool_failover_enabled_with_env, load_t3_antigravity_cache_meta,
 };
 use t3code_jcode_acp::accounts::switch_ag::{parse_agy_usage_json, sort_antigravity_usage_windows};
 use t3code_jcode_acp::acp::catalog::{
@@ -1183,6 +1183,152 @@ fn catalog_default_entry_prefers_highest_ranked_provider_over_alphabetical_first
     assert_eq!(reordered_default.primary_provider, "openai");
 
     assert!(ModelCatalog::default().default_entry().is_none());
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn jcode_oauth_pool_failover_detection_respects_config_env_and_pool_exclusions() {
+    let tmp = make_temp_dir("t3j-oauth-failover");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    // Single account never uses multi-account pool failover.
+    fs::write(
+        jcode_dir.join("auth.json"),
+        serde_json::to_string(&json!({
+            "anthropic_accounts": [
+                { "label": "claude-1", "email": "alice@example.com" }
+            ],
+            "active_anthropic_account": "claude-1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let single = discover_jcode_oauth_accounts("claude", &jcode_dir);
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &single, None, None
+    ));
+
+    // Two accounts with default J-Code settings -> enabled.
+    fs::write(
+        jcode_dir.join("auth.json"),
+        serde_json::to_string(&json!({
+            "anthropic_accounts": [
+                { "label": "claude-1", "email": "alice@example.com" },
+                { "label": "claude-2", "email": "bob@example.com" }
+            ],
+            "active_anthropic_account": "claude-2"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let claude = discover_jcode_oauth_accounts("claude", &jcode_dir);
+    assert!(is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &claude, None, None
+    ));
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "antigravity",
+        &jcode_dir,
+        &claude,
+        None,
+        None
+    ));
+
+    // `config.toml`: commented value or non-[provider] section is ignored.
+    fs::write(
+        jcode_dir.join("config.toml"),
+        "[display]\ncross_provider_failover = \"manual\"\n[provider]\n# cross_provider_failover = \"manual\"\n",
+    )
+    .unwrap();
+    assert!(is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &claude, None, None
+    ));
+
+    // `[provider] cross_provider_failover = "manual"` disables failover; inline comment stripped.
+    fs::write(
+        jcode_dir.join("config.toml"),
+        "[provider]\ncross_provider_failover = \"manual\" # stay on chosen route\n",
+    )
+    .unwrap();
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &claude, None, None
+    ));
+    // Env override `countdown` re-enables despite `config.toml` manual setting.
+    assert!(is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude",
+        &jcode_dir,
+        &claude,
+        Some("countdown"),
+        None,
+    ));
+
+    // `[provider] same_provider_account_failover = false` disables failover; env override re-enables.
+    fs::write(
+        jcode_dir.join("config.toml"),
+        "[provider]\ncross_provider_failover = \"countdown\"\nsame_provider_account_failover = false\n",
+    )
+    .unwrap();
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &claude, None, None
+    ));
+    assert!(is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude",
+        &jcode_dir,
+        &claude,
+        None,
+        Some("true"),
+    ));
+
+    // Reset config.toml to enabled; test env disables (`manual` or `false`).
+    fs::write(
+        jcode_dir.join("config.toml"),
+        "[provider]\ncross_provider_failover = \"countdown\"\nsame_provider_account_failover = true\n",
+    )
+    .unwrap();
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude",
+        &jcode_dir,
+        &claude,
+        Some("manual"),
+        None,
+    ));
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude",
+        &jcode_dir,
+        &claude,
+        None,
+        Some("false"),
+    ));
+
+    // `account-pool.json`: excluding active or only alternate disables failover for that provider.
+    fs::write(
+        jcode_dir.join("account-pool.json"),
+        serde_json::to_string(&json!({ "excluded": ["claude:claude-2"] })).unwrap(),
+    )
+    .unwrap();
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &claude, None, None
+    ));
+
+    fs::write(
+        jcode_dir.join("account-pool.json"),
+        serde_json::to_string(&json!({ "excluded": ["claude:claude-1"] })).unwrap(),
+    )
+    .unwrap();
+    assert!(!is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &claude, None, None
+    ));
+
+    // Excluding another provider leaves `claude` enabled.
+    fs::write(
+        jcode_dir.join("account-pool.json"),
+        serde_json::to_string(&json!({ "excluded": ["openai:openai-1"] })).unwrap(),
+    )
+    .unwrap();
+    assert!(is_jcode_oauth_pool_failover_enabled_with_env(
+        "claude", &jcode_dir, &claude, None, None
+    ));
 
     let _ = fs::remove_dir_all(tmp);
 }

@@ -36,8 +36,8 @@
 
 use crate::accounts::discovery::{
     ActiveAccountState, discover_jcode_oauth_accounts, find_account_choice_value,
-    list_selectable_antigravity_accounts, read_account_state_file,
-    resolve_active_antigravity_account, write_account_state_file,
+    is_jcode_oauth_pool_failover_enabled, list_selectable_antigravity_accounts,
+    read_account_state_file, resolve_active_antigravity_account, write_account_state_file,
 };
 use crate::accounts::switch_ag::execute_switch_ag;
 use crate::acp::catalog::{
@@ -360,7 +360,9 @@ struct ProxyState {
     /// Sticky provider selection keyed by exposed `UnifiedModelEntry::id` across model switches.
     selected_provider_by_model: HashMap<String, String>,
     /// Sticky J-Code OAuth account label pinned per provider (`"claude"` or `"openai"`).
-    /// Absent key selects `"auto"` (J-Code's active account and pool failover).
+    /// Absent key selects `"auto"` (`Auto (<active>)` when J-Code pool failover is enabled)
+    /// or `"default"` (`Default (<active>)` when disabled/excluded), while both `"auto"` and
+    /// `"default"` are accepted inbound.
     selected_oauth_account_by_provider: HashMap<String, String>,
     /// Active lowercase reasoning effort level (initialized to `"medium"`).
     current_effort: String,
@@ -680,7 +682,9 @@ impl ProxyState {
     /// Emits T3/native profiles when targeting `"antigravity"`, or J-Code OAuth accounts when
     /// targeting `"claude"` (`auth.json`) or `"openai"` (`openai-auth.json`), never for API-key
     /// routes (`"anthropic-api"` / `"openai-api"`). For Claude/OpenAI with `>= 2` accounts, prepends
-    /// an `"auto"` option backed by J-Code's active account & pool failover.
+    /// `"auto"` (`Auto (<active>)` / `"Use J-Code active account & pool failover"`) when J-Code pool
+    /// failover is enabled, or `"default"` (`Default (<active>)` / `"Use J-Code active account"`)
+    /// when disabled/excluded.
     fn build_account_config_option(
         &self,
         active_model: &str,
@@ -745,10 +749,25 @@ impl ProxyState {
                 })
                 .or(list.active_label.as_deref())
                 .unwrap_or(list.accounts[0].name.as_str());
+            let pool_failover =
+                is_jcode_oauth_pool_failover_enabled(&provider_lower, &self.paths.jcode_dir, &list);
+            let (unpinned_value, unpinned_name, unpinned_desc) = if pool_failover {
+                (
+                    "auto",
+                    format!("Auto ({active_display})"),
+                    "Use J-Code active account & pool failover",
+                )
+            } else {
+                (
+                    "default",
+                    format!("Default ({active_display})"),
+                    "Use J-Code active account",
+                )
+            };
             opts.push(json!({
-                "value": "auto",
-                "name": format!("Auto ({active_display})"),
-                "description": "Use J-Code active account & pool failover"
+                "value": unpinned_value,
+                "name": unpinned_name,
+                "description": unpinned_desc
             }));
             for acc in &list.accounts {
                 opts.push(json!({
@@ -757,7 +776,7 @@ impl ProxyState {
                     "description": acc.description
                 }));
             }
-            pinned.unwrap_or_else(|| "auto".to_string())
+            pinned.unwrap_or_else(|| unpinned_value.to_string())
         } else {
             let acc = &list.accounts[0];
             opts.push(json!({
@@ -2002,7 +2021,9 @@ impl ProxyState {
                         .clone()
                         .unwrap_or_else(|| self.current_exposed_model_id.clone());
                     let eff = self.current_effort.clone();
-                    let target = if raw_val.eq_ignore_ascii_case("auto") {
+                    let target = if raw_val.eq_ignore_ascii_case("default")
+                        || raw_val.eq_ignore_ascii_case("auto")
+                    {
                         self.selected_oauth_account_by_provider
                             .remove(&active_provider);
                         let (_, _, resolved_target, _) = self.resolve_model_and_provider(
@@ -2496,9 +2517,11 @@ impl ProxyState {
     /// - `"provider"`: validates that the requested provider supports the active model and replies
     ///   with JSON-RPC `-32602` if invalid or empty; otherwise returns `false` so `transform_inbound`
     ///   rewrites it into a `model` switch (`<provider>:<model>`).
-    /// - `"account"` (`claude` / `openai`): validates `"auto"` or saved account label/email against
-    ///   `discover_jcode_oauth_accounts` (`-32602` if invalid) and returns `false` so
-    ///   `transform_inbound` rewrites it into `claude-oauth[@<label>]:<model>` or `openai-oauth...`.
+    /// - `"account"` (`claude` / `openai`): validates `"default"` or `"auto"` or a saved account
+    ///   label/email against `discover_jcode_oauth_accounts` (`-32602` if invalid) and returns
+    ///   `false` so `transform_inbound` rewrites it into `claude-oauth[@<label>]:<model>` or
+    ///   `openai-oauth...`. The unpinned menu advertises `"auto"` when J-Code pool failover is
+    ///   enabled or `"default"` when disabled/excluded.
     /// - `"account"` (`antigravity`): matches the requested Antigravity account by value, alias,
     ///   hash, or email, updates `ag_instance_state_path` (plus `antigravity_oauth.json` and
     ///   `ag_active_path` only when `agy_shim_path` does not exist), resets the Antigravity runtime
@@ -2586,20 +2609,31 @@ impl ProxyState {
                 .map(str::trim)
                 .unwrap_or("");
             let list = discover_jcode_oauth_accounts(&active_provider, &self.paths.jcode_dir);
-            let is_auto = !list.accounts.is_empty() && raw_val.eq_ignore_ascii_case("auto");
+            let is_default = !list.accounts.is_empty()
+                && (raw_val.eq_ignore_ascii_case("default")
+                    || raw_val.eq_ignore_ascii_case("auto"));
             let matched = !raw_val.is_empty()
                 && list.accounts.iter().any(|acc| {
                     acc.label == raw_val
                         || acc.label.eq_ignore_ascii_case(raw_val)
                         || (!acc.email.is_empty() && acc.email.eq_ignore_ascii_case(raw_val))
                 });
-            if list.accounts.is_empty() || (!is_auto && !matched) {
+            if list.accounts.is_empty() || (!is_default && !matched) {
                 let avail = if list.accounts.is_empty() {
                     "none".to_string()
                 } else {
                     let mut vals = Vec::new();
                     if list.accounts.len() >= 2 {
-                        vals.push("auto".to_string());
+                        let unpinned = if is_jcode_oauth_pool_failover_enabled(
+                            &active_provider,
+                            &self.paths.jcode_dir,
+                            &list,
+                        ) {
+                            "auto"
+                        } else {
+                            "default"
+                        };
+                        vals.push(unpinned.to_string());
                     }
                     vals.extend(list.accounts.iter().map(|a| a.label.clone()));
                     vals.join(", ")

@@ -19,6 +19,9 @@
 // Ref: refs/jcode/crates/jcode-base/src/auth/claude.rs (JcodeAuthFile, AnthropicAccount, LegacyAnthropicAuth)
 // Ref: refs/jcode/crates/jcode-base/src/auth/codex.rs (JcodeOpenAiAuthFile, OpenAiAccount, extract_email)
 // Ref: refs/jcode/crates/jcode-base/src/auth/account_store.rs (canonical_account_label)
+// Ref: refs/jcode/crates/jcode-base/src/config/env_overrides.rs (JCODE_CROSS_PROVIDER_FAILOVER, JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER)
+// Ref: refs/jcode/crates/jcode-base/src/auth/account_pool.rs (account-pool.json, excluded)
+// Ref: refs/jcode/crates/jcode-config-types/src/update_policy.rs (CrossProviderFailoverMode)
 
 use crate::core::paths::{
     AppPaths, atomic_write_json_pretty, env_with_fallback, sha256_hex, unix_millis_now,
@@ -1390,4 +1393,186 @@ pub fn discover_jcode_oauth_accounts(provider_id: &str, jcode_dir: &Path) -> Jco
         accounts,
         active_label,
     }
+}
+
+/// Lenient deserialization target for `<jcode_dir>/account-pool.json`.
+#[derive(Deserialize, Default)]
+struct AccountPoolPartial {
+    /// Accounts explicitly excluded from automatic failover rotation (e.g. `"claude:claude-2"`).
+    #[serde(default)]
+    excluded: Vec<String>,
+}
+
+/// Strips a trailing TOML `#` comment outside single- or double-quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Trims whitespace and removes a matching outer pair of TOML `"` or `'` quotes.
+fn unquote_toml_scalar(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+/// Parses J-Code's `cross_provider_failover` mode (`true` for automatic countdown, `false` for manual).
+fn parse_jcode_cross_provider_failover_auto(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "manual" | "off" | "false" | "disabled" | "none" => Some(false),
+        "countdown" | "auto" | "automatic" => Some(true),
+        _ => None,
+    }
+}
+
+/// Parses J-Code's boolean environment variable values.
+fn parse_jcode_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Reads J-Code's `[provider]` failover settings from `<jcode_dir>/config.toml` and env overrides.
+fn read_jcode_provider_failover_flags(
+    jcode_dir: &Path,
+    cross_env: Option<&str>,
+    same_env: Option<&str>,
+) -> (bool, bool) {
+    let mut cross_provider_auto = true;
+    let mut same_provider_failover = true;
+
+    if let Ok(content) = fs::read_to_string(jcode_dir.join("config.toml")) {
+        let mut in_provider_section = false;
+        for line in content.lines() {
+            let trimmed = strip_toml_comment(line).trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_provider_section = trimmed[1..trimmed.len() - 1].trim() == "provider";
+                continue;
+            }
+            if !in_provider_section {
+                continue;
+            }
+            if let Some((raw_key, raw_val)) = trimmed.split_once('=') {
+                let key = raw_key.trim();
+                let val = unquote_toml_scalar(raw_val);
+                if key == "cross_provider_failover" {
+                    if let Some(parsed) = parse_jcode_cross_provider_failover_auto(val) {
+                        cross_provider_auto = parsed;
+                    }
+                } else if key == "same_provider_account_failover" {
+                    match val.to_ascii_lowercase().as_str() {
+                        "true" => same_provider_failover = true,
+                        "false" => same_provider_failover = false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(parsed) = cross_env.and_then(parse_jcode_cross_provider_failover_auto) {
+        cross_provider_auto = parsed;
+    }
+    if let Some(parsed) = same_env.and_then(parse_jcode_env_bool) {
+        same_provider_failover = parsed;
+    }
+
+    (cross_provider_auto, same_provider_failover)
+}
+
+/// Returns whether J-Code same-provider OAuth pool failover is active for `provider_id` using
+/// explicit environment override strings (unit-test friendly without mutating process env).
+pub fn is_jcode_oauth_pool_failover_enabled_with_env(
+    provider_id: &str,
+    jcode_dir: &Path,
+    list: &JcodeOAuthAccountList,
+    cross_env: Option<&str>,
+    same_env: Option<&str>,
+) -> bool {
+    let norm = provider_id.trim().to_ascii_lowercase();
+    if (norm != "claude" && norm != "openai") || list.accounts.len() < 2 {
+        return false;
+    }
+    let (cross_auto, same_provider) =
+        read_jcode_provider_failover_flags(jcode_dir, cross_env, same_env);
+    if !cross_auto || !same_provider {
+        return false;
+    }
+
+    let pool: AccountPoolPartial = fs::read_to_string(jcode_dir.join("account-pool.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+    let active = list
+        .active_label
+        .as_deref()
+        .unwrap_or(list.accounts[0].label.as_str());
+    let active_key = format!("{norm}:{active}");
+    let active_in_pool = !pool.excluded.iter().any(|k| k == &active_key);
+    if !active_in_pool {
+        return false;
+    }
+
+    list.accounts.iter().any(|acc| {
+        if acc.label == active {
+            return false;
+        }
+        let alt_key = format!("{norm}:{}", acc.label);
+        !pool.excluded.iter().any(|k| k == &alt_key)
+    })
+}
+
+/// Returns whether J-Code same-provider OAuth pool failover is currently active for `provider_id`.
+pub fn is_jcode_oauth_pool_failover_enabled(
+    provider_id: &str,
+    jcode_dir: &Path,
+    list: &JcodeOAuthAccountList,
+) -> bool {
+    let cross_env = std::env::var("JCODE_CROSS_PROVIDER_FAILOVER").ok();
+    let same_env = std::env::var("JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER").ok();
+    is_jcode_oauth_pool_failover_enabled_with_env(
+        provider_id,
+        jcode_dir,
+        list,
+        cross_env.as_deref(),
+        same_env.as_deref(),
+    )
 }
