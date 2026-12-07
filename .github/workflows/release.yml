@@ -72,6 +72,10 @@ on:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
 
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   prepare:
     if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -79,13 +83,25 @@ jobs:
     outputs:
       tag: ${{ steps.bump.outputs.tag }}
       version: ${{ steps.bump.outputs.version }}
-      ref: ${{ steps.commit.outputs.ref }}
+      ref: ${{ steps.base.outputs.ref }}
+      branch: ${{ steps.base.outputs.branch }}
       publishing: ${{ inputs.dry_run != true }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           submodules: recursive
+      - id: base
+        name: Capture base ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" != "branch" ]; then
+            echo "::error::Release workflow_dispatch must run on a branch ref (got GITHUB_REF_TYPE='${GITHUB_REF_TYPE:-}', GITHUB_REF='${GITHUB_REF:-}')."
+            exit 1
+          fi
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "branch=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@v2
       - uses: taiki-e/install-action@git-cliff
       - id: bump
@@ -93,6 +109,23 @@ jobs:
         run: |
           set -euo pipefail
           bun .github/scripts/bump-release.ts --bump "${{ inputs.version_type }}"
+      - name: Check release prerequisites
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} already exists on origin."
+            exit 1
+          fi
+          NPM_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/t3code-jcode-acp/${VERSION}" || echo "000")"
+          if [ "$NPM_STATUS" = "200" ]; then
+            echo "::error::Version ${VERSION} is already published on npmjs."
+            exit 1
+          fi
       - name: Generate changelog
         shell: bash
         env:
@@ -120,30 +153,28 @@ jobs:
             ~/.cargo/bin/dist plan --tag="${{ steps.bump.outputs.tag }}" --allow-dirty
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - id: commit
+      - name: Upload prepared release files
         if: ${{ inputs.dry_run != true }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock CHANGELOG.md
-          git commit -m "chore(release): ${{ steps.bump.outputs.tag }}"
-          git tag -a "${{ steps.bump.outputs.tag }}" -m "${{ steps.bump.outputs.tag }}"
-          git push origin "HEAD:${{ github.ref_name }}" --follow-tags
-          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-prep-files
+          path: |
+            Cargo.toml
+            Cargo.lock
+            CHANGELOG.md
 
   # Run 'dist plan' (or host) to determine what tasks we need to do
   plan:
     needs:
       - prepare
-    if: ${{ always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') && !(github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}
+    if: ${{ always() && !cancelled() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') && !(github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || (!github.event.pull_request && github.ref_name || '') }}
       tag-flag: ${{ github.event_name == 'workflow_dispatch' && format('--tag={0}', needs.prepare.outputs.tag) || (!github.event.pull_request && format('--tag={0}', github.ref_name) || '') }}
       ref: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.ref || github.sha }}
+      branch: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.branch || '' }}
       publishing: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.publishing || !github.event.pull_request }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -153,6 +184,21 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.ref || github.ref }}
           persist-credentials: false
           submodules: recursive
+      - name: Download prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: release-prep-files
+          path: .release-prep
+      - name: Apply prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv -f .release-prep/Cargo.toml ./Cargo.toml
+          mv -f .release-prep/Cargo.lock ./Cargo.lock
+          mv -f .release-prep/CHANGELOG.md ./CHANGELOG.md
+          rmdir .release-prep
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
@@ -185,6 +231,53 @@ jobs:
         with:
           name: artifacts-plan-dist-manifest
           path: plan-dist-manifest.json
+
+  verify:
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.publishing == 'true' }}
+    runs-on: "ubuntu-22.04"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+          submodules: recursive
+      - name: Download prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: release-prep-files
+          path: .release-prep
+      - name: Apply prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv -f .release-prep/Cargo.toml ./Cargo.toml
+          mv -f .release-prep/Cargo.lock ./Cargo.lock
+          mv -f .release-prep/CHANGELOG.md ./CHANGELOG.md
+          rmdir .release-prep
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cached dist
+        uses: actions/download-artifact@v8
+        with:
+          name: cargo-dist-cache
+          path: ~/.cargo/bin/
+      - run: chmod +x ~/.cargo/bin/dist
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Verify cargo-dist generated workflow
+        run: dist generate --check
+      - name: Build mock CLI example
+        run: cargo build --example mock_cli
+      - name: Run test suite
+        run: cargo test
 
   # Build and packages all the platform-specific things
   build-local-artifacts:
@@ -220,6 +313,21 @@ jobs:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
           submodules: recursive
+      - name: Download prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: release-prep-files
+          path: .release-prep
+      - name: Apply prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv -f .release-prep/Cargo.toml ./Cargo.toml
+          mv -f .release-prep/Cargo.lock ./Cargo.lock
+          mv -f .release-prep/CHANGELOG.md ./CHANGELOG.md
+          rmdir .release-prep
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
@@ -280,6 +388,21 @@ jobs:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
           submodules: recursive
+      - name: Download prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: release-prep-files
+          path: .release-prep
+      - name: Apply prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv -f .release-prep/Cargo.toml ./Cargo.toml
+          mv -f .release-prep/Cargo.lock ./Cargo.lock
+          mv -f .release-prep/CHANGELOG.md ./CHANGELOG.md
+          rmdir .release-prep
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:
@@ -352,21 +475,56 @@ jobs:
   host:
     needs:
       - plan
+      - verify
       - build-local-artifacts
       - build-global-artifacts
-    # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    # Only run if we're "publishing", and only if plan, verify, local and global didn't fail (skipped is fine)
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && needs.verify.result == 'success' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.host.outputs.manifest }}
+      release_id: ${{ steps.create-release.outputs.release_id }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
           submodules: recursive
+      - name: Verify branch and tag before staging release
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          TARGET_BRANCH: ${{ needs.plan.outputs.branch }}
+          BASE_SHA: ${{ needs.plan.outputs.ref }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${RELEASE_TAG} already exists on origin."
+            exit 1
+          fi
+          REMOTE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${TARGET_BRANCH}" --jq '.object.sha')"
+          if [ "$REMOTE_SHA" != "$BASE_SHA" ]; then
+            echo "::error::Branch ${TARGET_BRANCH} moved during build (expected ${BASE_SHA}, found ${REMOTE_SHA}). Aborting before release creation."
+            exit 1
+          fi
+      - name: Download prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: release-prep-files
+          path: .release-prep
+      - name: Apply prepared release files
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv -f .release-prep/Cargo.toml ./Cargo.toml
+          mv -f .release-prep/Cargo.lock ./Cargo.lock
+          mv -f .release-prep/CHANGELOG.md ./CHANGELOG.md
+          rmdir .release-prep
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:
@@ -404,17 +562,51 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
-      - name: Create GitHub Release
+      - id: create-release
+        name: Create GitHub Release
+        shell: bash
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
           ANNOUNCEMENT_TITLE: "${{ fromJson(steps.host.outputs.manifest).announcement_title }}"
           ANNOUNCEMENT_BODY: "${{ fromJson(steps.host.outputs.manifest).announcement_changelog }}"
           RELEASE_COMMIT: "${{ needs.plan.outputs.ref }}"
+          RELEASE_TAG: "${{ needs.plan.outputs.tag }}"
         run: |
+          set -euo pipefail
           # Write and read notes from a file to avoid quoting breaking things
           printf '%s\n' "$ANNOUNCEMENT_BODY" > "$RUNNER_TEMP/notes.txt"
 
-          gh release create "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "draft_started_at=$(date -u -d '2 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+            RELEASE_URL="$(gh release create "$RELEASE_TAG" --draft --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*)"
+            echo "Staged draft release: ${RELEASE_URL}"
+            RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" | jq -r --arg url "$RELEASE_URL" '[.[] | select(.draft == true and .html_url == $url) | .id][0] // empty')"
+            if [ -z "$RELEASE_ID" ]; then
+              echo "::error::Failed to resolve draft GitHub Release ID for ${RELEASE_URL}."
+              exit 1
+            fi
+            echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          else
+            gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          fi
+      - name: Clean up failed draft GitHub Release
+        if: ${{ failure() && github.event_name == 'workflow_dispatch' && env.draft_started_at != '' }}
+        shell: bash
+        env:
+          RELEASE_ID: ${{ steps.create-release.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_ID" ]; then
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" || true
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+              | jq -r --arg tag "$RELEASE_TAG" --arg since "$draft_started_at" \
+                '.[] | select(.draft == true and .tag_name == $tag and .created_at >= $since) | .id' \
+              | while IFS= read -r id; do
+                  [ -n "$id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" || true
+                done
+          fi
 
   publish-npm:
     needs:
@@ -444,11 +636,91 @@ jobs:
             npm publish --provenance --access public "./npm/${pkg}"
           done
 
+  finalize:
+    needs:
+      - plan
+      - host
+      - publish-npm
+    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && needs.host.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') }}
+    runs-on: "ubuntu-22.04"
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.commit.outputs.ref }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          fetch-depth: 0
+          submodules: recursive
+      - name: Download prepared release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-prep-files
+          path: .release-prep
+      - name: Apply prepared release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv -f .release-prep/Cargo.toml ./Cargo.toml
+          mv -f .release-prep/Cargo.lock ./Cargo.lock
+          mv -f .release-prep/CHANGELOG.md ./CHANGELOG.md
+          rmdir .release-prep
+      - id: commit
+        name: Commit, tag, push, and publish GitHub Release
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET_BRANCH: ${{ needs.plan.outputs.branch }}
+          RELEASE_ID: ${{ needs.host.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git commit -m "chore(release): ${TAG}"
+          RELEASE_SHA="$(git rev-parse HEAD)"
+          git tag -a "${TAG}" -m "${TAG}"
+
+          publish_draft_release() {
+            local sha="$1"
+            local published_url
+            published_url="$(gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -F draft=false \
+              -f tag_name="${TAG}" \
+              -f target_commitish="${sha}" \
+              --jq '.html_url')"
+            echo "Published GitHub Release ${TAG} (id=${RELEASE_ID}, commit=${sha}): ${published_url}"
+          }
+
+          if git push origin "HEAD:refs/heads/${TARGET_BRANCH}" --follow-tags; then
+            publish_draft_release "${RELEASE_SHA}"
+          else
+            echo "::warning::Branch ${TARGET_BRANCH} advanced after build; pushing tag ${TAG} at ${RELEASE_SHA} and attempting cherry-pick onto origin/${TARGET_BRANCH}."
+            git push origin "refs/tags/${TAG}"
+            publish_draft_release "${RELEASE_SHA}"
+            git fetch origin "${TARGET_BRANCH}"
+            git checkout --detach "origin/${TARGET_BRANCH}"
+            if git cherry-pick "${RELEASE_SHA}" && git push origin "HEAD:refs/heads/${TARGET_BRANCH}"; then
+              RELEASE_SHA="$(git rev-parse HEAD)"
+            else
+              git cherry-pick --abort || true
+              echo "::error::Tag ${TAG} and GitHub Release are published at ${RELEASE_SHA}, but ${TARGET_BRANCH} diverged with conflicts. Merge or cherry-pick ${TAG} into ${TARGET_BRANCH} manually."
+              exit 1
+            fi
+          fi
+
+          echo "ref=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
+
   custom-publish-github-packages:
     needs:
       - plan
       - host
-    if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
+      - publish-npm
+      - finalize
+    if: ${{ always() && !cancelled() && needs.host.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') && (needs.finalize.result == 'success' || needs.finalize.result == 'skipped') && (!fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases) }}
     uses: ./.github/workflows/publish-github-packages.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
@@ -463,7 +735,9 @@ jobs:
     needs:
       - plan
       - host
-    if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
+      - publish-npm
+      - finalize
+    if: ${{ always() && !cancelled() && needs.host.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') && (needs.finalize.result == 'success' || needs.finalize.result == 'skipped') && (!fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases) }}
     uses: ./.github/workflows/publish-pages.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
@@ -474,23 +748,46 @@ jobs:
       "id-token": "write"
       "pages": "write"
 
+  cleanup-draft:
+    needs:
+      - plan
+      - host
+      - publish-npm
+      - finalize
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && needs.host.outputs.release_id != '' && needs.finalize.result != 'success' && needs.publish-npm.result != 'success' }}
+    runs-on: "ubuntu-22.04"
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_ID: ${{ needs.host.outputs.release_id }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Delete unpublished draft GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Cleaning up unpublished draft release ${RELEASE_TAG} (id=${RELEASE_ID}) because release did not complete."
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
+
   announce:
     needs:
       - plan
       - host
       - publish-npm
+      - finalize
       - custom-publish-github-packages
       - custom-publish-pages
     # use "always() && ..." to allow us to wait for all publish jobs while
     # still allowing individual publish jobs to skip themselves (for prereleases).
     # "host" however must run to completion, no skipping allowed!
-    if: ${{ always() && needs.host.result == 'success' && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') && (needs.custom-publish-github-packages.result == 'skipped' || needs.custom-publish-github-packages.result == 'success') && (needs.custom-publish-pages.result == 'skipped' || needs.custom-publish-pages.result == 'success') }}
+    if: ${{ always() && !cancelled() && needs.host.result == 'success' && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') && (needs.finalize.result == 'skipped' || needs.finalize.result == 'success') && (needs.custom-publish-github-packages.result == 'skipped' || needs.custom-publish-github-packages.result == 'success') && (needs.custom-publish-pages.result == 'skipped' || needs.custom-publish-pages.result == 'success') }}
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.ref }}
+          ref: ${{ needs.finalize.outputs.ref || needs.plan.outputs.ref }}
           persist-credentials: false
           submodules: recursive
