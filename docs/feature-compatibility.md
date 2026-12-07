@@ -93,10 +93,17 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 - Emits normalized `available_commands_update` lists so T3 Code's slash-command and skill autocomplete stays in sync with proxy commands, forwarded J-Code commands, and discovered workspace/global `$skill` entries (refreshable via `/reload`).
 
-### Thinking Stream — ❌ Not yet
+### Interactive Question Cards (`elicitation/create`) — ✅ Full
 
-- Upstream `jcode acp` does not stream ACP `agent_thought_chunk` notifications yet, so collapsible live thinking blocks do not appear in T3 Code's transcript.
-- Selecting `Reasoning Effort` in T3 Code's menu still forwards the requested reasoning level to the underlying model.
+- [`src/bridge/elicitation.rs`](../src/bridge/elicitation.rs) runs an authenticated loopback relay so agents can render T3 Code's native interactive question cards (single-select with `Other`, multi-select, free-text, and cancel handling):
+  - **Antigravity**: `agy-shim` advertises `clientCapabilities.elicitation.form` to `agy acp`, intercepts native `elicitation/create` requests, normalizes `title`/`description` for T3's form parser, and relays answers back to `agy acp`.
+  - **Other J-Code providers**: `mcp-bridge` exposes a synthetic `ask_question` tool inside `t3-code` MCP whenever T3 Code advertises form elicitation support.
+
+### Thinking Stream — ⚠️ Antigravity + Extended Profile
+
+- **Antigravity (isolated mode)**: `agy-shim` mirrors `agy acp` `session/update` notifications (thinking chunks, tool calls, plans, usage updates) and `session/prompt` `result.usage` over a per-instance loopback sideband tap so T3 Code renders live thinking, tool cards, and turn token footers instead of staying on "Thinking".
+- **Other providers**: Translates J-Code `_jcode/server_event` `reasoning_delta` into ACP `agent_thought_chunk` when `acp.profile = "extended"` is enabled in J-Code.
+- Selecting `Reasoning Effort` in T3 Code's menu always forwards the requested reasoning level to the underlying model.
 
 ### Sidebar Quota Panel — ⚠️ Workaround
 
@@ -119,7 +126,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 ### Multi-Account Routing — ✅ Full
 
 - **Claude & OpenAI OAuth pools**: Surfaces saved accounts from `~/.jcode/auth.json` (`anthropic_accounts`) and `~/.jcode/openai-auth.json` (`openai_accounts`) in T3 Code's `Account` selector. Picking a named account routes via `<provider>@<label>:<model>`; picking `Auto` or `Default` follows J-Code's pool failover settings (`JCODE_CROSS_PROVIDER_FAILOVER`, `JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER`, `account-pool.json`).
-- **Antigravity profiles (ToS-safe manual-only)**: Discovers T3 isolated profiles plus native J-Code credentials. Switching is strictly manual (`/ag`, T3 `Account` menu, or `switch-ag`) with zero background quota polling, zero pre-flight auto-switching, and zero 429 switch-and-retry loops (`switch-ag best` intentionally exits with code `1`). See [Antigravity Accounts & Manual Switching](accounts-and-compatibility.md#antigravity-accounts--manual-switching).
+- **Antigravity profiles (ToS-safe manual-only)**: Discovers T3 isolated profiles plus native J-Code credentials. Switching is strictly manual (`/ag`, T3 `Account` menu, or `switch-ag`) with zero background quota polling, zero pre-flight auto-switching, and zero 429 switch-and-retry loops (`switch-ag best` intentionally exits with code `1`). Per-session accounts persist under `~/.jcode/ag-session-accounts/` so cold `session/load` restores the thread's original profile, and stale `-32002` session mappings recover with a single same-account retry. See [Antigravity Accounts & Manual Switching](accounts-and-compatibility.md#antigravity-accounts--manual-switching).
 
 ### Slash Commands & `$skill` — ✅ Full
 

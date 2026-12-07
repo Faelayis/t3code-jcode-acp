@@ -26,14 +26,14 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 
 - **T3 Built-in Drivers (`⚠️`)**: Model and reasoning effort only (no mid-thread provider or account switching); Tasks and token display vary by driver.
 - **Standalone J-Code (`—`)**: TUI-only (no T3 Code web/desktop UI panels).
-- **T3 + `t3code-jcode-acp` (`✅`)**: Adds the **J-Code** tab with live `Model`, `Provider`, `Account`, and `Reasoning Effort` menus (bounded to `256` models, `64` choices per option, and `16` descriptors; active model is always retained), plus `plan_update` Tasks UI, inline tool token badges (`/tokens`), and `>= 35%` `compaction_update` sync.
+- **T3 + `t3code-jcode-acp` (`✅`)**: Adds the **J-Code** tab with live `Model`, `Provider`, `Account`, and `Reasoning Effort` menus (bounded to `256` models, `64` choices per option, and `16` descriptors; active model is always retained), interactive `elicitation/create` question cards (`ask_question`), `plan_update` Tasks UI, inline tool token badges + turn footers (`/tokens`), and `>= 35%` `compaction_update` sync.
 - See [UI details](feature-compatibility.md#ui).
 
 ## 5. Providers, Pools, and ToS-Safe Antigravity
 
 - **T3 Built-in Drivers (`❌`)**: Locked to one vendor/account per thread.
 - **Standalone J-Code (`✅`)**: Supports 55+ providers, OAuth pools, and native `agy`.
-- **T3 + `t3code-jcode-acp` (`✅`)**: Switch 55+ providers and saved Claude/OpenAI OAuth pools mid-thread in one context, plus strictly **manual-only** Antigravity profile switching (no background quota polling, no pre-flight auto-switching, no 429 switch-and-retry loops; `switch-ag best` exits `1`; non-auth `-32000` errors remapped to prevent false re-login prompts).
+- **T3 + `t3code-jcode-acp` (`✅`)**: Switch 55+ providers and saved Claude/OpenAI OAuth pools mid-thread in one context, plus strictly **manual-only** Antigravity profile switching with per-session account persistence (`~/.jcode/ag-session-accounts/`) and same-account `-32002` stale session recovery (no background quota polling, no pre-flight auto-switching, no 429 switch-and-retry loops; `switch-ag best` exits `1`; non-auth `-32000` errors remapped to prevent false re-login prompts).
 - See [Antigravity Accounts & Manual Switching](accounts-and-compatibility.md#antigravity-accounts--manual-switching).
 
 ## 6. Commands, Skills, and Opt-Outs
@@ -61,7 +61,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 ## 9. Thinking Stream
 
 - **Standalone J-Code (`⚠️`)**: Streams thinking blocks in TUI, but `jcode acp` does not emit `agent_thought_chunk` yet.
-- **T3 + `t3code-jcode-acp` (`❌`)**: Awaits upstream `jcode acp` `agent_thought_chunk` support (`Reasoning Effort` menu selection still forwards to the model).
+- **T3 + `t3code-jcode-acp` (`⚠️`)**: Streams live thinking, tool calls, plans, and usage updates on Antigravity via `agy-shim`'s loopback sideband tap (isolated mode), and translates J-Code `_jcode/server_event` `reasoning_delta` to `agent_thought_chunk` on other providers when `acp.profile = "extended"` is enabled in J-Code (`Reasoning Effort` menu selection always forwards to the model).
 - See [Thinking Stream](feature-compatibility.md#ui).
 
 ## 10. Sidebar Quota Panel

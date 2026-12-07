@@ -17,7 +17,7 @@ Once installed, **J-Code** adds a dedicated tab in T3 Code's model picker:
 
 - **One searchable list across 55+ providers** — Browse models from Anthropic, OpenAI, Gemini, DeepSeek, Kimi, Z.AI, Qwen, xAI, OpenRouter (including pinned subproviders), GitHub Copilot, OpenCode, Ollama, and more in one list with `Ctrl+1`–`Ctrl+9` shortcuts, keeping OAuth and API-key routes distinct.
 - **Per-model `Provider`, `Account`, and `Reasoning Effort` menus** — Switch providers mid-thread, pick saved **Claude OAuth** / **OpenAI OAuth** accounts (with J-Code pool failover) or isolated [Antigravity](https://antigravity.google) profiles manually, and change reasoning effort without starting a new thread.
-- **Tasks UI, inline tokens & compaction sync** — Maps J-Code todos into T3 Code's Tasks panel (`plan_update`), shows per-tool token counters with optional turn summaries (`/tokens`), and syncs context compaction (`compaction_update`).
+- **Interactive UI, Tasks, tokens & compaction sync** — Relays interactive question cards (`elicitation/create` / `ask_question`), maps J-Code todos into T3 Code's Tasks panel (`plan_update`), streams Antigravity thinking/tool/usage updates live via `agy-shim` sideband, shows per-tool token counters with turn summaries (`/tokens`), and syncs context compaction (`compaction_update`).
 - **Zero-token slash commands & `$skill` routing** — Run `/usage`, `/provider`, `/tokens`, `/skills`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/ag`, and `/close` locally at 0 tokens; forward `/compact`, `/memory`, `/swarm`, `/model`, `/models`, and `/effort` to J-Code; and expand `$<skill>` from `.jcode`, `.agents`, `.claude`, `.codex`, `.gemini`, `.cursor`, `.opencode`, and [Skillshare](https://skillshare.runkids.cc).
 - **Isolated per-thread daemons & MCP bridge** — Each T3 thread runs its own private J-Code daemon, multiplexes `t3-code` and extra Streamable HTTP/SSE/stdio MCP servers via `mcp-bridge`, and keeps provider profiles isolated.
 
@@ -137,7 +137,7 @@ Running through **`t3code-jcode-acp`** gives [T3 Code](https://t3.codes) the ups
 | **RAM per Extra Session** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `5.9 MB` (OpenCode) · `79.6 MB` (pi) · `169.3 MB` (Claude Code) · `194.1 MB` (Codex) | **`~3.3 MB`** (up to **58.8× less RAM**) |
 | **Time to First Input** *([upstream bench](https://github.com/1jehuang/jcode#benches))* | `596 ms` (pi) · `906 ms` (Codex) · `1,048 ms` (OpenCode) · `3,513 ms` (Claude Code) | **`19.1 ms`** (up to **183.9× faster**) |
 
-> **Wrapper overhead:** `t3code-jcode-acp` adds `10–12 MB` on disk and `7.8–14.4 MB` idle RSS (`2–18 ms` startup, zero Node/Bun runtime). *Trade-offs:* `jcode` ACP does not stream `agent_thought_chunk` yet, and T3's sidebar quota panel probes built-in drivers only (use `/usage` or `/ag`).
+> **Wrapper overhead:** `t3code-jcode-acp` adds `10–12 MB` on disk and `7.8–14.4 MB` idle RSS (`2–18 ms` startup, zero Node/Bun runtime). *Trade-offs:* Thinking streams live on Antigravity (via `agy-shim` sideband) and on other providers when J-Code sets `acp.profile = "extended"`, and T3's sidebar quota panel probes built-in drivers only (use `/usage` or `/ag`).
 
 ## Feature Comparison & Compatibility
 
@@ -155,7 +155,7 @@ Running through **`t3code-jcode-acp`** gives [T3 Code](https://t3.codes) the ups
 | [**Commands & `$skills`**](docs/feature-compatibility.md#ai) | ⚠️<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> | ✅<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> | ✅<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> |
 | [**Subagents & Swarm**](docs/feature-compatibility.md#subagent) | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> |
 | [**Isolated J-Code Daemon**](docs/feature-compatibility.md#j-code) | ❌ | ✅<sup>[8](docs/compatibility-notes.md#8-isolated-daemon-and-harness)</sup> | ✅<sup>[8](docs/compatibility-notes.md#8-isolated-daemon-and-harness)</sup> |
-| [**Thinking Stream**](docs/feature-compatibility.md#ui) | ✅ | ⚠️<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> | ❌<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> |
+| [**Thinking Stream**](docs/feature-compatibility.md#ui) | ✅ | ⚠️<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> | ⚠️<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> |
 | [**Sidebar Quota Panel**](docs/feature-compatibility.md#ui) | ✅<sup>[10](docs/compatibility-notes.md#10-sidebar-quota-panel)</sup> | — | ⚠️<sup>[10](docs/compatibility-notes.md#10-sidebar-quota-panel)</sup> |
 
 ## Documentation
