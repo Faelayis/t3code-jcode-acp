@@ -8,8 +8,10 @@
 // Ref: refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts (PlanEntry requires priority)
 // Ref: refs/t3code/packages/effect-acp/src/_generated/schema.gen.ts (PlanUpdateContent, PlanEntry)
 // Ref: refs/t3code/packages/provider-acp/src/server/runtimeModel.ts (plan_update/plan_removed)
+// Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (plans keyed by nativePlanId)
 // Ref: refs/jcode/src/cli/acp.rs (tool_title("todo") == "Updating plan")
 // Ref: refs/jcode/crates/jcode-app-core/src/tool/todo.rs (TodoTool output with Plan:/Goals:/Plan change:)
+// Ref: refs/jcode/crates/jcode-protocol/src/wire/events.rs (SwarmStatus, SwarmPlan)
 
 use crate::acp::types::{PlanEntry, PlanItemStatus};
 use serde_json::{Value, json};
@@ -173,17 +175,20 @@ pub fn to_plan_entries(items: &[Value]) -> Option<Vec<PlanEntry>> {
     }
 }
 
-/// Tracks active plans per session and emits `plan_removed` before switching plans or clearing `todos: []`.
+/// Tracks active plans per `(session, slot)` and emits `plan_removed` before switching plans or clearing.
+///
+/// Separate slots (`"todo"`, `"swarm_plan"`, `"swarm_status"`) emit independent `planId`s so
+/// J-Code `/swarm` updates never clobber a session's `todo` checklist in T3 Code's `plans` map.
 #[derive(Default)]
 pub struct PlanTracker {
     /// Set of `toolCallId`s identified as plan/todo tools so follow-up updates without titles stay tracked.
     plan_tool_call_ids: HashSet<String>,
-    /// Last serialized `{ planId, entries }` signature emitted per session for deduplication.
-    last_emitted_plan_by_session: HashMap<String, String>,
-    /// Latest extracted plan title (`planId`) per session, defaulting to `"jcode-plan"` when absent.
+    /// Last serialized `{ planId, entries }` signature emitted per `(session, slot)` for deduplication.
+    last_emitted_plan: HashMap<(String, &'static str), String>,
+    /// Latest extracted `todo` plan title (`planId`) per session, defaulting to `"jcode-plan"` when absent.
     plan_title_by_session: HashMap<String, String>,
-    /// Currently active `planId` per session, used to emit `plan_removed` on clear or title switch.
-    active_plan_id_by_session: HashMap<String, String>,
+    /// Currently active `planId` per `(session, slot)`, used to emit `plan_removed` on clear or ID switch.
+    active_plan_id: HashMap<(String, &'static str), String>,
 }
 
 /// Result of parsing a single `tool_call` or `tool_call_update` payload for plan state.
@@ -200,11 +205,12 @@ impl PlanTracker {
         Self::default()
     }
 
-    /// Removes all cached plan state (`last_emitted`, title, active ID) when a session closes.
+    /// Removes all cached plan state (`last_emitted`, title, active IDs) when a session closes.
     pub fn clear_session(&mut self, session_id: &str) {
-        self.last_emitted_plan_by_session.remove(session_id);
+        self.last_emitted_plan
+            .retain(|(sid, _), _| sid != session_id);
         self.plan_title_by_session.remove(session_id);
-        self.active_plan_id_by_session.remove(session_id);
+        self.active_plan_id.retain(|(sid, _), _| sid != session_id);
     }
 
     /// Extracts plan entries or a clear signal from a `tool_call` / `tool_call_update` object.
@@ -325,24 +331,8 @@ impl PlanTracker {
                 .insert(session_id.to_string(), title);
         }
         let entries = match self.extract_plan_entries_from_update(update) {
-            Some(ExtractedPlan::Entries(entries)) => entries,
-            Some(ExtractedPlan::Cleared) => {
-                if let Some(prev_id) = self.active_plan_id_by_session.remove(session_id) {
-                    self.last_emitted_plan_by_session.remove(session_id);
-                    return vec![json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": {
-                                "sessionUpdate": "plan_removed",
-                                "planId": prev_id
-                            }
-                        }
-                    })];
-                }
-                return Vec::new();
-            }
+            Some(ExtractedPlan::Entries(entries)) => Some(entries),
+            Some(ExtractedPlan::Cleared) => None,
             None => return Vec::new(),
         };
 
@@ -351,8 +341,174 @@ impl PlanTracker {
             .get(session_id)
             .cloned()
             .unwrap_or_else(|| "jcode-plan".to_string());
+        self.emit_slot_update(session_id, "todo", plan_id, entries)
+    }
+
+    /// Translates a J-Code `swarm_plan` server event into ACP `plan_update` / `plan_removed`
+    /// notifications on an isolated `"swarm_plan"` slot (`planId = "swarm:<swarm_id>"`).
+    pub fn emit_swarm_plan(
+        &mut self,
+        session_id: &str,
+        event: &serde_json::Map<String, Value>,
+    ) -> Vec<Value> {
+        let Some(items) = event.get("items").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let plan_id = event
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("swarm:{id}"))
+            .unwrap_or_else(|| "jcode-swarm".to_string());
+        if items.is_empty() {
+            return self.emit_slot_update(session_id, "swarm_plan", plan_id, None);
+        }
+        let entries: Vec<PlanEntry> = items
+            .iter()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let base = obj
+                    .get("content")
+                    .or_else(|| obj.get("name"))
+                    .or_else(|| obj.get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let assigned = obj
+                    .get("assigned_to")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let content = match assigned {
+                    Some(owner) => format!("{base} ({owner})"),
+                    None => base.to_string(),
+                };
+                let status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(normalize_plan_status)
+                    .unwrap_or(PlanItemStatus::Pending);
+                let priority = normalize_plan_priority(obj.get("priority").and_then(Value::as_str))
+                    .to_string();
+                Some(PlanEntry {
+                    content,
+                    status,
+                    priority,
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        self.emit_slot_update(session_id, "swarm_plan", plan_id, Some(entries))
+    }
+
+    /// Translates a J-Code `swarm_status` server event into ACP `plan_update` / `plan_removed`
+    /// notifications on an isolated `"swarm_status"` slot (`planId = "jcode-swarm-members"`).
+    ///
+    /// Suppresses solo non-swarm status updates (single non-headless member) so normal single-agent
+    /// turns never pop up a spurious swarm checklist card.
+    pub fn emit_swarm_status(
+        &mut self,
+        session_id: &str,
+        event: &serde_json::Map<String, Value>,
+    ) -> Vec<Value> {
+        let Some(members) = event.get("members").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let plan_id = "jcode-swarm-members".to_string();
+        let has_headless = members.iter().any(|m| {
+            m.get("is_headless")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+        if members.len() <= 1 && !has_headless {
+            return self.emit_slot_update(session_id, "swarm_status", plan_id, None);
+        }
+        let entries: Vec<PlanEntry> = members
+            .iter()
+            .filter_map(|member| {
+                let obj = member.as_object()?;
+                let name = obj
+                    .get("friendly_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        obj.get("session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })?;
+                let raw_status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let detail = obj
+                    .get("task_label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        obj.get("detail")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.starts_with("<t3_code_instructions>"))
+                    });
+                let content = match detail {
+                    Some(d) => format!("{name}: {d}"),
+                    None if !raw_status.is_empty() => format!("{name} ({raw_status})"),
+                    None => name.to_string(),
+                };
+                let status = match raw_status.to_ascii_lowercase().as_str() {
+                    "failed" | "stopped" | "error" => PlanItemStatus::Cancelled,
+                    "working" => PlanItemStatus::InProgress,
+                    other => normalize_plan_status(other),
+                };
+                Some(PlanEntry {
+                    content,
+                    status,
+                    priority: "medium".to_string(),
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        self.emit_slot_update(session_id, "swarm_status", plan_id, Some(entries))
+    }
+
+    /// Emits `plan_removed` / `plan_update` for a single `(session_id, slot)` with deduplication.
+    fn emit_slot_update(
+        &mut self,
+        session_id: &str,
+        slot: &'static str,
+        plan_id: String,
+        entries: Option<Vec<PlanEntry>>,
+    ) -> Vec<Value> {
+        let key = (session_id.to_string(), slot);
+        let Some(entries) = entries else {
+            if let Some(prev_id) = self.active_plan_id.remove(&key) {
+                self.last_emitted_plan.remove(&key);
+                return vec![json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "plan_removed",
+                            "planId": prev_id
+                        }
+                    }
+                })];
+            }
+            return Vec::new();
+        };
+
         let mut emitted = Vec::new();
-        if let Some(prev_id) = self.active_plan_id_by_session.get(session_id)
+        if let Some(prev_id) = self.active_plan_id.get(&key)
             && prev_id != &plan_id
         {
             emitted.push(json!({
@@ -367,16 +523,14 @@ impl PlanTracker {
                 }
             }));
         }
-        self.active_plan_id_by_session
-            .insert(session_id.to_string(), plan_id.clone());
+        self.active_plan_id.insert(key.clone(), plan_id.clone());
         // Serialize `(planId, entries)` as a canonical change detector to suppress duplicate updates.
         let sig = serde_json::to_string(&json!({ "planId": &plan_id, "entries": &entries }))
             .unwrap_or_default();
-        if self.last_emitted_plan_by_session.get(session_id) == Some(&sig) {
+        if self.last_emitted_plan.get(&key) == Some(&sig) {
             return emitted;
         }
-        self.last_emitted_plan_by_session
-            .insert(session_id.to_string(), sig);
+        self.last_emitted_plan.insert(key, sig);
         emitted.push(json!({
             "jsonrpc": "2.0",
             "method": "session/update",

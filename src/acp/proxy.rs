@@ -623,6 +623,16 @@ impl ProxyState {
                     .unwrap_or("unknown");
                 self.token_tracker.record_kv_cache_miss(session_id, reason);
             }
+            Some("swarm_plan") => {
+                for msg in self.plan_tracker.emit_swarm_plan(session_id, event) {
+                    self.emit_json(&msg);
+                }
+            }
+            Some("swarm_status") => {
+                for msg in self.plan_tracker.emit_swarm_status(session_id, event) {
+                    self.emit_json(&msg);
+                }
+            }
             _ => {}
         }
     }

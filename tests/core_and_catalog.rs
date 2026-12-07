@@ -1332,3 +1332,142 @@ fn jcode_oauth_pool_failover_detection_respects_config_env_and_pool_exclusions()
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn plan_tracker_isolates_todo_swarm_plan_and_swarm_status_slots() {
+    let mut plan = PlanTracker::new();
+
+    // 1. Todo plan emits on its own `todo` slot.
+    let todo = plan.maybe_emit_plan_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-todo",
+                "title": "Updating plan",
+                "rawInput": {
+                    "plan": { "title": "Main Plan" },
+                    "todos": [{ "content": "Ship feature", "status": "in_progress" }]
+                }
+            }
+        }
+    }));
+    assert_eq!(todo.len(), 1);
+    assert_eq!(todo[0]["params"]["update"]["plan"]["planId"], "Main Plan");
+
+    // 2. Swarm plan emits on `swarm:<id>` without removing `Main Plan`.
+    let swarm_plan_event = json!({
+        "type": "swarm_plan",
+        "swarm_id": "sw-1",
+        "items": [
+            { "content": "Build API", "status": "in_progress", "priority": "high", "assigned_to": "fox" },
+            { "content": "Write tests", "status": "pending", "priority": "low" }
+        ]
+    });
+    let swarm_plan = plan.emit_swarm_plan("s1", swarm_plan_event.as_object().unwrap());
+    assert_eq!(swarm_plan.len(), 1);
+    assert_eq!(
+        swarm_plan[0]["params"]["update"]["plan"]["planId"],
+        "swarm:sw-1"
+    );
+    assert_eq!(
+        swarm_plan[0]["params"]["update"]["plan"]["entries"][0]["content"],
+        "Build API (fox)"
+    );
+    assert_eq!(
+        swarm_plan[0]["params"]["update"]["plan"]["entries"][0]["priority"],
+        "high"
+    );
+    // Deduplicates identical swarm_plan payload.
+    assert!(
+        plan.emit_swarm_plan("s1", swarm_plan_event.as_object().unwrap())
+            .is_empty()
+    );
+
+    // 3. Solo non-headless member does not emit a spurious swarm card.
+    assert!(
+        plan.emit_swarm_status(
+            "s1",
+            json!({
+                "type": "swarm_status",
+                "members": [{ "session_id": "self", "friendly_name": "humpback", "status": "running", "detail": "<t3_code_instructions> ..." }]
+            })
+            .as_object()
+            .unwrap()
+        )
+        .is_empty()
+    );
+
+    // 4. Multi-member swarm status emits on `jcode-swarm-members` without removing either slot.
+    let swarm_status_event = json!({
+        "type": "swarm_status",
+        "members": [
+            { "session_id": "m1", "friendly_name": "fox", "status": "working", "task_label": "Build API" },
+            { "session_id": "m2", "friendly_name": "owl", "status": "failed", "detail": "Timeout" },
+            { "session_id": "m3", "friendly_name": "jay", "status": "completed", "detail": "<t3_code_instructions> ignored" },
+            { "session_id": "m4", "status": "ready" }
+        ]
+    });
+    let swarm_status = plan.emit_swarm_status("s1", swarm_status_event.as_object().unwrap());
+    assert_eq!(swarm_status.len(), 1);
+    assert_eq!(
+        swarm_status[0]["params"]["update"]["plan"]["planId"],
+        "jcode-swarm-members"
+    );
+    let entries = swarm_status[0]["params"]["update"]["plan"]["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries[0]["content"], "fox: Build API");
+    assert_eq!(entries[0]["status"], "in_progress");
+    assert_eq!(entries[1]["content"], "owl: Timeout");
+    assert_eq!(entries[1]["status"], "cancelled");
+    assert_eq!(entries[2]["content"], "jay (completed)");
+    assert_eq!(entries[2]["status"], "completed");
+    assert_eq!(entries[3]["content"], "m4 (ready)");
+    assert_eq!(entries[3]["status"], "pending");
+
+    // 4. Clearing swarm slots removes only their own planIds; todo remains intact.
+    let cleared_swarm = plan.emit_swarm_plan(
+        "s1",
+        json!({ "type": "swarm_plan", "swarm_id": "sw-1", "items": [] })
+            .as_object()
+            .unwrap(),
+    );
+    assert_eq!(cleared_swarm.len(), 1);
+    assert_eq!(
+        cleared_swarm[0]["params"]["update"]["sessionUpdate"],
+        "plan_removed"
+    );
+    assert_eq!(cleared_swarm[0]["params"]["update"]["planId"], "swarm:sw-1");
+
+    let cleared_members = plan.emit_swarm_status(
+        "s1",
+        json!({ "type": "swarm_status", "members": [] })
+            .as_object()
+            .unwrap(),
+    );
+    assert_eq!(cleared_members.len(), 1);
+    assert_eq!(
+        cleared_members[0]["params"]["update"]["planId"],
+        "jcode-swarm-members"
+    );
+
+    // Clearing todo still removes `Main Plan` (proving it was never clobbered).
+    let cleared_todo = plan.maybe_emit_plan_update(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-todo-clear",
+                "title": "Updating plan",
+                "rawInput": { "todos": [] }
+            }
+        }
+    }));
+    assert_eq!(cleared_todo.len(), 1);
+    assert_eq!(cleared_todo[0]["params"]["update"]["planId"], "Main Plan");
+}
