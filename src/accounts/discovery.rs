@@ -7,8 +7,8 @@
 //! - Token expiries given in epoch seconds (`< 1e12`) are normalized to milliseconds.
 //! - Native J-Code fallback reads `~/.gemini/antigravity-cli/antigravity-oauth-token` and
 //!   `~/.jcode/antigravity_oauth.json` (`acp-auth-*` and `acp-model-options-*` caches respected).
-//! - Active account resolution checks env overrides, per-thread state files, forced `jcode` mode,
-//!   global `~/.jcode/ag-active.json`, and OAuth email matching in descending order.
+//! - Active account resolution checks env overrides, per-thread state files, global
+//!   `~/.jcode/ag-active.json`, and OAuth email matching in descending order.
 
 // Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (resolveAntigravityInstanceDirectories)
 // Ref: refs/t3code/apps/server/src/provider/providerStatusCache.ts (caches/<instanceId>.json)
@@ -20,7 +20,6 @@
 // Ref: refs/jcode/crates/jcode-base/src/auth/codex.rs (JcodeOpenAiAuthFile, OpenAiAccount, extract_email)
 // Ref: refs/jcode/crates/jcode-base/src/auth/account_store.rs (canonical_account_label)
 
-use crate::core::config::AccountSource;
 use crate::core::paths::{
     AppPaths, atomic_write_json_pretty, env_with_fallback, sha256_hex, unix_millis_now,
 };
@@ -805,32 +804,12 @@ pub fn discover_native_jcode_antigravity_account(
     })
 }
 
-/// Lists all selectable Antigravity account options permitted by `source`.
+/// Lists all selectable Antigravity account options across T3 Code and native J-Code.
 ///
-/// - `AccountSource::Jcode`: returns only the native `jcode` option (always including a placeholder).
-/// - `AccountSource::T3`: returns only discovered T3 Code profiles.
-/// - `AccountSource::Auto`: returns discovered T3 Code profiles followed by the native `jcode`
-///   option when distinct (or as a placeholder if no T3 Code profiles exist).
-pub fn list_selectable_antigravity_accounts(
-    source: AccountSource,
-    paths: &AppPaths,
-) -> Vec<AntigravityAccountOption> {
-    if source == AccountSource::Jcode {
-        return discover_native_jcode_antigravity_account(
-            &paths.home_dir,
-            &paths.jcode_dir,
-            &[],
-            true,
-        )
-        .into_iter()
-        .collect();
-    }
-
+/// Returns discovered T3 Code profiles followed by the native `jcode` option when distinct (or as
+/// a placeholder if no T3 Code profiles exist).
+pub fn list_selectable_antigravity_accounts(paths: &AppPaths) -> Vec<AntigravityAccountOption> {
     let mut t3_accounts = discover_t3_antigravity_accounts(&paths.t3_dir);
-    if source == AccountSource::T3 {
-        return t3_accounts;
-    }
-
     let include_placeholder = t3_accounts.is_empty();
     if let Some(native) = discover_native_jcode_antigravity_account(
         &paths.home_dir,
@@ -987,28 +966,25 @@ pub fn find_t3_hash_by_email(email: &str, t3_dir: &Path) -> Option<String> {
     None
 }
 
-/// Resolves the currently active Antigravity account state across all configured sources.
+/// Resolves the currently active Antigravity account state across T3 Code and native J-Code.
 ///
 /// Precedence order (highest to lowest):
-/// 1. Env override `T3CODE_JCODE_AG_PROFILE_HASH` (or legacy `JCODE_AG_PROFILE_HASH`) when
-///    `source != AccountSource::Jcode` and the hash matches a discovered or on-disk T3 profile.
-/// 2. Per-thread state file (`instance_state_path`) if compatible with `source`.
-/// 3. Forced `AccountSource::Jcode` mode.
-/// 4. Global `<jcode_dir>/ag-active.json`, refreshing `hash`/`alias`/`email` from discovered T3
-///    options when matched by hash or email.
-/// 5. Email match from `<jcode_dir>/antigravity_oauth.json` against selectable options.
-/// 6. First selectable account option, or a sentinel `"t3"` / `"none"` state when none exist.
+/// 1. Env override `T3CODE_JCODE_AG_PROFILE_HASH` (or legacy `JCODE_AG_PROFILE_HASH`) when the hash
+///    matches a discovered or on-disk T3 profile.
+/// 2. Per-thread state file (`instance_state_path`), preserving both `jcode` and T3 modes.
+/// 3. Global `<jcode_dir>/ag-active.json`, preserving `jcode` mode or refreshing T3
+///    `hash`/`alias`/`email` from discovered T3 options when matched by hash or email.
+/// 4. Email match from `<jcode_dir>/antigravity_oauth.json` against selectable options.
+/// 5. First selectable account option, or a sentinel `"t3"` / `"none"` state when none exist.
 pub fn resolve_active_antigravity_account(
-    source: AccountSource,
     instance_state_path: Option<&Path>,
     paths: &AppPaths,
 ) -> ActiveAccountState {
-    let options = list_selectable_antigravity_accounts(source, paths);
+    let options = list_selectable_antigravity_accounts(paths);
 
     // 1. Explicit env override
     if let Some(env_hash) =
         env_with_fallback("T3CODE_JCODE_AG_PROFILE_HASH", "JCODE_AG_PROFILE_HASH")
-        && source != AccountSource::Jcode
     {
         if let Some(matched) = options
             .iter()
@@ -1038,53 +1014,32 @@ pub fn resolve_active_antigravity_account(
     if let Some(inst_path) = instance_state_path
         && let Some(inst) = read_account_state_file(inst_path)
     {
-        if inst.is_jcode() && source != AccountSource::T3 {
-            return inst;
-        }
-        if !inst.is_jcode() && source != AccountSource::Jcode {
-            return inst;
-        }
+        return inst;
     }
 
-    // 3. Forced jcode mode
-    if source == AccountSource::Jcode {
-        let native = options.iter().find(|o| o.mode == AccountMode::Jcode);
-        return ActiveAccountState {
-            mode: "jcode".to_string(),
-            hash: String::new(),
-            alias: native
-                .map(|n| n.alias.clone())
-                .unwrap_or_else(|| "jcode".to_string()),
-            email: native.map(|n| n.email.clone()).unwrap_or_default(),
-            updated_at: None,
-        };
-    }
-
-    // 4. Global ag-active.json persisted by switch-ag or non-shim proxy fallback
+    // 3. Global ag-active.json persisted by switch-ag or non-shim proxy fallback
     if let Some(active_global) = read_account_state_file(&paths.jcode_dir.join("ag-active.json")) {
-        if active_global.is_jcode() && source != AccountSource::T3 {
+        if active_global.is_jcode() {
             return active_global;
         }
-        if !active_global.is_jcode() {
-            if let Some(matched) = options.iter().find(|o| {
-                o.mode == AccountMode::T3
-                    && ((!active_global.hash.is_empty() && o.hash == active_global.hash)
-                        || (!active_global.email.is_empty()
-                            && o.email.eq_ignore_ascii_case(&active_global.email)))
-            }) {
-                return ActiveAccountState {
-                    mode: "t3".to_string(),
-                    hash: matched.hash.clone(),
-                    alias: matched.alias.clone(),
-                    email: matched.email.clone(),
-                    updated_at: None,
-                };
-            }
-            return active_global;
+        if let Some(matched) = options.iter().find(|o| {
+            o.mode == AccountMode::T3
+                && ((!active_global.hash.is_empty() && o.hash == active_global.hash)
+                    || (!active_global.email.is_empty()
+                        && o.email.eq_ignore_ascii_case(&active_global.email)))
+        }) {
+            return ActiveAccountState {
+                mode: "t3".to_string(),
+                hash: matched.hash.clone(),
+                alias: matched.alias.clone(),
+                email: matched.email.clone(),
+                updated_at: None,
+            };
         }
+        return active_global;
     }
 
-    // 5. Fallback to ~/.jcode/antigravity_oauth.json matching a discovered T3 or native account
+    // 4. Fallback to ~/.jcode/antigravity_oauth.json matching a discovered T3 or native account
     if let Ok(content) = fs::read_to_string(paths.jcode_dir.join("antigravity_oauth.json"))
         && let Ok(parsed) = serde_json::from_str::<JcodeNativeOauthFile>(&content)
         && let Some(email) = parsed
@@ -1105,7 +1060,7 @@ pub fn resolve_active_antigravity_account(
         };
     }
 
-    // 6. First available option, or empty sentinel when no profiles are configured
+    // 5. First available option, or empty sentinel when no profiles are configured
     if let Some(first) = options.first() {
         return ActiveAccountState {
             mode: first.mode.as_str().to_string(),

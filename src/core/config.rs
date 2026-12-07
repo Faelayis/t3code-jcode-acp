@@ -1,5 +1,5 @@
-//! Persistent ACP proxy configuration (`~/.jcode/acp-config.json`), account-source selection,
-//! provider filtering/ordering preferences, and catalog cache invalidation fingerprints.
+//! Persistent ACP proxy configuration (`~/.jcode/acp-config.json`), provider
+//! filtering/ordering preferences, and catalog cache invalidation fingerprints.
 
 use crate::core::paths::{atomic_write_json_pretty, env_with_fallback, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -8,43 +8,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// Where Antigravity accounts are discovered and tracked (`auto`, `t3`, or `jcode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum AccountSource {
-    /// Discover T3 Code per-instance profiles first, falling back to native J-Code OAuth
-    /// credentials (`~/.jcode/antigravity_oauth.json`) when none are present.
-    #[default]
-    Auto,
-    /// Restrict Antigravity profile discovery and `agy-shim` routing strictly to T3 Code
-    /// per-instance profile directories (`<t3_dir>/userdata/providers/antigravity/...`).
-    T3,
-    /// Use native J-Code Antigravity credentials directly without injecting `--gemini-dir`
-    /// or `--app-data-dir` in `agy-shim` (while still injecting MCP servers).
-    Jcode,
-}
-
-impl AccountSource {
-    /// Returns the lowercase canonical configuration string (`"auto"`, `"t3"`, or `"jcode"`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AccountSource::Auto => "auto",
-            AccountSource::T3 => "t3",
-            AccountSource::Jcode => "jcode",
-        }
-    }
-}
-
 /// Serialized settings stored in `~/.jcode/acp-config.json`.
 ///
-/// Controls how the ACP proxy discovers Antigravity accounts, filters and orders J-Code
-/// providers exposed to T3 Code, and whether background `models.dev` name sync is enabled.
+/// Controls how the ACP proxy filters and orders J-Code providers exposed to T3 Code and whether
+/// background `models.dev` name sync is enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpConfig {
-    /// Selected Antigravity credential discovery mode (`auto`, `t3`, or `jcode`).
-    #[serde(default)]
-    pub account_source: AccountSource,
     /// Optional allowlist of lowercase provider IDs; when non-empty, only these providers are exposed.
     #[serde(default)]
     pub enabled_providers: Vec<String>,
@@ -65,10 +35,9 @@ fn default_models_dev_sync() -> bool {
 }
 
 impl Default for AcpConfig {
-    /// Returns the default ACP configuration (`AccountSource::Auto`, empty provider filters, `models_dev_sync = true`).
+    /// Returns the default ACP configuration (empty provider filters, `models_dev_sync = true`).
     fn default() -> Self {
         Self {
-            account_source: AccountSource::Auto,
             enabled_providers: Vec::new(),
             disabled_providers: Vec::new(),
             provider_order: Vec::new(),
@@ -82,8 +51,6 @@ impl Default for AcpConfig {
 /// Fields set to `None` preserve the currently persisted value in `~/.jcode/acp-config.json`.
 #[derive(Debug, Clone, Default)]
 pub struct AcpConfigPatch {
-    /// Replacement account source (`None` keeps the current setting).
-    pub account_source: Option<AccountSource>,
     /// Replacement provider allowlist (`None` keeps the current list; normalized on write).
     pub enabled_providers: Option<Vec<String>>,
     /// Replacement provider denylist (`None` keeps the current list; normalized on write).
@@ -97,18 +64,6 @@ pub struct AcpConfigPatch {
 /// Returns the canonical path to the persisted ACP configuration file (`<jcode_dir>/acp-config.json`).
 pub fn get_acp_config_path(jcode_dir: &Path) -> PathBuf {
     jcode_dir.join("acp-config.json")
-}
-
-/// Parses a case-insensitive account source string (`"auto"`, `"t3"`, or `"jcode"`).
-///
-/// Leading and trailing whitespace is trimmed; unrecognized values return `None`.
-pub fn normalize_account_source(value: &str) -> Option<AccountSource> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "auto" => Some(AccountSource::Auto),
-        "t3" => Some(AccountSource::T3),
-        "jcode" => Some(AccountSource::Jcode),
-        _ => None,
-    }
 }
 
 /// Normalizes a sequence of provider identifiers into deduplicated, trimmed, lowercase IDs,
@@ -130,13 +85,12 @@ where
     out
 }
 
-/// Lenient intermediate representation of `acp-config.json` that keeps `account_source` as a raw
-/// optional string so an invalid value degrades to `AccountSource::default()` without failing the whole file.
+/// Lenient intermediate representation of `acp-config.json` before provider ID normalization.
+///
+/// Unknown legacy fields (such as `"accountSource"`) are ignored automatically by Serde.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAcpConfig {
-    /// Unvalidated `accountSource` string from JSON.
-    account_source: Option<String>,
     /// Raw `enabledProviders` array before normalization.
     enabled_providers: Option<Vec<String>>,
     /// Raw `disabledProviders` array before normalization.
@@ -159,11 +113,6 @@ fn read_persisted_config(jcode_dir: &Path) -> AcpConfig {
         return AcpConfig::default();
     };
     AcpConfig {
-        account_source: raw
-            .account_source
-            .as_deref()
-            .and_then(normalize_account_source)
-            .unwrap_or_default(),
         enabled_providers: raw
             .enabled_providers
             .map(normalize_provider_id_list)
@@ -183,17 +132,10 @@ fn read_persisted_config(jcode_dir: &Path) -> AcpConfig {
 /// Reads the effective `AcpConfig` from `<jcode_dir>/acp-config.json` with runtime environment overrides.
 ///
 /// Precedence rules:
-/// - `T3CODE_JCODE_ACCOUNT_SOURCE` (falling back to legacy `JCODE_ACCOUNT_SOURCE`) overrides
-///   `account_source` when recognized (`auto`, `t3`, or `jcode`).
 /// - `T3CODE_JCODE_MODELS_DEV_OFFLINE` (falling back to legacy `JCODE_MODELS_DEV_OFFLINE`) disables
 ///   `models_dev_sync` when set to `"1"` or `"true"` (case-insensitive).
 pub fn read_acp_config(jcode_dir: &Path) -> AcpConfig {
     let mut cfg = read_persisted_config(jcode_dir);
-    if let Some(src_env) = env_with_fallback("T3CODE_JCODE_ACCOUNT_SOURCE", "JCODE_ACCOUNT_SOURCE")
-        && let Some(src) = normalize_account_source(&src_env)
-    {
-        cfg.account_source = src;
-    }
     if let Some(offline) = env_with_fallback(
         "T3CODE_JCODE_MODELS_DEV_OFFLINE",
         "JCODE_MODELS_DEV_OFFLINE",
@@ -211,7 +153,6 @@ pub fn read_acp_config(jcode_dir: &Path) -> AcpConfig {
 /// All provider ID lists are trimmed, lowercased, and deduplicated before serialization.
 pub fn write_acp_config(config: &AcpConfig, jcode_dir: &Path) -> std::io::Result<()> {
     let sanitized = AcpConfig {
-        account_source: config.account_source,
         enabled_providers: normalize_provider_id_list(&config.enabled_providers),
         disabled_providers: normalize_provider_id_list(&config.disabled_providers),
         provider_order: normalize_provider_id_list(&config.provider_order),
@@ -223,11 +164,10 @@ pub fn write_acp_config(config: &AcpConfig, jcode_dir: &Path) -> std::io::Result
 /// Applies a partial `AcpConfigPatch` onto the persisted config on disk and writes the merged result.
 ///
 /// Reads via `read_persisted_config` rather than `read_acp_config` so transient environment overrides
-/// (`T3CODE_JCODE_ACCOUNT_SOURCE`, `T3CODE_JCODE_MODELS_DEV_OFFLINE`) are never accidentally persisted.
+/// (`T3CODE_JCODE_MODELS_DEV_OFFLINE`) are never accidentally persisted.
 pub fn update_acp_config(patch: AcpConfigPatch, jcode_dir: &Path) -> std::io::Result<AcpConfig> {
     let cur = read_persisted_config(jcode_dir);
     let next = AcpConfig {
-        account_source: patch.account_source.unwrap_or(cur.account_source),
         enabled_providers: patch
             .enabled_providers
             .map(normalize_provider_id_list)
@@ -266,8 +206,6 @@ pub struct CatalogFingerprintParams<'a> {
     pub t3_dir: &'a Path,
     /// Path to the cached `models.dev` display-name index (`models-dev-names-cache.json`).
     pub models_dev_cache_path: &'a Path,
-    /// Active account discovery mode included in the fingerprint so mode switches invalidate caches.
-    pub account_source: AccountSource,
 }
 
 /// Computes a deterministic SHA-256 hex digest across binaries, configs, `models.dev`, and
@@ -277,7 +215,6 @@ pub struct CatalogFingerprintParams<'a> {
 /// directory name so filesystem traversal order never alters the resulting digest.
 pub fn compute_catalog_fingerprint(params: &CatalogFingerprintParams<'_>) -> String {
     let mut parts = vec![
-        format!("src:{}", params.account_source.as_str()),
         format!("bin:{}", file_mtime_ms(params.jcode_bin)),
         format!(
             "toml:{}",

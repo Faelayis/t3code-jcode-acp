@@ -118,7 +118,7 @@ pub struct JcodeModelRoute {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogCachePayload {
-    /// SHA-256 fingerprint invalidated when `jcode`, auth files, `models.dev` cache, or `account_source` change.
+    /// SHA-256 fingerprint invalidated when `jcode`, auth files, `acp-config.json`, or `models.dev` cache change.
     pub fingerprint: String,
     /// Cache creation timestamp in Unix epoch milliseconds.
     pub cached_at: u64,

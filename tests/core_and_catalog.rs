@@ -25,7 +25,7 @@ use t3code_jcode_acp::acp::types::{
     CatalogCachePayload, JcodeModelRoute, ProviderRoute, T3_ACP_MAX_MODELS, UnifiedModelEntry,
 };
 use t3code_jcode_acp::core::config::{
-    AccountSource, AcpConfig, CatalogFingerprintParams, compute_catalog_fingerprint,
+    AcpConfig, CatalogFingerprintParams, compute_catalog_fingerprint, read_acp_config,
 };
 use t3code_jcode_acp::core::model_names::{
     clean_registry_display_name, create_model_name_resolver, format_model_display_name,
@@ -136,7 +136,6 @@ fn providers_resolution_filtering_and_usage_matching() {
     assert!(matches_usage_heading("GitHub Copilot", "copilot", &reg));
 
     let cfg = AcpConfig {
-        account_source: AccountSource::Auto,
         enabled_providers: vec!["openai".to_string(), "zai".to_string()],
         disabled_providers: vec!["zai".to_string()],
         provider_order: vec!["zai".to_string(), "openai".to_string()],
@@ -650,7 +649,6 @@ fn providers_and_catalog_openrouter_pin_dual_auth_gpt_oss_and_256_cap() {
         jcode_dir: &paths.jcode_dir,
         t3_dir: &paths.t3_dir,
         models_dev_cache_path: &get_models_dev_cache_path(&paths.jcode_dir),
-        account_source: AccountSource::Auto,
     });
     let payload = CatalogCachePayload {
         fingerprint: fp,
@@ -900,7 +898,6 @@ fn catalog_sorts_across_providers_by_display_name_while_preserving_provider_orde
         jcode_dir: &paths.jcode_dir,
         t3_dir: &paths.t3_dir,
         models_dev_cache_path: &get_models_dev_cache_path(&paths.jcode_dir),
-        account_source: AccountSource::Auto,
     });
     let payload = CatalogCachePayload {
         fingerprint: fp,
@@ -1060,6 +1057,29 @@ fn discover_jcode_oauth_accounts_reads_claude_and_openai_and_ignores_api_provide
         assert!(empty.accounts.is_empty(), "{non_oauth} should be empty");
         assert!(empty.active_label.is_none());
     }
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn read_acp_config_ignores_legacy_account_source_field() {
+    let tmp = make_temp_dir("t3j-legacy-cfg");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::write(
+        jcode_dir.join("acp-config.json"),
+        serde_json::to_string(&json!({
+            "accountSource": "t3",
+            "disabledProviders": ["zai"],
+            "modelsDevSync": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg = read_acp_config(&jcode_dir);
+    assert_eq!(cfg.disabled_providers, vec!["zai".to_string()]);
+    assert!(!cfg.models_dev_sync);
 
     let _ = fs::remove_dir_all(tmp);
 }

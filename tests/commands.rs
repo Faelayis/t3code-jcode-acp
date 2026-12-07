@@ -177,9 +177,9 @@ fn install_doctor_config_clear_and_uninstall_preserve_other_settings() {
     assert!(mcp_json["servers"]["chrome-use"].is_object());
     assert_eq!(mcp_json["servers"]["t3-code"]["args"][0], "mcp-bridge");
 
-    // config source & show
+    // config disable, show, reset, and removed source subcommand
     let cfg_set = Command::new(bin_exe())
-        .args(["config", "source", "t3"])
+        .args(["config", "disable", "zai"])
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("T3_HOME", &t3_dir)
@@ -196,7 +196,29 @@ fn install_doctor_config_clear_and_uninstall_preserve_other_settings() {
         .env("JCODE_HOME", &jcode_dir)
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&cfg_show.stdout).contains("t3 (auto | t3 | jcode)"));
+    let cfg_show_out = String::from_utf8_lossy(&cfg_show.stdout);
+    assert!(cfg_show_out.contains("Disabled Providers: zai"));
+    assert!(!cfg_show_out.contains("Account Source"));
+
+    let cfg_reset = Command::new(bin_exe())
+        .args(["config", "reset"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(cfg_reset.status.success());
+
+    let cfg_removed_source = Command::new(bin_exe())
+        .args(["config", "source", "t3"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(!cfg_removed_source.status.success());
 
     // doctor
     let doc = Command::new(bin_exe())

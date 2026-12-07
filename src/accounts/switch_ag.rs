@@ -20,7 +20,6 @@ use crate::accounts::discovery::{
     discover_t3_antigravity_accounts, load_t3_antigravity_cache_meta,
     resolve_active_antigravity_account, write_account_state_file,
 };
-use crate::core::config::{AccountSource, read_acp_config};
 use crate::core::paths::{
     ANTIGRAVITY_SSH_CONNECTION_FALLBACK, AppPaths, CommandSearchEnv,
     apply_scrubbed_antigravity_env_tokio, atomic_write_json_pretty, command_exists_or_on_path,
@@ -845,10 +844,8 @@ pub async fn execute_switch_ag(
         );
     }
 
-    let acp_config = read_acp_config(&paths.jcode_dir);
     let t3_accounts = discover_t3_antigravity_accounts(&paths.t3_dir);
-    let include_placeholder =
-        acp_config.account_source == AccountSource::Jcode || t3_accounts.is_empty();
+    let include_placeholder = t3_accounts.is_empty();
     let native_account = discover_native_jcode_antigravity_account(
         &paths.home_dir,
         &paths.jcode_dir,
@@ -859,11 +856,7 @@ pub async fn execute_switch_ag(
     let env_state_path = instance_state_path.map(PathBuf::from).or_else(|| {
         env_with_fallback("T3CODE_JCODE_AG_STATE_PATH", "JCODE_AG_STATE_PATH").map(PathBuf::from)
     });
-    let current = resolve_active_antigravity_account(
-        acp_config.account_source,
-        env_state_path.as_deref(),
-        paths,
-    );
+    let current = resolve_active_antigravity_account(env_state_path.as_deref(), paths);
 
     if t3_accounts.is_empty() && native_account.is_none() {
         let t3_ag_dir = paths

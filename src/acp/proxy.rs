@@ -68,8 +68,7 @@ use crate::bridge::mcp_state::{
 };
 use crate::commands::setup::clear_model_caches;
 use crate::core::config::{
-    AcpConfigPatch, normalize_account_source, normalize_provider_id_list, read_acp_config,
-    update_acp_config,
+    AcpConfigPatch, normalize_provider_id_list, read_acp_config, update_acp_config,
 };
 use crate::core::model_names::maybe_background_refresh_models_dev;
 use crate::core::paths::{
@@ -449,14 +448,14 @@ impl ProxyState {
         );
     }
 
-    /// Resolves the active Antigravity account using `account_source` and per-instance state when isolated.
+    /// Resolves the active Antigravity account using per-instance state when isolated.
     fn read_active_ag_account(&self) -> ActiveAccountState {
         let inst = if self.isolated_socket_enabled {
             Some(self.ag_instance_state_path.as_path())
         } else {
             None
         };
-        resolve_active_antigravity_account(self.bundle.acp_config.account_source, inst, &self.paths)
+        resolve_active_antigravity_account(inst, &self.paths)
     }
 
     /// Atomically writes `BridgeState` JSON to `self.bridge_state_path` for `mcp-bridge` and `agy-shim`.
@@ -693,10 +692,7 @@ impl ProxyState {
             || model_lower.starts_with("antigravity/")
             || model_lower.starts_with("antigravity:");
         if is_ag {
-            let accounts = list_selectable_antigravity_accounts(
-                self.bundle.acp_config.account_source,
-                &self.paths,
-            );
+            let accounts = list_selectable_antigravity_accounts(&self.paths);
             if accounts.is_empty() {
                 return None;
             }
@@ -2636,10 +2632,7 @@ impl ProxyState {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        let accounts = list_selectable_antigravity_accounts(
-            self.bundle.acp_config.account_source,
-            &self.paths,
-        );
+        let accounts = list_selectable_antigravity_accounts(&self.paths);
         let lower = raw_val.to_ascii_lowercase();
         let matched = accounts
             .iter()
@@ -2824,10 +2817,6 @@ impl ProxyState {
 
         let mut lines = vec![
             format!(
-                "Account Source: {} (auto | t3 | jcode)",
-                cfg.account_source.as_str()
-            ),
-            format!(
                 "models.dev:     {}",
                 if cfg.models_dev_sync { "ON" } else { "OFF" }
             ),
@@ -2856,10 +2845,7 @@ impl ProxyState {
         }
 
         lines.push(String::new());
-        lines.push(
-            "Usage: /provider source <auto|t3|jcode> | enable <id> | disable <id> | only <ids> | reset"
-                .to_string(),
-        );
+        lines.push("Usage: /provider enable <id> | disable <id> | only <ids> | reset".to_string());
         lines.join("\n")
     }
 
@@ -3024,10 +3010,6 @@ impl ProxyState {
                     "Effort:         {} ({})",
                     format_effort_label(&self.current_effort, None),
                     self.current_effort
-                ),
-                format!(
-                    "Account Source: {}",
-                    self.bundle.acp_config.account_source.as_str()
                 ),
                 format!("Antigravity:    {}{}", active_ag.alias, ag_email),
                 format!(
@@ -3235,45 +3217,6 @@ impl ProxyState {
                 output = self
                     .run_jcode_cli_sync(&["provider", "current", "--no-update"])
                     .unwrap_or_else(|e| e);
-            } else if sub == "source" {
-                if let Some(next_source) = normalize_account_source(&rest) {
-                    let prev_acc = self.session_ag_account.clone();
-                    let _ = update_acp_config(
-                        AcpConfigPatch {
-                            account_source: Some(next_source),
-                            ..AcpConfigPatch::default()
-                        },
-                        &self.paths.jcode_dir,
-                    );
-                    let next_acc =
-                        resolve_active_antigravity_account(next_source, None, &self.paths);
-                    self.session_ag_account = next_acc.clone();
-                    let _ = write_account_state_file(&self.ag_instance_state_path, &next_acc);
-                    if prev_acc.has_identity()
-                        && next_acc.has_identity()
-                        && !prev_acc.is_same(&next_acc)
-                    {
-                        self.reset_antigravity_runtime_for_switch(&session_id);
-                    }
-                    self.reload_catalog_bundle(true);
-                    self.emit_config_options_update(&session_id);
-                    let email_part = if next_acc.email.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", next_acc.email)
-                    };
-                    output = format!(
-                        "Account Source set to: {}\nActive Antigravity: {}{}",
-                        next_source.as_str(),
-                        next_acc.alias,
-                        email_part
-                    );
-                } else {
-                    output = format!(
-                        "Current Account Source: {}\nUsage: /provider source <auto|t3|jcode>",
-                        self.bundle.acp_config.account_source.as_str()
-                    );
-                }
             } else if sub == "enable" && !rest.is_empty() {
                 let id = resolve_provider_id(&rest, &self.bundle.provider_registry);
                 let disabled: Vec<String> = self
@@ -3360,7 +3303,6 @@ impl ProxyState {
             } else if sub == "reset" {
                 let _ = update_acp_config(
                     AcpConfigPatch {
-                        account_source: Some(crate::core::config::AccountSource::Auto),
                         enabled_providers: Some(Vec::new()),
                         disabled_providers: Some(Vec::new()),
                         provider_order: Some(Vec::new()),
@@ -3417,105 +3359,56 @@ impl ProxyState {
                 res
             };
         } else if is_ag {
-            // `/ag source` updates `account_source`; other subcommands run manual `switch-ag` logic
-            // and reset stale Antigravity sessions whenever the active account identity changes.
+            // Run manual `switch-ag` logic and reset stale Antigravity sessions whenever the
+            // active account identity changes.
             let raw_arg = text.strip_prefix("/ag").unwrap_or("").trim();
             let raw_arg = if raw_arg.is_empty() { "list" } else { raw_arg };
             let parts: Vec<String> = raw_arg.split_whitespace().map(str::to_string).collect();
-            if parts
-                .first()
-                .is_some_and(|p| p.eq_ignore_ascii_case("source"))
-            {
-                let next_src = parts.get(1).and_then(|s| normalize_account_source(s));
-                if let Some(ns) = next_src {
-                    let before = self.session_ag_account.clone();
-                    let _ = update_acp_config(
-                        AcpConfigPatch {
-                            account_source: Some(ns),
-                            ..AcpConfigPatch::default()
-                        },
-                        &self.paths.jcode_dir,
-                    );
-                    self.bundle.acp_config.account_source = ns;
-                    let after = resolve_active_antigravity_account(ns, None, &self.paths);
-                    self.session_ag_account = after.clone();
-                    let _ = write_account_state_file(&self.ag_instance_state_path, &after);
-                    if before.has_identity() && after.has_identity() && !before.is_same(&after) {
-                        self.reset_antigravity_runtime_for_switch(&session_id);
-                    }
-                    self.emit_config_options_update(&session_id);
-                    let email_part = if after.email.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" / {}", after.email)
-                    };
-                    output = format!(
-                        "Account Source set to: {} (active: {}{})",
-                        ns.as_str(),
-                        after.alias,
-                        email_part
-                    );
+            let before = self.read_active_ag_account();
+            let (code, stdout, stderr) =
+                execute_switch_ag(&parts, &self.paths, Some(&self.ag_instance_state_path)).await;
+            output = if code == 0 {
+                if !stdout.is_empty() { stdout } else { stderr }
+            } else if !stderr.is_empty() {
+                if !stdout.is_empty() {
+                    format!("{stderr}\n{stdout}")
                 } else {
-                    output = format!(
-                        "Current Account Source: {}\nUsage: /ag source <auto|t3|jcode>",
-                        self.bundle.acp_config.account_source.as_str()
-                    );
+                    stderr
                 }
             } else {
-                let before = self.read_active_ag_account();
-                let (code, stdout, stderr) =
-                    execute_switch_ag(&parts, &self.paths, Some(&self.ag_instance_state_path))
-                        .await;
-                output = if code == 0 {
-                    if !stdout.is_empty() { stdout } else { stderr }
-                } else if !stderr.is_empty() {
-                    if !stdout.is_empty() {
-                        format!("{stderr}\n{stdout}")
-                    } else {
-                        stderr
-                    }
-                } else {
-                    "Failed to run /ag".to_string()
-                };
+                "Failed to run /ag".to_string()
+            };
 
-                let global_after =
-                    read_account_state_file(&self.ag_active_path).unwrap_or_else(|| {
-                        resolve_active_antigravity_account(
-                            self.bundle.acp_config.account_source,
-                            None,
-                            &self.paths,
-                        )
-                    });
-                if global_after.has_identity() {
-                    self.session_ag_account = global_after.clone();
-                    if self.isolated_socket_enabled {
-                        let _ =
-                            write_account_state_file(&self.ag_instance_state_path, &global_after);
-                    }
+            let global_after = read_account_state_file(&self.ag_active_path)
+                .unwrap_or_else(|| resolve_active_antigravity_account(None, &self.paths));
+            if global_after.has_identity() {
+                self.session_ag_account = global_after.clone();
+                if self.isolated_socket_enabled {
+                    let _ = write_account_state_file(&self.ag_instance_state_path, &global_after);
                 }
-                if global_after.has_identity() && !before.is_same(&global_after) {
-                    self.reset_antigravity_runtime_for_switch(&session_id);
-                    self.emit_config_options_update(&session_id);
-                    let from_label = if before.has_identity() {
-                        let be = if before.email.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", before.email)
-                        };
-                        format!("`{}`{be} → ", before.alias)
-                    } else {
-                        String::new()
-                    };
-                    let ae = if global_after.email.is_empty() {
+            }
+            if global_after.has_identity() && !before.is_same(&global_after) {
+                self.reset_antigravity_runtime_for_switch(&session_id);
+                self.emit_config_options_update(&session_id);
+                let from_label = if before.has_identity() {
+                    let be = if before.email.is_empty() {
                         String::new()
                     } else {
-                        format!(" ({})", global_after.email)
+                        format!(" ({})", before.email)
                     };
-                    header = format!(
-                        "🔄 **Switched Antigravity:** {from_label}`{}`{ae} · **New Antigravity session**\n\n",
-                        global_after.alias
-                    );
-                }
+                    format!("`{}`{be} → ", before.alias)
+                } else {
+                    String::new()
+                };
+                let ae = if global_after.email.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", global_after.email)
+                };
+                header = format!(
+                    "🔄 **Switched Antigravity:** {from_label}`{}`{ae} · **New Antigravity session**\n\n",
+                    global_after.alias
+                );
             }
         } else if is_usage {
             // Aggregate Antigravity `limits` (via `switch-ag`) and/or `jcode usage --no-update`
@@ -3767,11 +3660,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     } else {
         None
     };
-    let session_ag_account = resolve_active_antigravity_account(
-        bundle.acp_config.account_source,
-        inst_state_opt,
-        &paths,
-    );
+    let session_ag_account = resolve_active_antigravity_account(inst_state_opt, &paths);
     if isolated_socket_enabled && session_ag_account.has_identity() {
         let _ = write_account_state_file(&ag_instance_state_path, &session_ag_account);
     }

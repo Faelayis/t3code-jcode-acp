@@ -90,7 +90,7 @@ fn read_t3_configured_command(t3_settings_path: &Path) -> String {
 /// - Whether `t3code-jcode-acp` resolves to a T3-visible non-`.cmd` executable on `PATH`.
 /// - Configured `providerInstances.jcode` command and validation warnings in `settings.json`.
 /// - Availability of `JCODE_BIN`, optional `AGY_BIN`, and installed `AGY_SHIM` binary.
-/// - Active Antigravity account source, selectable account count, active alias, provider filter,
+/// - Discovered Antigravity selectable account count, active alias, provider filter,
 ///   and `models.dev` cache entry count/age in minutes.
 /// - Presence of key T3 Code and J-Code directories, config files, and provider status caches.
 pub fn run_doctor(paths: &AppPaths) {
@@ -98,8 +98,8 @@ pub fn run_doctor(paths: &AppPaths) {
     let mcp_path = paths.jcode_dir.join("mcp.json");
     let cache_path = paths.t3_dir.join("caches").join("jcode.json");
     let acp_config = read_acp_config(&paths.jcode_dir);
-    let accounts = list_selectable_antigravity_accounts(acp_config.account_source, paths);
-    let active_acc = resolve_active_antigravity_account(acp_config.account_source, None, paths);
+    let accounts = list_selectable_antigravity_accounts(paths);
+    let active_acc = resolve_active_antigravity_account(None, paths);
 
     // Compute cache age in whole minutes (`60_000` ms/min), distinguishing sync-off from unprimed.
     let mdev_text = match load_models_dev_cache(&paths.jcode_dir) {
@@ -202,10 +202,9 @@ pub fn run_doctor(paths: &AppPaths) {
             ),
         ),
         (
-            "Account Source",
+            "Antigravity",
             format!(
-                "{} ({} selectable, active: {})",
-                acp_config.account_source.as_str(),
+                "{} selectable (active: {})",
                 accounts.len(),
                 active_acc.alias
             ),

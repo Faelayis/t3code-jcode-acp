@@ -1,13 +1,13 @@
-//! CLI handler for `~/.jcode/acp-config.json` (`source`, `enable`, `disable`, `only`, `order`, `models-dev`, `reset`).
+//! CLI handler for `~/.jcode/acp-config.json` (`enable`, `disable`, `only`, `order`, `models-dev`, `reset`).
 //!
 //! Reads effective settings (including environment overrides) and invalidates cached
 //! model catalogs via `clear_model_caches` whenever configuration changes so T3 Code
-//! picks up the new provider filters, ordering, or account source on the next probe.
+//! picks up the new provider filters or ordering on the next probe.
 
 use crate::commands::setup::clear_model_caches;
 use crate::core::config::{
-    AcpConfig, AcpConfigPatch, normalize_account_source, normalize_provider_id_list,
-    read_acp_config, update_acp_config, write_acp_config,
+    AcpConfig, AcpConfigPatch, normalize_provider_id_list, read_acp_config, update_acp_config,
+    write_acp_config,
 };
 use crate::core::model_names::refresh_models_dev_cache;
 use crate::core::paths::AppPaths;
@@ -16,16 +16,11 @@ use crate::core::providers::{build_provider_registry, load_jcode_providers, reso
 /// Prints a human-readable summary of the effective ACP proxy configuration.
 ///
 /// Reads `~/.jcode/acp-config.json` via `read_acp_config`, which reflects active
-/// environment overrides (`T3CODE_JCODE_ACCOUNT_SOURCE` / `JCODE_ACCOUNT_SOURCE` and
-/// `T3CODE_JCODE_MODELS_DEV_OFFLINE` / `JCODE_MODELS_DEV_OFFLINE`) on top of persisted
-/// disk values, and formats empty lists using their semantic defaults.
+/// environment overrides (`T3CODE_JCODE_MODELS_DEV_OFFLINE` / `JCODE_MODELS_DEV_OFFLINE`) on top of
+/// persisted disk values, and formats empty lists using their semantic defaults.
 fn print_config_summary(paths: &AppPaths) {
     // `read_acp_config` merges persisted JSON with any active env overrides.
     let cfg = read_acp_config(&paths.jcode_dir);
-    println!(
-        "Account Source:     {} (auto | t3 | jcode)",
-        cfg.account_source.as_str()
-    );
     println!(
         "models.dev Sync:    {}",
         if cfg.models_dev_sync { "on" } else { "off" }
@@ -62,7 +57,6 @@ fn print_config_summary(paths: &AppPaths) {
 ///
 /// Supported subcommands:
 /// - `show` / `list` / `status` (default when no subcommand is given): print effective settings.
-/// - `source <auto|t3|jcode>`: set the Antigravity account discovery mode.
 /// - `enable <provider>` / `disable <provider>`: add or remove a normalized provider ID.
 /// - `only <id1,id2,...>`: replace the allowlist and clear `disabled_providers`.
 /// - `order <ids>`: set explicit provider sort priority (empty resets to built-in default order).
@@ -82,24 +76,6 @@ pub async fn run_config(args: &[String]) -> i32 {
 
     if matches!(sub.as_str(), "show" | "list" | "status") {
         print_config_summary(&paths);
-        return 0;
-    }
-
-    if sub == "source" {
-        let Some(val) = rest.first().and_then(|s| normalize_account_source(s)) else {
-            eprintln!("Usage: t3code-jcode-acp config source <auto|t3|jcode>");
-            return 1;
-        };
-        let _ = update_acp_config(
-            AcpConfigPatch {
-                account_source: Some(val),
-                ..AcpConfigPatch::default()
-            },
-            &paths.jcode_dir,
-        );
-        // Changing account source alters discovered Antigravity accounts and cached catalog options.
-        clear_model_caches(&paths);
-        println!("Account Source set to: {}", val.as_str());
         return 0;
     }
 
@@ -272,7 +248,7 @@ pub async fn run_config(args: &[String]) -> i32 {
     }
 
     eprintln!(
-        "Usage: t3code-jcode-acp config [show | source <auto|t3|jcode> | enable <id> | disable <id> | only <ids> | order <ids> | models-dev <on|off|refresh> | reset]"
+        "Usage: t3code-jcode-acp config [show | enable <id> | disable <id> | only <ids> | order <ids> | models-dev <on|off|refresh> | reset]"
     );
     1
 }

@@ -140,7 +140,7 @@ One multi-call executable dispatches by `argv[0]` (`agy-shim`, `t3code-jcode-mcp
 | `t3code-jcode-acp` | Run ACP stdio proxy (default entrypoint for T3 Code). |
 | `install` / `setup` | Configure T3 provider, `~/.jcode/mcp.json`, and `agy-shim`. |
 | `uninstall` / `remove` | Remove T3 provider, MCP entry, `agy-shim`, and caches (`--purge`, `--dry-run`). |
-| `config` | Manage `~/.jcode/acp-config.json` (`show`, `source`, `enable`, `disable`, `only`, `order`, `models-dev`, `reset`). |
+| `config` | Manage `~/.jcode/acp-config.json` (`show`, `enable`, `disable`, `only`, `order`, `models-dev`, `reset`). |
 | `doctor` | Inspect binary, PATH, T3/J-Code wiring, accounts, and caches. |
 | `update` | Self-update standalone binary from GitHub Releases (`.sha256` verified) and re-run `install`; prints package-manager upgrade commands when installed via npm/Bun/pnpm/Yarn/Volta/mise/Cargo (`--self` to override). |
 | `clear` | Clear ACP catalog, T3 model options, `acp-auth-*`, and `models.dev` caches. |
@@ -149,7 +149,7 @@ One multi-call executable dispatches by `argv[0]` (`agy-shim`, `t3code-jcode-mcp
 
 ## In-Thread Slash Commands & Skills
 
-- **Local zero-token commands:** `/ag [target|limits|live|sync]`, `/usage [all|<provider>]`, `/provider [list|source|enable|disable|only|reset]`, `/tokens [on|off|status]`, `/skills [project|all|<filter>]`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/close`
+- **Local zero-token commands:** `/ag [target|limits|live|sync]`, `/usage [all|<provider>]`, `/provider [list|enable|disable|only|reset]`, `/tokens [on|off|status]`, `/skills [project|all|<filter>]`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/close`
 - **Forwarded J-Code commands & skills:** `/compact`, `/memory`, `/swarm`, `/model`, `/models`, `/effort`, plus `$<skill>` discovery & rewrite across `.jcode`, `.agents`, `.claude`, `.codex`, `.gemini`, `.cursor`, `.opencode`, and Skillshare.
 
 ## Environment Variables
@@ -160,7 +160,6 @@ One multi-call executable dispatches by `argv[0]` (`agy-shim`, `t3code-jcode-mcp
 | `T3CODE_JCODE_BRIDGE_STATE_PATH` | `JCODE_T3_BRIDGE_STATE_PATH` | Per-thread bridge state JSON path. |
 | `T3CODE_JCODE_AG_STATE_PATH` | `JCODE_AG_STATE_PATH` | Per-thread Antigravity account state JSON path. |
 | `T3CODE_JCODE_AG_PROFILE_HASH` | `JCODE_AG_PROFILE_HASH` | Explicit T3 Antigravity profile hash override. |
-| `T3CODE_JCODE_ACCOUNT_SOURCE` | `JCODE_ACCOUNT_SOURCE` | Override `accountSource` (`auto` \| `t3` \| `jcode`). |
 | `T3CODE_JCODE_MODELS_DEV_OFFLINE=1` | `JCODE_MODELS_DEV_OFFLINE=1` | Disable `models.dev` background refresh. |
 | `JCODE_BIN` / `AGY_BIN` | — | Override `jcode` or `agy` binary path. |
 | `T3CODE_HOME` | `T3_HOME` | Override `~/.t3` directory (supports `~` expansion). |

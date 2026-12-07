@@ -213,7 +213,7 @@ fn agy_shim_multicall_injects_mcp_and_skips_gemini_dir_in_jcode_mode() {
     assert!(resolved.status.success());
     assert!(String::from_utf8_lossy(&resolved.stdout).contains(&hash));
 
-    // Mode 2: jcode accountSource skips --gemini-dir BUT still injects t3-code, sessionMcpServers, and jcode stdio servers!
+    // Mode 2: jcode account mode (via ag-state.json) skips --gemini-dir BUT still injects t3-code, sessionMcpServers, and jcode stdio servers!
     let ag_state = tmp.join("ag-state.json");
     fs::write(
         &ag_state,

@@ -154,7 +154,6 @@ pub fn load_catalog(
         jcode_dir: &paths.jcode_dir,
         t3_dir: &paths.t3_dir,
         models_dev_cache_path: &mdev_path,
-        account_source: acp_config.account_source,
     });
 
     let mut routes: Vec<JcodeModelRoute> = Vec::new();

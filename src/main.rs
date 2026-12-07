@@ -23,10 +23,10 @@ fn print_help() {
 Usage:
   t3code-jcode-acp              Run ACP wrapper over stdio (used by T3 Code)
   t3code-jcode-acp install      Configure T3 Code settings.json, ~/.jcode/mcp.json, & agy-shim
-                                [--source=auto|t3|jcode] [--no-models-dev] [--use-binary-path]
+                                [--no-models-dev] [--use-binary-path]
   t3code-jcode-acp setup        Alias for install
   t3code-jcode-acp uninstall    Remove T3 Code & MCP wiring [--purge] [--dry-run]
-  t3code-jcode-acp config       Manage account source, provider filters, & models.dev sync
+  t3code-jcode-acp config       Manage provider filters, ordering, & models.dev sync
   t3code-jcode-acp update       Self-update binary from GitHub Releases & re-run install
   t3code-jcode-acp clear        Clear J-Code & T3 Code model/account caches
   t3code-jcode-acp doctor       Check binary, PATH, accounts, and config paths

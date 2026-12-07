@@ -84,8 +84,7 @@ pub fn ag_command() -> AvailableCommand {
             "List or switch Google Antigravity account (<alias|email|number|jcode>, sync, --live)"
                 .to_string(),
         input: Some(CommandInputHint {
-            hint: "list | --live | <alias|email|number|jcode> | sync | source <auto|t3|jcode>"
-                .to_string(),
+            hint: "list | --live | <alias|email|number|jcode> | sync".to_string(),
         }),
     }
 }
@@ -136,10 +135,8 @@ pub fn extra_slash_commands() -> Vec<AvailableCommand> {
         ),
         (
             "provider",
-            "Inspect or configure J-Code providers & account source (0 tokens)",
-            Some(
-                "[list | source <auto|t3|jcode> | enable <id> | disable <id> | only <ids> | reset]",
-            ),
+            "Inspect or configure J-Code providers (0 tokens)",
+            Some("[list | enable <id> | disable <id> | only <ids> | reset]"),
         ),
         (
             "swarm",

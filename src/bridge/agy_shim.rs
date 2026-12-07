@@ -33,7 +33,6 @@ use crate::bridge::mcp_state::{
     is_remote_mcp_type, normalize_key_value_list, read_bridge_state_from_path,
     resolve_bridge_state_path, to_header_entries,
 };
-use crate::core::config::{AccountSource, read_acp_config};
 use crate::core::paths::{
     ANTIGRAVITY_SSH_CONNECTION_FALLBACK, AppPaths, apply_scrubbed_antigravity_env_std,
     env_with_fallback, non_empty_env, resolve_antigravity_ca_bundle,
@@ -61,17 +60,14 @@ struct AgOauthEmailOnly {
 /// 1. `T3CODE_JCODE_AG_PROFILE_HASH` (fallback `JCODE_AG_PROFILE_HASH`) environment override.
 /// 2. Per-thread active account state file at `T3CODE_JCODE_AG_STATE_PATH` (fallback
 ///    `JCODE_AG_STATE_PATH`); immediately returns `None` when `mode == "jcode"`.
-/// 3. Global `acp-config.json` setting `accountSource == "jcode"` (forces native mode).
-/// 4. Global `<jcode_dir>/ag-active.json` state file (respecting `jcode` mode unless
-///    `accountSource == "t3"`), matching by `hash` first and `email` second.
-/// 5. `<jcode_dir>/antigravity_oauth.json` email matched to a T3 profile hash.
-/// 6. First discovered T3 Antigravity profile under `<t3_dir>/userdata/providers/antigravity/`.
+/// 3. Global `<jcode_dir>/ag-active.json` state file (immediately returns `None` when `mode == "jcode"`,
+///    otherwise matching by `hash` first and `email` second).
+/// 4. `<jcode_dir>/antigravity_oauth.json` email matched to a T3 profile hash.
+/// 5. First discovered T3 Antigravity profile under `<t3_dir>/userdata/providers/antigravity/`.
 ///
 /// Returning `None` disables `--gemini-dir`/`--app-data-dir`/`GEMINI_HOME` isolation and env
 /// scrubbing in `run_cli`, while still preserving stdio MCP server injection.
 pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
-    let acp_config = read_acp_config(&paths.jcode_dir);
-
     // 1. Explicit per-process profile hash override takes highest priority.
     if let Some(env_hash) =
         env_with_fallback("T3CODE_JCODE_AG_PROFILE_HASH", "JCODE_AG_PROFILE_HASH")
@@ -100,14 +96,9 @@ pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
         }
     }
 
-    // 3. Explicit `accountSource = "jcode"` forces native credentials with no profile directory.
-    if acp_config.account_source == AccountSource::Jcode {
-        return None;
-    }
-
-    // 4. Shared global account pointer (`~/.jcode/ag-active.json`) written by `switch-ag` or proxy.
+    // 3. Shared global account pointer (`~/.jcode/ag-active.json`) written by `switch-ag` or proxy.
     if let Some(active) = read_account_state_file(&paths.jcode_dir.join("ag-active.json")) {
-        if active.is_jcode() && acp_config.account_source != AccountSource::T3 {
+        if active.is_jcode() {
             return None;
         }
         if !active.hash.is_empty()
@@ -123,7 +114,7 @@ pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
         }
     }
 
-    // 5. Fallback: match J-Code's native OAuth email to an existing T3 profile directory.
+    // 4. Fallback: match J-Code's native OAuth email to an existing T3 profile directory.
     if let Ok(content) = fs::read_to_string(paths.jcode_dir.join("antigravity_oauth.json"))
         && let Ok(oauth) = serde_json::from_str::<AgOauthEmailOnly>(&content)
         && let Some(email) = oauth
@@ -137,7 +128,7 @@ pub fn resolve_active_profile_dir(paths: &AppPaths) -> Option<PathBuf> {
         return Some(dir);
     }
 
-    // 6. Final fallback: pick the first discovered T3 profile (or `None` if none exist -> jcode mode).
+    // 5. Final fallback: pick the first discovered T3 profile (or `None` if none exist -> jcode mode).
     discover_t3_antigravity_accounts(&paths.t3_dir)
         .first()
         .and_then(|acc| find_t3_profile_dir_by_hash(&acc.hash, &paths.t3_dir))

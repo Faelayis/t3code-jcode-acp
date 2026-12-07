@@ -15,9 +15,7 @@
 // Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (DEFAULT_MCP_REQUEST_TIMEOUT = 30s -> timeout_secs: 600)
 
 use crate::accounts::discovery::{get_t3_acp_auth_cache_path, get_t3_acp_model_options_cache_path};
-use crate::core::config::{
-    AcpConfigPatch, normalize_account_source, read_acp_config, update_acp_config,
-};
+use crate::core::config::{AcpConfigPatch, read_acp_config, update_acp_config};
 use crate::core::model_names::{get_models_dev_cache_path, refresh_models_dev_cache};
 use crate::core::paths::{
     AppPaths, CommandSearchEnv, atomic_write_bytes, atomic_write_json_pretty,
@@ -314,7 +312,6 @@ pub struct SetupOptions {
 /// Executes `t3code-jcode-acp install` / `setup` to wire T3 Code, J-Code MCP, and `agy-shim`.
 ///
 /// Supported flags in `args`:
-/// - `--source=<auto|t3|jcode>` or `--source <val>`: persist `accountSource` in `acp-config.json`.
 /// - `--models-dev` / `--no-models-dev`: enable or disable `models.dev` name sync in `acp-config.json`.
 /// - `--use-binary-path` / `--use-runtime-path`: force explicit `current_exe` paths instead of bare `PATH` commands.
 /// - `--quiet` / `-q`: suppress stdout summary output.
@@ -334,7 +331,6 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "t3code-jcode-acp".to_string());
 
-    let mut requested_source = None;
     let mut models_dev_flag: Option<bool> = None;
     let mut use_binary_path = false;
     let mut quiet = options.quiet;
@@ -342,26 +338,7 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if let Some(raw) = arg.strip_prefix("--source=") {
-            match normalize_account_source(raw) {
-                Some(v) => requested_source = Some(v),
-                None => {
-                    eprintln!("Invalid --source value \"{raw}\". Expected: auto | t3 | jcode");
-                    return 1;
-                }
-            }
-        } else if arg == "--source"
-            && let Some(raw) = args.get(i + 1)
-        {
-            match normalize_account_source(raw) {
-                Some(v) => requested_source = Some(v),
-                None => {
-                    eprintln!("Invalid --source value \"{raw}\". Expected: auto | t3 | jcode");
-                    return 1;
-                }
-            }
-            i += 1;
-        } else if arg == "--no-models-dev" {
+        if arg == "--no-models-dev" {
             models_dev_flag = Some(false);
         } else if arg == "--models-dev" {
             models_dev_flag = Some(true);
@@ -374,10 +351,9 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
     }
 
     // Persist CLI config overrides first so effective settings drive cache priming below.
-    if requested_source.is_some() || models_dev_flag.is_some() {
+    if models_dev_flag.is_some() {
         let _ = update_acp_config(
             AcpConfigPatch {
-                account_source: requested_source,
                 models_dev_sync: models_dev_flag,
                 ..AcpConfigPatch::default()
             },
@@ -596,7 +572,6 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
             resolved_cmds.mode.as_str()
         );
         println!("  MCP Command:    {mcp_display}");
-        println!("  Account Source: {}", acp_config.account_source.as_str());
         println!("  models.dev:     {models_dev_status}");
         println!("  T3 settings:    {}", t3_settings_path.display());
         println!("  J-Code MCP:     {}", mcp_path.display());
