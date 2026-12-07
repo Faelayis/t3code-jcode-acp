@@ -35,9 +35,12 @@
 // Ref: refs/jcode/crates/jcode-app-core/src/server/socket.rs (sibling debug socket cleanup)
 
 use crate::accounts::discovery::{
-    ActiveAccountState, discover_jcode_oauth_accounts, find_account_choice_value,
-    is_jcode_oauth_pool_failover_enabled, list_selectable_antigravity_accounts,
-    read_account_state_file, resolve_active_antigravity_account, write_account_state_file,
+    ActiveAccountState, delete_antigravity_session_mappings, discover_jcode_oauth_accounts,
+    find_account_choice_value, is_jcode_oauth_pool_failover_enabled,
+    list_selectable_antigravity_accounts, prune_mismatched_antigravity_session_mappings,
+    read_account_state_file, resolve_active_antigravity_account,
+    resolve_stored_session_antigravity_account, write_account_state_file,
+    write_session_antigravity_account,
 };
 use crate::accounts::switch_ag::execute_switch_ag;
 use crate::acp::catalog::{
@@ -47,8 +50,9 @@ use crate::acp::catalog::{
 use crate::acp::labels::{
     EFFORT_SORT_ORDER, PREFERRED_EFFORT_ORDER, extract_bare_model_slug,
     extract_effort_from_raw_model, format_effort_label, is_antigravity_broken_pipe_error,
-    is_likely_auth_error_message, is_reasoning_option_id, is_unsupported_reasoning_effort_error,
-    load_t3_model_reasoning_map, normalize_merge_key, to_title_case_label,
+    is_antigravity_session_not_found_error, is_likely_auth_error_message, is_reasoning_option_id,
+    is_unsupported_reasoning_effort_error, load_t3_model_reasoning_map, normalize_merge_key,
+    to_title_case_label,
 };
 use crate::acp::plan::PlanTracker;
 use crate::acp::skills::{
@@ -1918,6 +1922,14 @@ impl ProxyState {
                 params,
                 matches!(method, "session/new" | "session/fork"),
             );
+            if matches!(method, "session/load" | "session/resume")
+                && let Some(sid) = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            {
+                self.restore_and_reconcile_antigravity_session(sid);
+            }
             // Remember the requested `cwd` by request ID until J-Code assigns `sessionId` in the reply.
             if matches!(method, "session/new" | "session/fork")
                 && let Some(id_key) = msg.get("id").and_then(json_id_key)
@@ -2195,12 +2207,19 @@ impl ProxyState {
 
         // Rewrite `result` payloads (`initialize`, `session/new|load|resume|fork`, `session/set_*`).
         if let Some(res_obj) = msg.get("result").and_then(|v| v.as_object()).cloned() {
-            if let Some(id_key) = msg.get("id").and_then(json_id_key)
-                && let Some(sid) = res_obj.get("sessionId").and_then(|v| v.as_str())
-                && let Some(pending_cwd) = self.pending_session_new_cwd_by_req_id.remove(&id_key)
+            if let Some(sid) = res_obj
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
             {
-                self.session_cwd_by_session_id
-                    .insert(sid.to_string(), pending_cwd);
+                if let Some(id_key) = msg.get("id").and_then(json_id_key)
+                    && let Some(pending_cwd) =
+                        self.pending_session_new_cwd_by_req_id.remove(&id_key)
+                {
+                    self.session_cwd_by_session_id
+                        .insert(sid.to_string(), pending_cwd);
+                }
+                self.persist_session_antigravity_account(sid);
             }
 
             let mut next_result = res_obj.clone();
@@ -2306,40 +2325,56 @@ impl ProxyState {
         msg
     }
 
-    /// Invalidates cached Antigravity ACP sessions and kills stale `agy` children after an account switch.
+    /// Persists `self.session_ag_account` for `session_id` under `<jcode_dir>/ag-session-accounts/`.
+    fn persist_session_antigravity_account(&self, session_id: &str) {
+        if !session_id.is_empty() && self.session_ag_account.has_identity() {
+            let _ = write_session_antigravity_account(
+                &self.paths.jcode_dir,
+                session_id,
+                &self.session_ag_account,
+            );
+        }
+    }
+
+    /// Restores the Antigravity account previously bound to `session_id` on `session/load` / `session/resume`
+    /// and prunes any mismatched `antigravity-acp-sessions/*.json` mappings before a prompt runs.
     ///
-    /// Marks `session_id` in `pending_ag_runtime_respawn_sessions` (enabling one broken-pipe retry on
-    /// the next prompt), deletes matching `antigravity-acp-sessions/*.json` files whose
-    /// `scope.appSessionId` equals `session_id`, and terminates `agy`/`agy-shim` child processes
-    /// parented to `self.daemon_pid` so J-Code respawns `agy` under the newly selected profile.
-    fn reset_antigravity_runtime_for_switch(&mut self, session_id: &str) {
-        if !session_id.is_empty() {
-            self.pending_ag_runtime_respawn_sessions
-                .insert(session_id.to_string());
-            let sessions_dir = self.paths.jcode_dir.join("antigravity-acp-sessions");
-            if let Ok(entries) = fs::read_dir(&sessions_dir) {
-                for entry in entries.flatten() {
-                    if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                        continue;
-                    }
-                    let fname = entry.file_name().to_string_lossy().into_owned();
-                    if !fname.ends_with(".json") {
-                        continue;
-                    }
-                    if let Ok(content) = fs::read_to_string(entry.path())
-                        && let Ok(parsed) = serde_json::from_str::<Value>(&content)
-                        && parsed
-                            .get("scope")
-                            .and_then(|s| s.get("appSessionId"))
-                            .and_then(|v| v.as_str())
-                            == Some(session_id)
-                    {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
+    /// In isolated mode without an explicit `T3CODE_JCODE_AG_PROFILE_HASH` / `JCODE_AG_PROFILE_HASH`
+    /// override, restores either the durable per-session account file or (for legacy sessions) the
+    /// T3 profile directory that owns the mapped Antigravity conversation `.db`, keeping global
+    /// `~/.jcode/ag-active.json` untouched for other threads.
+    fn restore_and_reconcile_antigravity_session(&mut self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let has_env_pin =
+            env_with_fallback("T3CODE_JCODE_AG_PROFILE_HASH", "JCODE_AG_PROFILE_HASH").is_some();
+        if self.isolated_socket_enabled
+            && !has_env_pin
+            && let Some(restored) =
+                resolve_stored_session_antigravity_account(&self.paths, session_id)
+            && restored.has_identity()
+        {
+            if !self.session_ag_account.is_same(&restored) {
+                self.session_ag_account = restored;
+                let _ = write_account_state_file(
+                    &self.ag_instance_state_path,
+                    &self.session_ag_account,
+                );
             }
+            self.persist_session_antigravity_account(session_id);
         }
 
+        let _ = prune_mismatched_antigravity_session_mappings(
+            &self.paths,
+            session_id,
+            &self.session_ag_account,
+        );
+    }
+
+    /// Terminates `agy`/`agy-shim` child processes parented to `self.daemon_pid` so J-Code respawns
+    /// `agy` cleanly on the next turn.
+    fn kill_daemon_agy_children(&self) {
         let Some(daemon_pid) = self.daemon_pid else {
             return;
         };
@@ -2366,11 +2401,28 @@ impl ProxyState {
         }
     }
 
-    /// Checks before a `session/prompt` whether an external process switched the Antigravity account.
+    /// Invalidates cached Antigravity ACP sessions and kills stale `agy` children after an account switch.
+    ///
+    /// Marks `session_id` in `pending_ag_runtime_respawn_sessions` (enabling one broken-pipe retry on
+    /// the next prompt), deletes matching `antigravity-acp-sessions/*.json` files whose
+    /// `scope.appSessionId` equals `session_id`, and terminates `agy`/`agy-shim` child processes
+    /// parented to `self.daemon_pid` so J-Code respawns `agy` under the newly selected profile.
+    fn reset_antigravity_runtime_for_switch(&mut self, session_id: &str) {
+        if !session_id.is_empty() {
+            self.pending_ag_runtime_respawn_sessions
+                .insert(session_id.to_string());
+            let _ = delete_antigravity_session_mappings(&self.paths.jcode_dir, session_id);
+        }
+        self.kill_daemon_agy_children();
+    }
+
+    /// Checks before a `session/prompt` whether an external process switched the Antigravity account
+    /// or left a cross-profile `antigravity-acp-sessions/*.json` mapping behind.
     ///
     /// If `read_active_ag_account` differs in identity from `self.session_ag_account`, resets the
     /// Antigravity runtime for `session_id`, emits an inline notice chunk into the chat stream, and
-    /// updates `self.session_ag_account`.
+    /// updates `self.session_ag_account`. Also prunes mismatched session mappings for the active
+    /// Antigravity profile so J-Code does not fail with `-32002 Session not found`.
     fn notify_if_account_switched_externally(&mut self, msg: &Value) {
         if msg.get("method").and_then(|v| v.as_str()) != Some("session/prompt") {
             return;
@@ -2409,6 +2461,20 @@ impl ProxyState {
         }
         if current.has_identity() {
             self.session_ag_account = current;
+            self.persist_session_antigravity_account(session_id);
+        }
+        if self
+            .current_provider_prefix()
+            .eq_ignore_ascii_case("antigravity")
+            && prune_mismatched_antigravity_session_mappings(
+                &self.paths,
+                session_id,
+                &self.session_ag_account,
+            ) > 0
+        {
+            self.pending_ag_runtime_respawn_sessions
+                .insert(session_id.to_string());
+            self.kill_daemon_agy_children();
         }
     }
 
@@ -2731,10 +2797,22 @@ impl ProxyState {
             let _ = write_account_state_file(&self.ag_active_path, &next_state);
         }
 
-        // Reset cached Antigravity runtime sessions when switching identities, then notify T3 Code.
+        // Reset cached Antigravity runtime sessions when switching identities, persist per-session
+        // binding, prune any cross-profile mappings even if the selection matched, then notify T3 Code.
         self.session_ag_account = next_state;
+        self.persist_session_antigravity_account(&session_id);
         if changed && !session_id.is_empty() {
             self.reset_antigravity_runtime_for_switch(&session_id);
+        } else if !session_id.is_empty()
+            && prune_mismatched_antigravity_session_mappings(
+                &self.paths,
+                &session_id,
+                &self.session_ag_account,
+            ) > 0
+        {
+            self.pending_ag_runtime_respawn_sessions
+                .insert(session_id.clone());
+            self.kill_daemon_agy_children();
         }
 
         let config_options = self.build_fallback_config_options();
@@ -3400,6 +3478,7 @@ impl ProxyState {
             let raw_arg = if raw_arg.is_empty() { "list" } else { raw_arg };
             let parts: Vec<String> = raw_arg.split_whitespace().map(str::to_string).collect();
             let before = self.read_active_ag_account();
+            let global_before = read_account_state_file(&self.ag_active_path);
             let (code, stdout, stderr) =
                 execute_switch_ag(&parts, &self.paths, Some(&self.ag_instance_state_path)).await;
             output = if code == 0 {
@@ -3414,36 +3493,45 @@ impl ProxyState {
                 "Failed to run /ag".to_string()
             };
 
-            let global_after = read_account_state_file(&self.ag_active_path)
-                .unwrap_or_else(|| resolve_active_antigravity_account(None, &self.paths));
-            if global_after.has_identity() {
-                self.session_ag_account = global_after.clone();
+            let global_after = read_account_state_file(&self.ag_active_path);
+            let global_changed = match (&global_before, &global_after) {
+                (Some(gb), Some(ga)) => !gb.is_same(ga) || gb.updated_at != ga.updated_at,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if code == 0
+                && global_changed
+                && let Some(ref next_global) = global_after
+                && next_global.has_identity()
+            {
+                self.session_ag_account = next_global.clone();
                 if self.isolated_socket_enabled {
-                    let _ = write_account_state_file(&self.ag_instance_state_path, &global_after);
+                    let _ = write_account_state_file(&self.ag_instance_state_path, next_global);
                 }
-            }
-            if global_after.has_identity() && !before.is_same(&global_after) {
-                self.reset_antigravity_runtime_for_switch(&session_id);
-                self.emit_config_options_update(&session_id);
-                let from_label = if before.has_identity() {
-                    let be = if before.email.is_empty() {
+                self.persist_session_antigravity_account(&session_id);
+                if !before.is_same(next_global) {
+                    self.reset_antigravity_runtime_for_switch(&session_id);
+                    self.emit_config_options_update(&session_id);
+                    let from_label = if before.has_identity() {
+                        let be = if before.email.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", before.email)
+                        };
+                        format!("`{}`{be} → ", before.alias)
+                    } else {
+                        String::new()
+                    };
+                    let ae = if next_global.email.is_empty() {
                         String::new()
                     } else {
-                        format!(" ({})", before.email)
+                        format!(" ({})", next_global.email)
                     };
-                    format!("`{}`{be} → ", before.alias)
-                } else {
-                    String::new()
-                };
-                let ae = if global_after.email.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", global_after.email)
-                };
-                header = format!(
-                    "🔄 **Switched Antigravity:** {from_label}`{}`{ae} · **New Antigravity session**\n\n",
-                    global_after.alias
-                );
+                    header = format!(
+                        "🔄 **Switched Antigravity:** {from_label}`{}`{ae} · **New Antigravity session**\n\n",
+                        next_global.alias
+                    );
+                }
             }
         } else if is_usage {
             // Aggregate Antigravity `limits` (via `switch-ag`) and/or `jcode usage --no-update`
@@ -3961,7 +4049,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 state.token_tracker.clear_session(close_sid);
                             }
 
-                            // 7. Buffer prompt for broken-pipe respawn retry (if armed) and start token timing.
+                            // 7. Buffer prompt for Antigravity respawn / stale session/load recovery and start token timing.
                             if transformed.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
                                 && let Some(id_val) = transformed.get("id")
                                 && !id_val.is_null()
@@ -3973,7 +4061,11 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
-                                if state.pending_ag_runtime_respawn_sessions.contains(&sid) {
+                                if state.pending_ag_runtime_respawn_sessions.contains(&sid)
+                                    || state
+                                        .current_provider_prefix()
+                                        .eq_ignore_ascii_case("antigravity")
+                                {
                                     state.in_flight_prompts.insert(
                                         id_key,
                                         InFlightPrompt {
@@ -4038,23 +4130,44 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 }
                             }
 
-                            // Part 6b: Single transparent retry if Antigravity subprocess pipe broke after account switch.
+                            // Part 6b: Single transparent retry on:
+                            // 1) Antigravity subprocess broken pipe after an explicit account switch, or
+                            // 2) Stale Antigravity ACP `session/load` missing-session (`-32002`) when a
+                            //    persisted `antigravity-acp-sessions/*.json` mapping existed and was pruned
+                            //    (stays on the exact same active account; never switches accounts).
                             // Quota/429/rate-limit errors are never retried or auto-switched; non-auth `-32000`
                             // errors are remapped to `-32603`/`-32602` inside `transform_outbound`.
                             if let Some(ref key) = id_key_opt
                                 && let Some(mut entry) = state.in_flight_prompts.remove(key)
                             {
                                 if let Some(err_obj) = parsed.get("error")
-                                    && state.pending_ag_runtime_respawn_sessions.contains(&entry.session_id)
                                     && !entry.retried_after_switch
-                                    && is_antigravity_broken_pipe_error(err_obj)
                                 {
-                                    state.pending_ag_runtime_respawn_sessions.remove(&entry.session_id);
-                                    entry.retried_after_switch = true;
-                                    if let Ok(retry_line) = serde_json::to_string(&entry.msg) {
-                                        state.in_flight_prompts.insert(key.clone(), entry);
-                                        write_to_child(&mut child_stdin, &retry_line).await;
-                                        continue;
+                                    let retry_broken_pipe = state
+                                        .pending_ag_runtime_respawn_sessions
+                                        .contains(&entry.session_id)
+                                        && is_antigravity_broken_pipe_error(err_obj);
+                                    let retry_stale_session = !retry_broken_pipe
+                                        && is_antigravity_session_not_found_error(err_obj)
+                                        && delete_antigravity_session_mappings(
+                                            &state.paths.jcode_dir,
+                                            &entry.session_id,
+                                        ) > 0;
+                                    if retry_broken_pipe || retry_stale_session {
+                                        state.pending_ag_runtime_respawn_sessions.remove(&entry.session_id);
+                                        if retry_stale_session {
+                                            state.kill_daemon_agy_children();
+                                            state.emit_chat_chunk(
+                                                &entry.session_id,
+                                                "> ℹ️ **Antigravity session reset:** saved session was not found on the active profile · **New Antigravity session**\n\n",
+                                            );
+                                        }
+                                        entry.retried_after_switch = true;
+                                        if let Ok(retry_line) = serde_json::to_string(&entry.msg) {
+                                            state.in_flight_prompts.insert(key.clone(), entry);
+                                            write_to_child(&mut child_stdin, &retry_line).await;
+                                            continue;
+                                        }
                                     }
                                 }
                                 state.pending_ag_runtime_respawn_sessions.remove(&entry.session_id);

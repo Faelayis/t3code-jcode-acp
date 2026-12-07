@@ -4,7 +4,7 @@
 //! `"check agy authentication and configuration"` and ignores generic `"token"` words so context-limit
 //! failures are not misclassified as expired OAuth credentials.
 
-// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs ("Check agy authentication and configuration", "ACP subprocess closed stdout")
+// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs ("Check agy authentication and configuration", "ACP subprocess closed stdout", "Restore Antigravity ACP conversation with session/load")
 // Ref: refs/jcode/crates/jcode-base/src/provider/mod.rs (reasoning effort unsupported messages)
 // Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (auth regex, learnedModelOptions)
 // Ref: refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts (isAcpAuthenticationRequired)
@@ -75,6 +75,11 @@ static LIKELY_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Matches broken stdout/IPC pipe errors emitted when the Antigravity child process exits or respawns.
 static BROKEN_PIPE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)ACP subprocess closed stdout|broken pipe|EPIPE|os error 32|os error 109|os error 232|pipe is being closed|pipe has been ended|stream closed").expect("valid regex")
+});
+/// Matches Antigravity ACP `session/load` missing-session errors (JSON-RPC `-32002`).
+static SESSION_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)session/load[\s\S]*session\s+not\s+found|session\s+not\s+found[\s\S]*-32002")
+        .expect("valid regex")
 });
 /// Captures the leading lowercase alphabetical family prefix (e.g. `"claude"`, `"gemini"`, `"gpt"`) for sorting.
 static FAMILY_RE: LazyLock<Regex> =
@@ -240,6 +245,21 @@ pub fn is_antigravity_broken_pipe_error(err_obj: &serde_json::Value) -> bool {
         None => err_obj.to_string(),
     };
     BROKEN_PIPE_RE.is_match(&msg)
+}
+
+/// Returns `true` if `err_obj` describes a stale Antigravity ACP `session/load` missing-session error (`-32002`).
+///
+/// Used by `proxy` to prune an orphaned `antigravity-acp-sessions/*.json` mapping and perform a single
+/// transparent retry on the same active account without switching accounts.
+pub fn is_antigravity_session_not_found_error(err_obj: &serde_json::Value) -> bool {
+    if err_obj.is_null() {
+        return false;
+    }
+    let msg = match err_obj.as_str() {
+        Some(s) => s.to_string(),
+        None => err_obj.to_string(),
+    };
+    SESSION_NOT_FOUND_RE.is_match(&msg)
 }
 
 /// Converts kebab-case, snake_case, or camelCase identifiers into space-separated Title Case labels.

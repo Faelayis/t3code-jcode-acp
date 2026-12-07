@@ -918,6 +918,263 @@ pub fn write_account_state_file(
     atomic_write_json_pretty(file_path, &payload)
 }
 
+/// Returns the durable per-session Antigravity account state path under `<jcode_dir>/ag-session-accounts/`.
+///
+/// Keyed by `sha256(session_id)` so concurrent ACP proxy instances for different T3 threads never
+/// contend on a shared file and session IDs with special characters remain filesystem-safe.
+pub fn session_antigravity_account_path(jcode_dir: &Path, session_id: &str) -> PathBuf {
+    let digest = sha256_hex(session_id.trim().as_bytes());
+    jcode_dir
+        .join("ag-session-accounts")
+        .join(format!("{digest}.json"))
+}
+
+/// Reads the persisted Antigravity [`ActiveAccountState`] for a J-Code `session_id`, if present.
+pub fn read_session_antigravity_account(
+    jcode_dir: &Path,
+    session_id: &str,
+) -> Option<ActiveAccountState> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    read_account_state_file(&session_antigravity_account_path(jcode_dir, trimmed))
+}
+
+/// Persists the active Antigravity [`ActiveAccountState`] for `session_id` so cold `session/load`
+/// or `session/resume` restores the same account after proxy idle shutdown.
+pub fn write_session_antigravity_account(
+    jcode_dir: &Path,
+    session_id: &str,
+    state: &ActiveAccountState,
+) -> std::io::Result<()> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() || !state.has_identity() {
+        return Ok(());
+    }
+    write_account_state_file(&session_antigravity_account_path(jcode_dir, trimmed), state)
+}
+
+/// Returns `true` if `agy_session_id` is a safe single path segment (no separators or traversal).
+fn is_safe_session_id_segment(agy_session_id: &str) -> bool {
+    !agy_session_id.is_empty()
+        && !agy_session_id.contains('/')
+        && !agy_session_id.contains('\\')
+        && !agy_session_id.contains("..")
+        && agy_session_id != "."
+}
+
+/// Returns `true` if `profile_dir` holds Antigravity ACP conversation artifacts for `agy_session_id`.
+///
+/// Checks `antigravity-acp/conversations/<id>.db`, `antigravity-acp/brain/<id>`, and
+/// `antigravity-acp/annotations/<id>.pbtxt`.
+pub fn antigravity_profile_has_conversation(profile_dir: &Path, agy_session_id: &str) -> bool {
+    let trimmed = agy_session_id.trim();
+    if !is_safe_session_id_segment(trimmed) {
+        return false;
+    }
+    let acp_dir = profile_dir.join("antigravity-acp");
+    acp_dir
+        .join("conversations")
+        .join(format!("{trimmed}.db"))
+        .exists()
+        || acp_dir.join("brain").join(trimmed).exists()
+        || acp_dir
+            .join("annotations")
+            .join(format!("{trimmed}.pbtxt"))
+            .exists()
+}
+
+// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs (SessionMapping)
+/// Finds all J-Code `antigravity-acp-sessions/*.json` mapping files bound to `app_session_id`.
+///
+/// Returns `(mapping_file_path, agy_session_id)` pairs where `scope.appSessionId == app_session_id`.
+pub fn find_antigravity_acp_session_mappings(
+    jcode_dir: &Path,
+    app_session_id: &str,
+) -> Vec<(PathBuf, String)> {
+    let trimmed = app_session_id.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let sessions_dir = jcode_dir.join("antigravity-acp-sessions");
+    let Ok(entries) = fs::read_dir(&sessions_dir) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if !fname.ends_with(".json") {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(entry.path())
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content)
+            && parsed
+                .get("scope")
+                .and_then(|s| s.get("appSessionId"))
+                .and_then(|v| v.as_str())
+                == Some(trimmed)
+        {
+            let agy_sid = parsed
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            matches.push((entry.path(), agy_sid));
+        }
+    }
+    matches
+}
+
+/// Deletes all J-Code `antigravity-acp-sessions/*.json` mapping files bound to `app_session_id`.
+///
+/// Returns the number of mapping files successfully removed.
+pub fn delete_antigravity_session_mappings(jcode_dir: &Path, app_session_id: &str) -> usize {
+    let mut removed = 0;
+    for (path, _) in find_antigravity_acp_session_mappings(jcode_dir, app_session_id) {
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Finds the T3 Code Antigravity account whose profile directory owns `agy_session_id`, if any.
+pub fn find_t3_account_owning_conversation(
+    t3_dir: &Path,
+    agy_session_id: &str,
+) -> Option<ActiveAccountState> {
+    let trimmed = agy_session_id.trim();
+    if !is_safe_session_id_segment(trimmed) {
+        return None;
+    }
+    for acc in discover_t3_antigravity_accounts(t3_dir) {
+        if let Some(dir) = find_t3_profile_dir_by_hash(&acc.hash, t3_dir)
+            && antigravity_profile_has_conversation(&dir, trimmed)
+        {
+            return Some(ActiveAccountState {
+                mode: AccountMode::T3.as_str().to_string(),
+                hash: acc.hash,
+                alias: acc.alias,
+                email: acc.email,
+                updated_at: None,
+            });
+        }
+    }
+    None
+}
+
+/// Resolves a T3 profile directory from an [`ActiveAccountState`] by `hash` first, then `email`.
+fn resolve_t3_profile_dir_for_state(t3_dir: &Path, state: &ActiveAccountState) -> Option<PathBuf> {
+    if state.is_jcode() {
+        return None;
+    }
+    if !state.hash.is_empty()
+        && let Some(dir) = find_t3_profile_dir_by_hash(&state.hash, t3_dir)
+    {
+        return Some(dir);
+    }
+    if !state.email.is_empty()
+        && let Some(by_email) = find_t3_hash_by_email(&state.email, t3_dir)
+        && let Some(dir) = find_t3_profile_dir_by_hash(&by_email, t3_dir)
+    {
+        return Some(dir);
+    }
+    None
+}
+
+/// Resolves the Antigravity account bound to `session_id` for cold `session/load` / `session/resume`.
+///
+/// Lookup order:
+/// 1. Persisted `<jcode_dir>/ag-session-accounts/<sha256(session_id)>.json` (verifying that a T3
+///    profile still exists on disk and refreshing its metadata from discovered profiles).
+/// 2. Legacy fallback: scans `<jcode_dir>/antigravity-acp-sessions/*.json` for `session_id` and
+///    matches the mapped Antigravity conversation ID against T3 profile `antigravity-acp/` stores.
+pub fn resolve_stored_session_antigravity_account(
+    paths: &AppPaths,
+    session_id: &str,
+) -> Option<ActiveAccountState> {
+    if let Some(stored) = read_session_antigravity_account(&paths.jcode_dir, session_id) {
+        if stored.is_jcode() {
+            return Some(stored);
+        }
+        let accounts = discover_t3_antigravity_accounts(&paths.t3_dir);
+        if let Some(matched) = accounts.iter().find(|acc| {
+            (!stored.hash.is_empty() && acc.hash == stored.hash)
+                || (!stored.email.is_empty() && acc.email.eq_ignore_ascii_case(&stored.email))
+        }) {
+            return Some(ActiveAccountState {
+                mode: AccountMode::T3.as_str().to_string(),
+                hash: matched.hash.clone(),
+                alias: matched.alias.clone(),
+                email: matched.email.clone(),
+                updated_at: stored.updated_at,
+            });
+        }
+    }
+
+    for (_, agy_sid) in find_antigravity_acp_session_mappings(&paths.jcode_dir, session_id) {
+        if let Some(owner) = find_t3_account_owning_conversation(&paths.t3_dir, &agy_sid) {
+            return Some(owner);
+        }
+    }
+
+    None
+}
+
+/// Removes `antigravity-acp-sessions/*.json` mappings for `app_session_id` that conflict with `active_account`.
+///
+/// A mapping is treated as mismatched and deleted when:
+/// - `active_account` is native `jcode` mode, yet a T3 Code profile directory owns the mapped
+///   Antigravity conversation ID; or
+/// - `active_account` is a T3 Code profile that does not contain the mapped conversation ID AND
+///   either another T3 Code profile owns it or the active profile already has a `conversations/` store.
+///
+/// Returns the number of stale mapping files deleted.
+pub fn prune_mismatched_antigravity_session_mappings(
+    paths: &AppPaths,
+    app_session_id: &str,
+    active_account: &ActiveAccountState,
+) -> usize {
+    if !active_account.has_identity() {
+        return 0;
+    }
+    let mappings = find_antigravity_acp_session_mappings(&paths.jcode_dir, app_session_id);
+    if mappings.is_empty() {
+        return 0;
+    }
+    let active_profile_dir = resolve_t3_profile_dir_for_state(&paths.t3_dir, active_account);
+    let mut removed = 0;
+
+    for (path, agy_sid) in mappings {
+        if agy_sid.is_empty() {
+            continue;
+        }
+        let mismatched = if active_account.is_jcode() {
+            find_t3_account_owning_conversation(&paths.t3_dir, &agy_sid).is_some()
+        } else if let Some(ref dir) = active_profile_dir {
+            if antigravity_profile_has_conversation(dir, &agy_sid) {
+                false
+            } else {
+                find_t3_account_owning_conversation(&paths.t3_dir, &agy_sid).is_some()
+                    || dir.join("antigravity-acp").join("conversations").is_dir()
+            }
+        } else {
+            false
+        };
+
+        if mismatched && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+
+    removed
+}
+
 /// Resolves a T3 Code Antigravity profile directory by its SHA-256 `instanceId` hash.
 ///
 /// Verifies that `<t3_dir>/userdata/providers/antigravity/<hash>/antigravity-acp/antigravity-oauth-token`

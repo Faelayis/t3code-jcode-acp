@@ -276,6 +276,7 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
         let mut stdout = std::io::stdout().lock();
         let mut line = String::new();
         let mut broken_pipe_sent = false;
+        let mut session_not_found_sent = false;
 
         while let Ok(n) = reader.read_line(&mut line) {
             if n == 0 {
@@ -362,12 +363,19 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
                             })
                         );
                     }
-                    "session/fork" | "session/resume" => {
+                    "session/fork" | "session/resume" | "session/load" => {
+                        let requested_sid = msg
+                            .get("params")
+                            .and_then(|p| p.get("sessionId"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty());
                         let sid = if method == "session/fork" {
                             "sess-fork-1"
                         } else {
-                            "sess-1"
+                            requested_sid.unwrap_or("sess-1")
                         };
+                        let initial_model = std::env::var("MOCK_SESSION_NEW_MODEL")
+                            .unwrap_or_else(|_| "antigravity:gemini-4-neon-medium".to_string());
                         let _ = writeln!(
                             stdout,
                             "{}",
@@ -376,7 +384,14 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
                                 "id": id,
                                 "result": {
                                     "sessionId": sid,
-                                    "configOptions": []
+                                    "configOptions": [{
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "type": "select",
+                                        "currentValue": initial_model,
+                                        "options": []
+                                    }]
                                 }
                             })
                         );
@@ -476,6 +491,22 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "error": { "code": -32000, "message": "ACP subprocess closed stdout (broken pipe)" }
+                                })
+                            );
+                        } else if prompt_txt.contains("TRIGGER_SESSION_NOT_FOUND")
+                            && !session_not_found_sent
+                        {
+                            session_not_found_sent = true;
+                            let _ = writeln!(
+                                stdout,
+                                "{}",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "Restore Antigravity ACP conversation with session/load. Existing context was preserved, no new prompt was sent: ACP session/load failed: Session not found: cb1a89af-7dd5-438f-aeb9-f3e41303687a (code -32002). Check agy authentication and configuration"
+                                    }
                                 })
                             );
                         } else {

@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use t3code_jcode_acp::bridge::elicitation::send_elicitation_request_sync;
 use t3code_jcode_acp::core::paths::sha256_hex;
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -123,8 +124,13 @@ fn acp_proxy_end_to_end_catalog_menus_commands_plan_tokens_and_cleanup() {
         .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
         .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_SOCKET")
+        .env_remove("JCODE_SHARED_DAEMON")
+        .env_remove("T3CODE_JCODE_SHARED_DAEMON")
         .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("T3CODE_JCODE_AG_STATE_PATH")
         .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("T3CODE_JCODE_BRIDGE_STATE_PATH")
         .env_remove("JCODE_AG_PROFILE_HASH")
         .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
         .stdin(Stdio::piped())
@@ -818,8 +824,13 @@ fn acp_proxy_default_model_fallback_uses_highest_ranked_provider() {
         .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
         .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_SOCKET")
+        .env_remove("JCODE_SHARED_DAEMON")
+        .env_remove("T3CODE_JCODE_SHARED_DAEMON")
         .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("T3CODE_JCODE_AG_STATE_PATH")
         .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("T3CODE_JCODE_BRIDGE_STATE_PATH")
         .env_remove("JCODE_AG_PROFILE_HASH")
         .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
         .stdin(Stdio::piped())
@@ -966,6 +977,410 @@ fn acp_proxy_default_model_fallback_uses_highest_ranked_provider() {
 
     let log_str = fs::read_to_string(&log_file).unwrap();
     assert!(log_str.contains("\"openai:gpt-5.6-luna\""));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn antigravity_session_not_found_classifier_and_mapping_helpers() {
+    use t3code_jcode_acp::accounts::discovery::{
+        ActiveAccountState, prune_mismatched_antigravity_session_mappings,
+        read_session_antigravity_account, resolve_stored_session_antigravity_account,
+        write_session_antigravity_account,
+    };
+    use t3code_jcode_acp::acp::labels::{
+        is_antigravity_session_not_found_error, is_likely_auth_error_message,
+    };
+    use t3code_jcode_acp::core::paths::AppPaths;
+
+    let session_not_found_msg = "Restore Antigravity ACP conversation with session/load. Existing context was preserved, no new prompt was sent: ACP session/load failed: Session not found: cb1a89af-7dd5-438f-aeb9-f3e41303687a (code -32002). Check agy authentication and configuration";
+    assert!(is_antigravity_session_not_found_error(&json!({
+        "code": -32000,
+        "message": session_not_found_msg
+    })));
+    assert!(!is_likely_auth_error_message(session_not_found_msg));
+    assert!(!is_antigravity_session_not_found_error(&json!({
+        "code": -32000,
+        "message": "HTTP 429 rate limit exceeded"
+    })));
+    assert!(!is_antigravity_session_not_found_error(&json!({
+        "code": -32000,
+        "message": "Antigravity is not signed in (ACP session/load: authentication required)"
+    })));
+
+    let tmp = make_temp_dir("t3j-ag-session-helpers");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let h1 = sha256_hex(b"antigravity");
+    let h2 = sha256_hex(b"antigravity_2");
+    for (h, email) in [(&h1, "alice@example.com"), (&h2, "bob@example.com")] {
+        let p = t3_dir
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join(h)
+            .join("antigravity-acp");
+        fs::create_dir_all(p.join("conversations")).unwrap();
+        fs::write(
+            p.join("antigravity-oauth-token"),
+            serde_json::to_string(&json!({ "id_token_email": email, "token": {} })).unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        t3_dir.join("userdata").join("settings.json"),
+        serde_json::to_string(&json!({
+            "providerInstances": {
+                "antigravity": { "driver": "antigravity", "displayName": "Gemini Pro (alice)" },
+                "antigravity_2": { "driver": "antigravity", "displayName": "Gemini Pro (bob)" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed legacy conversation .db in bob's profile (`h2`) with J-Code's mapping file.
+    let bob_db = t3_dir
+        .join("userdata")
+        .join("providers")
+        .join("antigravity")
+        .join(&h2)
+        .join("antigravity-acp")
+        .join("conversations")
+        .join("conv-bob-1.db");
+    fs::write(&bob_db, "sqlite-placeholder").unwrap();
+    let mappings_dir = jcode_dir.join("antigravity-acp-sessions");
+    fs::create_dir_all(&mappings_dir).unwrap();
+    let mapping_file = mappings_dir.join("legacy-mapping.json");
+    fs::write(
+        &mapping_file,
+        serde_json::to_string(&json!({
+            "version": 1,
+            "scope": { "appSessionId": "sess-legacy", "cwd": "/tmp", "executable": "/bin/agy-shim" },
+            "sessionId": "conv-bob-1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let paths = AppPaths {
+        home_dir: home.clone(),
+        local_appdata: home.join("AppData").join("Local"),
+        appdata: home.join("AppData").join("Roaming"),
+        t3_dir: t3_dir.clone(),
+        jcode_dir: jcode_dir.clone(),
+        jcode_bin: "jcode".to_string(),
+        agy_bin: "agy".to_string(),
+        agy_shim_path: jcode_dir.join("bin").join("agy-shim"),
+    };
+
+    // Legacy fallback infers bob (`h2`) directly from the conversation `.db` owner.
+    let inferred = resolve_stored_session_antigravity_account(&paths, "sess-legacy")
+        .expect("should infer bob from conversation .db");
+    assert_eq!(inferred.hash, h2);
+    assert_eq!(inferred.email, "bob@example.com");
+
+    // Pruning against bob (`h2`) keeps the matching mapping intact.
+    assert_eq!(
+        prune_mismatched_antigravity_session_mappings(&paths, "sess-legacy", &inferred),
+        0
+    );
+    assert!(mapping_file.exists());
+
+    // Persisting per-session state overrides legacy lookup on subsequent reads.
+    let alice_state = ActiveAccountState {
+        mode: "t3".to_string(),
+        hash: h1.clone(),
+        alias: "alice".to_string(),
+        email: "alice@example.com".to_string(),
+        updated_at: Some(12345),
+    };
+    write_session_antigravity_account(&jcode_dir, "sess-legacy", &alice_state).unwrap();
+    assert_eq!(
+        read_session_antigravity_account(&jcode_dir, "sess-legacy")
+            .unwrap()
+            .hash,
+        h1
+    );
+    assert_eq!(
+        resolve_stored_session_antigravity_account(&paths, "sess-legacy")
+            .unwrap()
+            .hash,
+        h1
+    );
+
+    // Pruning against alice (`h1`) deletes the cross-profile mapping belonging to bob (`h2`).
+    assert_eq!(
+        prune_mismatched_antigravity_session_mappings(&paths, "sess-legacy", &alice_state),
+        1
+    );
+    assert!(!mapping_file.exists());
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn acp_proxy_restores_session_account_on_cold_load_and_recovers_stale_session_not_found() {
+    let tmp = make_temp_dir("t3j-acp-cold-load");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let h1 = sha256_hex(b"antigravity");
+    let h2 = sha256_hex(b"antigravity_2");
+    for (h, email) in [(&h1, "alice@example.com"), (&h2, "bob@example.com")] {
+        let p = t3_dir
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join(h)
+            .join("antigravity-acp");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(
+            p.join("antigravity-oauth-token"),
+            serde_json::to_string(&json!({ "id_token_email": email, "token": {} })).unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        t3_dir.join("userdata").join("settings.json"),
+        serde_json::to_string(&json!({
+            "providerInstances": {
+                "antigravity": { "driver": "antigravity", "displayName": "Gemini Pro (alice)" },
+                "antigravity_2": { "driver": "antigravity", "displayName": "Gemini Pro (bob)" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Create a placeholder `agy-shim` binary so the proxy exercises isolated per-thread state
+    // (leaving global `ag-active.json` untouched on `session/set_config_option(account)`).
+    let shim_dir = jcode_dir.join("bin");
+    fs::create_dir_all(&shim_dir).unwrap();
+    let shim_name = if cfg!(windows) {
+        "agy-shim.exe"
+    } else {
+        "agy-shim"
+    };
+    fs::write(shim_dir.join(shim_name), "shim-placeholder").unwrap();
+
+    // Global ag-active.json points to alice (`h1`).
+    fs::write(
+        jcode_dir.join("ag-active.json"),
+        serde_json::to_string(&json!({
+            "mode": "t3",
+            "hash": h1,
+            "alias": "alice",
+            "email": "alice@example.com"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let spawn_proxy = |log_path: &PathBuf| {
+        Command::new(bin_exe())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("T3CODE_HOME", &t3_dir)
+            .env("T3_HOME", &t3_dir)
+            .env("JCODE_HOME", &jcode_dir)
+            .env("JCODE_BIN", mock_cli_exe())
+            .env("MOCK_CLI_MODE", "jcode")
+            .env("MOCK_LOG_PATH", log_path)
+            .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+            .env_remove("T3_ACP_MCP_ENDPOINT")
+            .env_remove("T3_ACP_MCP_AUTHORIZATION")
+            .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+            .env_remove("JCODE_ANTIGRAVITY_CLI")
+            .env_remove("JCODE_SOCKET")
+            .env_remove("JCODE_SHARED_DAEMON")
+            .env_remove("T3CODE_JCODE_SHARED_DAEMON")
+            .env_remove("JCODE_AG_STATE_PATH")
+            .env_remove("T3CODE_JCODE_AG_STATE_PATH")
+            .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+            .env_remove("T3CODE_JCODE_BRIDGE_STATE_PATH")
+            .env_remove("JCODE_AG_PROFILE_HASH")
+            .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let read_until_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Vec<Value> {
+            let mut msgs = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF waiting for id {target_id}");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                let done = v.get("id").and_then(|x| x.as_i64()) == Some(target_id);
+                msgs.push(v);
+                if done {
+                    break;
+                }
+            }
+            msgs
+        };
+
+    // --- Proxy #1: create `sess-1`, switch account to `bob` (`h2`), then shut down. ---
+    let log1 = tmp.join("proxy1.log");
+    {
+        let mut child = spawn_proxy(&log1);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let _ = read_until_id(&mut reader, 1);
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let _ = read_until_id(&mut reader, 2);
+        let mut cmd_line = String::new();
+        reader.read_line(&mut cmd_line).unwrap();
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": "sess-1", "configId": "account", "value": format!("t3:{h2}") }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let sw_msgs = read_until_id(&mut reader, 3);
+        let sw_opts = sw_msgs.last().unwrap()["result"]["configOptions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            sw_opts.iter().find(|o| o["id"] == "account").unwrap()["currentValue"],
+            format!("t3:{h2}")
+        );
+        let mut upd_line = String::new();
+        reader.read_line(&mut upd_line).unwrap();
+
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+
+    // Seed a stale Antigravity session mapping for `sess-1` to test Layer 3 recovery on `-32002`.
+    let mappings_dir = jcode_dir.join("antigravity-acp-sessions");
+    fs::create_dir_all(&mappings_dir).unwrap();
+    let stale_mapping = mappings_dir.join("stale-session.json");
+    fs::write(
+        &stale_mapping,
+        serde_json::to_string(&json!({
+            "version": 1,
+            "scope": { "appSessionId": "sess-1", "cwd": ws.to_string_lossy(), "executable": "/bin/agy-shim" },
+            "sessionId": "cb1a89af-7dd5-438f-aeb9-f3e41303687a"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // --- Proxy #2: cold resume `sess-1` -> restores `bob` (`h2`), keeps global `ag-active.json` on `alice`,
+    // and transparently recovers from a single stale `session/load` `-32002` error. ---
+    let log2 = tmp.join("proxy2.log");
+    {
+        let mut child = spawn_proxy(&log2);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let _ = read_until_id(&mut reader, 1);
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/load",
+                "params": { "sessionId": "sess-1", "cwd": ws.to_string_lossy(), "mcpServers": [] }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let load_msgs = read_until_id(&mut reader, 2);
+        let load_opts = load_msgs.last().unwrap()["result"]["configOptions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            load_opts.iter().find(|o| o["id"] == "account").unwrap()["currentValue"],
+            format!("t3:{h2}"),
+            "cold session/load should restore bob's per-session account instead of falling back to global alice"
+        );
+
+        // Global ag-active.json must remain on alice (`h1`) so other threads are unaffected.
+        let global_raw: Value =
+            serde_json::from_str(&fs::read_to_string(jcode_dir.join("ag-active.json")).unwrap())
+                .unwrap();
+        assert_eq!(global_raw["hash"], h1);
+
+        // Send a prompt that triggers J-Code's `-32002 Session not found` once: proxy must prune
+        // `stale-session.json`, emit a reset notice, and transparently retry once to completion.
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sess-1",
+                    "prompt": [{ "type": "text", "text": "TRIGGER_SESSION_NOT_FOUND hello" }]
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let prompt_msgs = read_until_id(&mut reader, 3);
+        let final_reply = prompt_msgs.last().unwrap();
+        assert_eq!(final_reply["result"]["stopReason"], "end_turn");
+        assert!(
+            !stale_mapping.exists(),
+            "stale Antigravity session mapping should be deleted during -32002 recovery"
+        );
+        let joined_chunks: String = prompt_msgs
+            .iter()
+            .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(joined_chunks.contains("Antigravity session reset"));
+        assert!(joined_chunks.contains("ECHO:TRIGGER_SESSION_NOT_FOUND hello"));
+
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
 
     let _ = fs::remove_dir_all(tmp);
 }
