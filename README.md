@@ -141,22 +141,22 @@ Running through **`t3code-jcode-acp`** gives [T3 Code](https://t3.codes) the ups
 
 ## Feature Comparison & Compatibility
 
-`t3code-jcode-acp` brings **T3 Code's UI/tools** and **J-Code's multi-provider Rust harness** together in one thread. Click any capability for details in [Feature Compatibility](docs/feature-compatibility.md) or any `[#]` note for explanations in [Compatibility Notes](docs/compatibility-notes.md).
+`t3code-jcode-acp` brings **T3 Code's UI/tools** and **J-Code's multi-provider Rust harness** together in one thread. Click any capability for details in [Feature Compatibility](docs/feature-compatibility.md) or any superscript note for explanations in [Compatibility Notes](docs/compatibility-notes.md).
 
 | Capability | T3 Built-in Drivers | Standalone J-Code | T3 + `t3code-jcode-acp` |
 | --- | :---: | :---: | :---: |
-| [**ACP & Windows Setup**](docs/feature-compatibility.md#t3-code) | ✅ | ⚠️ [\[1\]](docs/compatibility-notes.md#1-acp-and-windows-setup) | ✅ [\[1\]](docs/compatibility-notes.md#1-acp-and-windows-setup) |
-| [**T3 Built-in Tools**](docs/feature-compatibility.md#t3-tools) | ✅ | ❌ | ✅ [\[2\]](docs/compatibility-notes.md#2-t3-tools-and-mcp-timeouts) |
-| [**Preview & Devices**](docs/feature-compatibility.md#preview) | ✅ | ❌ | ✅ [\[2\]](docs/compatibility-notes.md#2-t3-tools-and-mcp-timeouts) |
-| [**MCP Multiplexing**](docs/feature-compatibility.md#mcp) | ✅ | ⚠️ [\[3\]](docs/compatibility-notes.md#3-mcp-multiplexing) | ✅ [\[3\]](docs/compatibility-notes.md#3-mcp-multiplexing) |
-| [**Model & Account Menus**](docs/feature-compatibility.md#ui) | ⚠️ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | — [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | ✅ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) |
-| [**Tasks & Token UI**](docs/feature-compatibility.md#ui) | ⚠️ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | — [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) | ✅ [\[4\]](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits) |
-| [**55+ Providers & Pools**](docs/feature-compatibility.md#ai) | ❌ [\[5\]](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity) | ✅ [\[5\]](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity) | ✅ [\[5\]](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity) |
-| [**Commands & `$skills`**](docs/feature-compatibility.md#ai) | ⚠️ [\[6\]](docs/compatibility-notes.md#6-commands-skills-and-opt-outs) | ✅ [\[6\]](docs/compatibility-notes.md#6-commands-skills-and-opt-outs) | ✅ [\[6\]](docs/compatibility-notes.md#6-commands-skills-and-opt-outs) |
-| [**Subagents & Swarm**](docs/feature-compatibility.md#subagent) | ✅ [\[7\]](docs/compatibility-notes.md#7-subagents-and-swarm) | ✅ [\[7\]](docs/compatibility-notes.md#7-subagents-and-swarm) | ✅ [\[7\]](docs/compatibility-notes.md#7-subagents-and-swarm) |
-| [**Isolated J-Code Daemon**](docs/feature-compatibility.md#j-code) | ❌ | ✅ [\[8\]](docs/compatibility-notes.md#8-isolated-daemon-and-harness) | ✅ [\[8\]](docs/compatibility-notes.md#8-isolated-daemon-and-harness) |
-| [**Thinking Stream**](docs/feature-compatibility.md#ui) | ✅ | ⚠️ [\[9\]](docs/compatibility-notes.md#9-thinking-stream) | ❌ [\[9\]](docs/compatibility-notes.md#9-thinking-stream) |
-| [**Sidebar Quota Panel**](docs/feature-compatibility.md#ui) | ✅ [\[10\]](docs/compatibility-notes.md#10-sidebar-quota-panel) | — | ⚠️ [\[10\]](docs/compatibility-notes.md#10-sidebar-quota-panel) |
+| [**ACP & Windows Setup**](docs/feature-compatibility.md#t3-code) | ✅ | ⚠️<sup>[1](docs/compatibility-notes.md#1-acp-and-windows-setup)</sup> | ✅<sup>[1](docs/compatibility-notes.md#1-acp-and-windows-setup)</sup> |
+| [**T3 Built-in Tools**](docs/feature-compatibility.md#t3-tools) | ✅ | ❌ | ✅<sup>[2](docs/compatibility-notes.md#2-t3-tools-and-mcp-timeouts)</sup> |
+| [**Preview & Devices**](docs/feature-compatibility.md#preview) | ✅ | ❌ | ✅<sup>[2](docs/compatibility-notes.md#2-t3-tools-and-mcp-timeouts)</sup> |
+| [**MCP Multiplexing**](docs/feature-compatibility.md#mcp) | ✅ | ⚠️<sup>[3](docs/compatibility-notes.md#3-mcp-multiplexing)</sup> | ✅<sup>[3](docs/compatibility-notes.md#3-mcp-multiplexing)</sup> |
+| [**Model & Account Menus**](docs/feature-compatibility.md#ui) | ⚠️<sup>[4](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits)</sup> | —<sup>[4](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits)</sup> | ✅<sup>[4](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits)</sup> |
+| [**Tasks & Token UI**](docs/feature-compatibility.md#ui) | ⚠️<sup>[4](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits)</sup> | —<sup>[4](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits)</sup> | ✅<sup>[4](docs/compatibility-notes.md#4-ui-menus-tasks-and-limits)</sup> |
+| [**55+ Providers & Pools**](docs/feature-compatibility.md#ai) | ❌<sup>[5](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity)</sup> | ✅<sup>[5](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity)</sup> | ✅<sup>[5](docs/compatibility-notes.md#5-providers-pools-and-tos-safe-antigravity)</sup> |
+| [**Commands & `$skills`**](docs/feature-compatibility.md#ai) | ⚠️<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> | ✅<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> | ✅<sup>[6](docs/compatibility-notes.md#6-commands-skills-and-opt-outs)</sup> |
+| [**Subagents & Swarm**](docs/feature-compatibility.md#subagent) | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> | ✅<sup>[7](docs/compatibility-notes.md#7-subagents-and-swarm)</sup> |
+| [**Isolated J-Code Daemon**](docs/feature-compatibility.md#j-code) | ❌ | ✅<sup>[8](docs/compatibility-notes.md#8-isolated-daemon-and-harness)</sup> | ✅<sup>[8](docs/compatibility-notes.md#8-isolated-daemon-and-harness)</sup> |
+| [**Thinking Stream**](docs/feature-compatibility.md#ui) | ✅ | ⚠️<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> | ❌<sup>[9](docs/compatibility-notes.md#9-thinking-stream)</sup> |
+| [**Sidebar Quota Panel**](docs/feature-compatibility.md#ui) | ✅<sup>[10](docs/compatibility-notes.md#10-sidebar-quota-panel)</sup> | — | ⚠️<sup>[10](docs/compatibility-notes.md#10-sidebar-quota-panel)</sup> |
 
 ## Documentation
 
