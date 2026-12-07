@@ -1384,3 +1384,222 @@ fn acp_proxy_restores_session_account_on_cold_load_and_recovers_stale_session_no
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_relays_reverse_elicitation_and_handles_cancel() {
+    let tmp = make_temp_dir("t3j-acp-elicitation");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let log_file = tmp.join("jcode-elicit.log");
+    let mut child = Command::new(bin_exe())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env("T3CODE_JCODE_SHARED_DAEMON", "1")
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_SOCKET")
+        .env_remove("JCODE_SHARED_DAEMON")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("T3CODE_JCODE_AG_STATE_PATH")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("T3CODE_JCODE_BRIDGE_STATE_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let read_until_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Vec<Value> {
+            let mut msgs = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF waiting for id {target_id}");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                let done = v.get("id").and_then(|x| x.as_i64()) == Some(target_id);
+                msgs.push(v);
+                if done {
+                    break;
+                }
+            }
+            msgs
+        };
+
+    // 1. Initialize advertising T3 Code's `clientCapabilities.elicitation.form` capability.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": { "elicitation": { "form": {} } }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 1);
+
+    // 2. Create session so `active_session_id` is populated (`sess-1`).
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 2);
+    // Drain trailing available_commands_update notification.
+    let mut cmd_line = String::new();
+    reader.read_line(&mut cmd_line).unwrap();
+
+    // 3. Read BridgeState written by proxy and extract loopback elicitation endpoint + token.
+    let bridge_raw: Value =
+        serde_json::from_str(&fs::read_to_string(jcode_dir.join("t3-mcp-bridge.json")).unwrap())
+            .unwrap();
+    let endpoint = bridge_raw["elicitationEndpoint"]
+        .as_str()
+        .expect("elicitationEndpoint present")
+        .to_string();
+    let token = bridge_raw["elicitationToken"]
+        .as_str()
+        .expect("elicitationToken present")
+        .to_string();
+
+    // 4. Wrong token is rejected immediately without reaching T3 Code.
+    let bad_auth = send_elicitation_request_sync(
+        &endpoint,
+        "wrong-token",
+        json!({ "mode": "form", "message": "Hi", "requestedSchema": { "type": "object", "properties": {} } }),
+        5_000,
+    );
+    assert!(bad_auth.is_err());
+
+    // 5. Valid relay request emits reverse `elicitation/create` to T3 Code and resolves on reply.
+    let ep_clone = endpoint.clone();
+    let tok_clone = token.clone();
+    let relay_handle = std::thread::spawn(move || {
+        send_elicitation_request_sync(
+            &ep_clone,
+            &tok_clone,
+            json!({
+                "mode": "form",
+                "message": "Choose DB",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "Database",
+                            "description": "Which DB?",
+                            "oneOf": [{ "const": "pg", "title": "Postgres" }]
+                        }
+                    },
+                    "required": ["q1"]
+                }
+            }),
+            10_000,
+        )
+    });
+
+    let mut elicit_line = String::new();
+    reader.read_line(&mut elicit_line).unwrap();
+    let elicit_req: Value = serde_json::from_str(elicit_line.trim()).unwrap();
+    assert_eq!(elicit_req["method"], "elicitation/create");
+    assert_eq!(elicit_req["params"]["sessionId"], "sess-1");
+    let elicit_id = elicit_req["id"].clone();
+    assert!(elicit_id.as_str().is_some());
+
+    // Send T3 Code's answer back on stdin -> proxy must intercept and resolve the relay call.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": elicit_id,
+            "result": { "action": "accept", "content": { "q1": "pg" } }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let relay_res = relay_handle.join().unwrap().expect("relay succeeded");
+    assert_eq!(relay_res["action"], "accept");
+    assert_eq!(relay_res["content"]["q1"], "pg");
+
+    // 6. Pending elicitation unblocks with `action: "cancel"` when T3 Code sends `session/cancel`.
+    let ep_clone2 = endpoint.clone();
+    let tok_clone2 = token.clone();
+    let cancel_handle = std::thread::spawn(move || {
+        send_elicitation_request_sync(
+            &ep_clone2,
+            &tok_clone2,
+            json!({
+                "mode": "form",
+                "message": "Waiting",
+                "requestedSchema": { "type": "object", "properties": { "q1": { "type": "string" } } }
+            }),
+            10_000,
+        )
+    });
+
+    let mut elicit_line2 = String::new();
+    reader.read_line(&mut elicit_line2).unwrap();
+    let elicit_req2: Value = serde_json::from_str(elicit_line2.trim()).unwrap();
+    assert_eq!(elicit_req2["method"], "elicitation/create");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": "sess-1" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let cancel_res = cancel_handle.join().unwrap().expect("cancel unblocked");
+    assert_eq!(cancel_res["action"], "cancel");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // Reverse JSON-RPC reply must never leak through to `jcode acp`.
+    let log_str = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !log_str.contains("t3code-jcode-elicit-"),
+        "reverse elicitation response must not be forwarded to jcode acp: {log_str}"
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}

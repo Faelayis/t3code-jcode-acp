@@ -66,6 +66,10 @@ use crate::acp::types::{
     PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_OPTION_CHOICES,
     T3ReasoningSpec,
 };
+use crate::bridge::elicitation::{
+    ElicitationRelayRequest, ElicitationRelayResponse, MAX_ELICITATION_LINE_BYTES,
+    client_supports_form_elicitation, read_bounded_line_async,
+};
 use crate::bridge::mcp_state::{
     ExtraMcpServer, find_header_ignore_case, merge_headers_case_insensitive, parse_acp_mcp_servers,
     read_configured_jcode_mcp_names_for_cwd,
@@ -87,6 +91,7 @@ use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -94,7 +99,9 @@ use std::process::{Child as StdChild, Command as StdCommand, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::oneshot;
 
 /// Matches J-Code `usage --no-update` ASCII progress bars (`█`/`░` runs followed by `<N>%`).
 ///
@@ -328,6 +335,128 @@ fn parse_jcode_oauth_model_target(raw: &str) -> Option<(&'static str, Option<&st
     Some((provider_id, label, rest))
 }
 
+/// Generates a 64-character hex authentication secret for the per-proxy loopback elicitation relay.
+fn generate_elicitation_token() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(unix_millis_now().to_le_bytes());
+    hasher.update(random_hex_8().as_bytes());
+    let addr = (&hasher as *const Sha256) as usize;
+    hasher.update(addr.to_le_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Constant-time byte slice comparison for authenticating loopback elicitation relay tokens.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Incoming interactive prompt request forwarded from the loopback TCP listener to the main
+/// `ProxyState` select loop.
+struct IncomingElicitation {
+    params: Value,
+    reply_tx: oneshot::Sender<ElicitationRelayResponse>,
+}
+
+/// Outstanding reverse `elicitation/create` request awaiting T3 Code's JSON-RPC response on stdin.
+struct PendingElicitation {
+    session_id: String,
+    reply_tx: oneshot::Sender<ElicitationRelayResponse>,
+}
+
+/// Binds a loopback TCP listener (`127.0.0.1:0`) that authenticates `ElicitationRelayRequest`
+/// lines from `mcp-bridge` / `agy-shim` and forwards them into the main ACP proxy loop.
+async fn start_elicitation_relay_listener(
+    token: String,
+    req_tx: tokio::sync::mpsc::UnboundedSender<IncomingElicitation>,
+) -> Option<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let endpoint = listener.local_addr().ok()?.to_string();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let expected_token = token.clone();
+            let tx = req_tx.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let reply = match read_bounded_line_async(read_half, MAX_ELICITATION_LINE_BYTES)
+                    .await
+                {
+                    Ok(line) => {
+                        match serde_json::from_str::<ElicitationRelayRequest>(line.trim()) {
+                            Ok(req) => {
+                                if !constant_time_eq(
+                                    req.token.as_bytes(),
+                                    expected_token.as_bytes(),
+                                ) {
+                                    ElicitationRelayResponse {
+                                        result: None,
+                                        error: Some(json!({
+                                            "code": -32001,
+                                            "message": "Unauthorized elicitation relay token"
+                                        })),
+                                    }
+                                } else {
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    if tx
+                                        .send(IncomingElicitation {
+                                            params: req.params,
+                                            reply_tx,
+                                        })
+                                        .is_err()
+                                    {
+                                        ElicitationRelayResponse {
+                                            result: None,
+                                            error: Some(json!({
+                                                "code": -32603,
+                                                "message": "ACP proxy elicitation loop is closed"
+                                            })),
+                                        }
+                                    } else {
+                                        match reply_rx.await {
+                                            Ok(resp) => resp,
+                                            Err(_) => ElicitationRelayResponse {
+                                                result: Some(json!({ "action": "cancel" })),
+                                                error: None,
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => ElicitationRelayResponse {
+                                result: None,
+                                error: Some(json!({
+                                    "code": -32700,
+                                    "message": format!("Invalid elicitation relay JSON: {err}")
+                                })),
+                            },
+                        }
+                    }
+                    Err(err) => ElicitationRelayResponse {
+                        result: None,
+                        error: Some(json!({
+                            "code": -32603,
+                            "message": err
+                        })),
+                    },
+                };
+                if let Ok(mut serialized) = serde_json::to_string(&reply) {
+                    serialized.push('\n');
+                    let _ = write_half.write_all(serialized.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                }
+            });
+        }
+    });
+    Some((endpoint, handle))
+}
+
 /// Mutable session, catalog, MCP, and retry state maintained for one ACP proxy process lifetime.
 struct ProxyState {
     /// Resolved host filesystem directories and executable paths (`T3CODE_HOME`, `JCODE_HOME`, `jcode`, `agy-shim`).
@@ -401,6 +530,18 @@ struct ProxyState {
     plan_tracker: PlanTracker,
     /// Stateful per-tool inline token estimator, compaction detector, and turn footer formatter.
     token_tracker: TokenTracker,
+    /// Loopback TCP address (`127.0.0.1:<port>`) accepting interactive elicitation relay calls.
+    elicitation_endpoint: Option<String>,
+    /// Per-proxy random authentication token guarding `elicitation_endpoint`.
+    elicitation_token: Option<String>,
+    /// Whether the connected ACP client (T3 Code) advertised `clientCapabilities.elicitation.form`.
+    client_supports_form_elicitation: bool,
+    /// Most recently active T3 Code ACP `sessionId`, used when emitting reverse `elicitation/create`.
+    active_session_id: String,
+    /// Monotonic counter generating unique JSON-RPC IDs for reverse `elicitation/create` requests.
+    next_elicitation_seq: u64,
+    /// Outstanding reverse `elicitation/create` requests keyed by canonical `json_id_key`.
+    pending_elicitations: HashMap<String, PendingElicitation>,
     /// Unbounded channel sender feeding serialized JSON-RPC lines to the stdout writer task.
     out_tx: tokio::sync::mpsc::UnboundedSender<String>,
 }
@@ -511,7 +652,10 @@ impl ProxyState {
             .session_mcp_servers
             .as_ref()
             .is_some_and(|v| !v.is_empty());
-        if endpoint.is_empty() && !has_session_servers {
+        let advertise_elicitation = self.client_supports_form_elicitation
+            && self.elicitation_endpoint.is_some()
+            && self.elicitation_token.is_some();
+        if endpoint.is_empty() && !has_session_servers && !advertise_elicitation {
             return;
         }
         let payload = crate::bridge::mcp_state::BridgeState {
@@ -534,9 +678,120 @@ impl ProxyState {
             },
             session_mcp_servers: self.captured_mcp.session_mcp_servers.clone(),
             jcode_extra_mcp_servers: self.captured_mcp.jcode_extra_mcp_servers.clone(),
+            elicitation_endpoint: if advertise_elicitation {
+                self.elicitation_endpoint.clone()
+            } else {
+                None
+            },
+            elicitation_token: if advertise_elicitation {
+                self.elicitation_token.clone()
+            } else {
+                None
+            },
             updated_at: Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
         };
         let _ = atomic_write_json_pretty(&self.bridge_state_path, &payload);
+    }
+
+    /// Consumes an inbound JSON-RPC response from T3 Code if it matches an outstanding reverse
+    /// `elicitation/create` request emitted by this proxy.
+    fn handle_inbound_response(&mut self, msg: &Value) -> bool {
+        if msg.get("method").is_some() {
+            return false;
+        }
+        let Some(id_key) = msg.get("id").and_then(json_id_key) else {
+            return false;
+        };
+        let Some(pending) = self.pending_elicitations.remove(&id_key) else {
+            return false;
+        };
+        let _ = pending.reply_tx.send(ElicitationRelayResponse {
+            result: msg.get("result").cloned(),
+            error: msg.get("error").cloned(),
+        });
+        true
+    }
+
+    /// Cancels all pending reverse `elicitation/create` requests belonging to `session_id` so
+    /// waiting `mcp-bridge` / `agy-shim` callers unblock immediately on `session/cancel` or `close`.
+    fn cancel_pending_elicitations_for_session(&mut self, session_id: &str) {
+        let matching_keys: Vec<String> = self
+            .pending_elicitations
+            .iter()
+            .filter(|(_, entry)| entry.session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in matching_keys {
+            if let Some(pending) = self.pending_elicitations.remove(&key) {
+                let _ = pending.reply_tx.send(ElicitationRelayResponse {
+                    result: Some(json!({ "action": "cancel" })),
+                    error: None,
+                });
+            }
+        }
+    }
+
+    /// Emits a reverse JSON-RPC `elicitation/create` request to T3 Code on behalf of `mcp-bridge`
+    /// (`ask_question`) or `agy-shim` (`agy acp`), binding it to the active T3 Code `sessionId`.
+    fn dispatch_elicitation_request(&mut self, incoming: IncomingElicitation) {
+        if !self.client_supports_form_elicitation {
+            let _ = incoming.reply_tx.send(ElicitationRelayResponse {
+                result: None,
+                error: Some(json!({
+                    "code": -32601,
+                    "message": "Connected ACP client did not advertise form elicitation support."
+                })),
+            });
+            return;
+        }
+        let session_id = if !self.active_session_id.is_empty() {
+            self.active_session_id.clone()
+        } else if let Some(sid) = self
+            .session_cwd_by_session_id
+            .keys()
+            .find(|s| !s.is_empty())
+        {
+            sid.clone()
+        } else {
+            let _ = incoming.reply_tx.send(ElicitationRelayResponse {
+                result: None,
+                error: Some(json!({
+                    "code": -32001,
+                    "message": "No active T3 Code ACP session available for interactive question."
+                })),
+            });
+            return;
+        };
+        let Some(mut params_obj) = incoming.params.as_object().cloned() else {
+            let _ = incoming.reply_tx.send(ElicitationRelayResponse {
+                result: None,
+                error: Some(json!({
+                    "code": JSONRPC_INVALID_PARAMS,
+                    "message": "elicitation/create params must be a JSON object."
+                })),
+            });
+            return;
+        };
+        params_obj.insert("sessionId".to_string(), Value::String(session_id.clone()));
+
+        self.next_elicitation_seq = self.next_elicitation_seq.wrapping_add(1);
+        let req_id = Value::String(format!("t3code-jcode-elicit-{}", self.next_elicitation_seq));
+        let Some(id_key) = json_id_key(&req_id) else {
+            return;
+        };
+        self.pending_elicitations.insert(
+            id_key,
+            PendingElicitation {
+                session_id,
+                reply_tx: incoming.reply_tx,
+            },
+        );
+        self.emit_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "elicitation/create",
+            "params": Value::Object(params_obj),
+        }));
     }
 
     /// Extracts workspace `cwd`, T3 MCP bridge auth/headers, and session MCP servers from session params.
@@ -1913,7 +2168,24 @@ impl ProxyState {
             return msg;
         };
 
-        // Session lifecycle requests: persist T3 MCP bridge config & `cwd`, then strip `mcpServers`.
+        if method == "initialize" {
+            self.client_supports_form_elicitation =
+                client_supports_form_elicitation(&Value::Object(params.clone()));
+            self.sync_t3_mcp_bridge_state();
+            return msg;
+        }
+
+        if let Some(sid) = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            && method != "session/close"
+        {
+            self.active_session_id = sid.to_string();
+        }
+
+        // Session lifecycle requests: persist T3 MCP bridge config & `cwd`, restore/reconcile
+        // Antigravity account state on `load`/`resume`, then strip `mcpServers`.
         if matches!(
             method,
             "session/new" | "session/load" | "session/resume" | "session/fork"
@@ -2212,6 +2484,7 @@ impl ProxyState {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
+                self.active_session_id = sid.to_string();
                 if let Some(id_key) = msg.get("id").and_then(json_id_key)
                     && let Some(pending_cwd) =
                         self.pending_session_new_cwd_by_req_id.remove(&id_key)
@@ -3922,6 +4195,16 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     .map(str::to_string)
     .collect();
 
+    let (elicitation_tx, mut elicitation_rx) =
+        tokio::sync::mpsc::unbounded_channel::<IncomingElicitation>();
+    let elicitation_token_raw = generate_elicitation_token();
+    let (elicitation_endpoint, elicitation_token, elicitation_listener_task) =
+        match start_elicitation_relay_listener(elicitation_token_raw.clone(), elicitation_tx).await
+        {
+            Some((ep, handle)) => (Some(ep), Some(elicitation_token_raw), Some(handle)),
+            None => (None, None, None),
+        };
+
     let mut state = ProxyState {
         paths,
         jcode_cli_env,
@@ -3955,6 +4238,12 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         pending_ag_runtime_respawn_sessions: HashSet::new(),
         plan_tracker: PlanTracker::new(),
         token_tracker: TokenTracker::new(tokens_config_path),
+        elicitation_endpoint,
+        elicitation_token,
+        client_supports_form_elicitation: false,
+        active_session_id: String::new(),
+        next_elicitation_seq: 0,
+        pending_elicitations: HashMap::new(),
         out_tx,
     };
 
@@ -3988,6 +4277,10 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             continue;
                         }
                         if let Ok(raw_msg) = serde_json::from_str::<Value>(&line) {
+                            // 0. Resolve responses from T3 Code to reverse `elicitation/create` requests.
+                            if state.handle_inbound_response(&raw_msg) {
+                                continue;
+                            }
                             // 1. Expand `$skill` invocations using the session's workspace `cwd`.
                             let session_cwd = raw_msg
                                 .get("params")
@@ -4030,6 +4323,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 state
                                     .in_flight_prompts
                                     .retain(|_, entry| entry.session_id != cancel_sid);
+                                state.cancel_pending_elicitations_for_session(cancel_sid);
                             }
 
                             if transformed.get("method").and_then(|v| v.as_str()) == Some("session/close")
@@ -4045,6 +4339,10 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 state
                                     .pending_ag_runtime_respawn_sessions
                                     .remove(close_sid);
+                                state.cancel_pending_elicitations_for_session(close_sid);
+                                if state.active_session_id == close_sid {
+                                    state.active_session_id.clear();
+                                }
                                 state.plan_tracker.clear_session(close_sid);
                                 state.token_tracker.clear_session(close_sid);
                             }
@@ -4203,6 +4501,11 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                 }
             }
 
+            // Loopback elicitation relay: `mcp-bridge` / `agy-shim` -> proxy -> T3 Code UI.
+            Some(incoming) = elicitation_rx.recv() => {
+                state.dispatch_elicitation_request(incoming);
+            }
+
             // Interrupt signal: terminate `jcode acp` before running guard cleanup below.
             _ = tokio::signal::ctrl_c() => {
                 let _ = child.kill().await;
@@ -4220,6 +4523,9 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         let _ = child.wait().await;
     }
 
+    if let Some(handle) = elicitation_listener_task {
+        handle.abort();
+    }
     drop(state);
     let _ = tokio::time::timeout(Duration::from_millis(200), stdout_writer_task).await;
     if let Ok(mut g) = cleanup_guard.lock() {

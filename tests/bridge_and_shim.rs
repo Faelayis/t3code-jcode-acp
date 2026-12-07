@@ -6,6 +6,15 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use t3code_jcode_acp::bridge::agy_shim::{
+    maybe_extract_agy_elicitation_request,
+    maybe_rewrite_initialize_capabilities_line_for_state_path,
+};
+use t3code_jcode_acp::bridge::elicitation::{
+    ASK_QUESTION_TOOL_NAME, build_ask_question_elicitation_params,
+    client_supports_form_elicitation, format_ask_question_tool_result,
+    normalize_antigravity_elicitation_params,
+};
 use t3code_jcode_acp::core::paths::sha256_hex;
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -1025,4 +1034,333 @@ fn mcp_bridge_parse_error_2025_06_18_sse_cr_202_204_shutdown_and_delete() {
 
 fn t3code_jcode_acp_sha256(s: &str) -> String {
     sha256_hex(s.as_bytes())
+}
+
+#[test]
+fn elicitation_schema_helpers_and_antigravity_normalization() {
+    assert!(client_supports_form_elicitation(&json!({
+        "clientCapabilities": { "elicitation": { "form": {} } }
+    })));
+    assert!(!client_supports_form_elicitation(&json!({
+        "clientCapabilities": { "elicitation": { "url": {} } }
+    })));
+    assert!(!client_supports_form_elicitation(&json!({
+        "clientCapabilities": { "elicitation": { "form": false } }
+    })));
+    assert!(!client_supports_form_elicitation(&json!({})));
+
+    let (params, metas) = build_ask_question_elicitation_params(&json!({
+        "message": "Confirm deployment settings",
+        "questions": [
+            {
+                "id": "env",
+                "header": "Target",
+                "question": "Which environment?",
+                "options": [
+                    { "label": "Staging", "value": "staging", "description": "Safe test env" },
+                    "production"
+                ]
+            },
+            {
+                "header": "Checks",
+                "question": "Which checks should run?",
+                "multi_select": true,
+                "options": ["lint", "test"]
+            },
+            {
+                "header": "Notes",
+                "question": "Any release notes?",
+                "required": false
+            }
+        ]
+    }))
+    .unwrap();
+
+    assert_eq!(params["mode"], "form");
+    assert_eq!(params["message"], "Confirm deployment settings");
+    assert_eq!(params["_meta"]["cognition.ai/allowOther"], true);
+    let props = params["requestedSchema"]["properties"].as_object().unwrap();
+    assert_eq!(props["env"]["type"], "string");
+    assert_eq!(props["env"]["title"], "Target");
+    assert_eq!(props["env"]["description"], "Which environment?");
+    assert_eq!(props["env"]["oneOf"][0]["const"], "staging");
+    assert_eq!(props["env"]["oneOf"][1]["const"], "production");
+    assert_eq!(props["q2"]["type"], "array");
+    assert_eq!(props["q2"]["minItems"], 1);
+    assert_eq!(props["q2"]["items"]["anyOf"][0]["const"], "lint");
+    assert_eq!(props["q3"]["type"], "string");
+    assert!(props["q3"].get("minLength").is_none());
+    let req_ids = params["requestedSchema"]["required"].as_array().unwrap();
+    assert_eq!(req_ids, &vec![json!("env"), json!("q2")]);
+
+    let formatted = format_ask_question_tool_result(
+        &json!({ "action": "accept", "content": { "env": "staging", "q2": ["lint"] } }),
+        &metas,
+    );
+    assert_eq!(formatted["isError"], false);
+    let parsed_text: Value =
+        serde_json::from_str(formatted["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_text["status"], "answered");
+    assert_eq!(parsed_text["answers"]["env"], "staging");
+    assert_eq!(parsed_text["answers"]["q2"], json!(["lint"]));
+
+    let cancelled = format_ask_question_tool_result(&json!({ "action": "cancel" }), &metas);
+    let cancel_text: Value =
+        serde_json::from_str(cancelled["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cancel_text["status"], "cancelled");
+
+    // Empty questions list must fail validation cleanly.
+    assert!(build_ask_question_elicitation_params(&json!({ "questions": [] })).is_err());
+
+    // Antigravity normalization promotes `title` -> `description` and preserves qN/qN_other keys.
+    let agy_raw = json!({
+        "sessionId": "agy-s1",
+        "mode": "form",
+        "message": "The agent has 2 questions.",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "Which deploy target?",
+                    "oneOf": [{ "const": "1", "title": "staging" }]
+                },
+                "q1_other": { "type": "string", "title": "Other" },
+                "q2": {
+                    "type": "string",
+                    "title": "Ship now?",
+                    "oneOf": [{ "const": "1", "title": "yes" }]
+                },
+                "q2_other": { "type": "string", "title": "Other" }
+            }
+        }
+    });
+    let agy_norm = normalize_antigravity_elicitation_params(agy_raw.clone());
+    assert_eq!(
+        agy_norm["requestedSchema"]["properties"]["q1"]["title"],
+        "Question 1"
+    );
+    assert_eq!(
+        agy_norm["requestedSchema"]["properties"]["q1"]["description"],
+        "Which deploy target?"
+    );
+    assert_eq!(
+        agy_norm["requestedSchema"]["properties"]["q2"]["title"],
+        "Question 2"
+    );
+    assert_eq!(
+        agy_norm["requestedSchema"]["properties"]["q2"]["description"],
+        "Ship now?"
+    );
+    assert!(
+        agy_norm["requestedSchema"]["properties"]
+            .get("q1_other")
+            .is_some()
+    );
+
+    // `maybe_extract_agy_elicitation_request` extracts and normalizes `elicitation/create` only.
+    let line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": "e-1",
+        "method": "elicitation/create",
+        "params": agy_raw
+    }))
+    .unwrap();
+    let (id, extracted) = maybe_extract_agy_elicitation_request(&line).expect("extracted");
+    assert_eq!(id, json!("e-1"));
+    assert_eq!(
+        extracted["requestedSchema"]["properties"]["q1"]["description"],
+        "Which deploy target?"
+    );
+    assert!(
+        maybe_extract_agy_elicitation_request(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}"
+        )
+        .is_none()
+    );
+
+    // `maybe_rewrite_initialize_capabilities_line_for_state_path` injects `elicitation.form` when bridge state has relay.
+    let tmp = make_temp_dir("t3j-agy-init-caps");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&jcode_dir).unwrap();
+    let bridge_file = jcode_dir.join("t3-mcp-bridge.json");
+    let init_line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#;
+    // Without bridge state -> unchanged.
+    assert_eq!(
+        maybe_rewrite_initialize_capabilities_line_for_state_path(init_line, &bridge_file),
+        init_line
+    );
+    fs::write(
+        &bridge_file,
+        serde_json::to_string(&json!({
+            "endpoint": "",
+            "elicitationEndpoint": "127.0.0.1:45678",
+            "elicitationToken": "secret-tok"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rewritten: Value = serde_json::from_str(
+        &maybe_rewrite_initialize_capabilities_line_for_state_path(init_line, &bridge_file),
+    )
+    .unwrap();
+    assert_eq!(
+        rewritten["params"]["clientCapabilities"]["elicitation"]["form"],
+        json!({})
+    );
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn mcp_bridge_exposes_and_relays_ask_question_tool() {
+    let tmp = make_temp_dir("t3j-mcp-ask-question");
+    let home = tmp.join("home");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap().to_string();
+    let captured_relay = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cap_clone = Arc::clone(&captured_relay);
+
+    let relay_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = relay_listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                cap_clone.lock().unwrap().push(req);
+                let reply = json!({
+                    "result": {
+                        "action": "accept",
+                        "content": { "db": "postgres" }
+                    }
+                });
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let bridge_state = tmp.join("bridge-state.json");
+    fs::write(
+        &bridge_state,
+        serde_json::to_string(&json!({
+            "endpoint": "",
+            "elicitationEndpoint": relay_addr,
+            "elicitationToken": "test-relay-token"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin_exe())
+        .arg("mcp-bridge")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &bridge_state)
+        .env("JCODE_T3_BRIDGE_STATE_PATH", &bridge_state)
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-06-18\"}}}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+
+        let mut l1 = String::new();
+        reader.read_line(&mut l1).unwrap();
+        let mut l2 = String::new();
+        reader.read_line(&mut l2).unwrap();
+        let list_resp: Value = serde_json::from_str(&l2).unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"].as_str() == Some(ASK_QUESTION_TOOL_NAME)),
+            "expected synthetic ask_question tool in tools/list: {tools:?}"
+        );
+
+        // Invalid call returns isError=true without hitting relay.
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": ASK_QUESTION_TOOL_NAME, "arguments": { "questions": [] } }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l3 = String::new();
+        reader.read_line(&mut l3).unwrap();
+        let err_resp: Value = serde_json::from_str(&l3).unwrap();
+        assert_eq!(err_resp["result"]["isError"], true);
+
+        // Valid call relays over TCP and returns structured answer.
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": ASK_QUESTION_TOOL_NAME,
+                    "arguments": {
+                        "questions": [{
+                            "id": "db",
+                            "header": "Database",
+                            "question": "Pick database?",
+                            "options": ["postgres", "sqlite"]
+                        }]
+                    }
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l4 = String::new();
+        reader.read_line(&mut l4).unwrap();
+        let call_resp: Value = serde_json::from_str(&l4).unwrap();
+        assert_eq!(call_resp["id"], 4);
+        assert_eq!(call_resp["result"]["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(call_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(parsed["status"], "answered");
+        assert_eq!(parsed["answers"]["db"], "postgres");
+    }
+
+    assert!(child.wait().unwrap().success());
+    let _ = relay_thread.join();
+
+    let captured = captured_relay.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0]["token"], "test-relay-token");
+    assert_eq!(captured[0]["params"]["mode"], "form");
+    assert_eq!(
+        captured[0]["params"]["_meta"]["cognition.ai/allowOther"],
+        true
+    );
+
+    let _ = fs::remove_dir_all(tmp);
 }

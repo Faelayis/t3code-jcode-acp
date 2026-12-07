@@ -28,6 +28,10 @@ use crate::accounts::discovery::{
     discover_t3_antigravity_accounts, find_t3_hash_by_email, find_t3_profile_dir_by_hash,
     read_account_state_file,
 };
+use crate::bridge::elicitation::{
+    DEFAULT_ELICITATION_TIMEOUT_MS, normalize_antigravity_elicitation_params,
+    send_elicitation_request_sync,
+};
 use crate::bridge::mcp_state::{
     HeaderEntry, build_t3_headers_map, expand_mcp_env_string, is_mcp_server_enabled,
     is_remote_mcp_type, normalize_key_value_list, read_bridge_state_from_path,
@@ -44,6 +48,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 /// Minimal view of `<jcode_dir>/antigravity_oauth.json` used to match a native OAuth email
 /// against discovered T3 Antigravity profile directories.
@@ -403,6 +408,90 @@ pub fn maybe_rewrite_session_mcp_line(
     serde_json::to_string(&msg).unwrap_or_else(|_| line.to_string())
 }
 
+/// Injects `clientCapabilities.elicitation.form = {}` into an inbound ACP `initialize` request
+/// sent by J-Code to `agy acp` whenever the active `BridgeState` advertises a live T3 Code
+/// elicitation relay endpoint.
+///
+/// J-Code's `jcode-provider-antigravity-runtime` initializes `agy acp` with empty
+/// `clientCapabilities: {}`; injecting `elicitation.form` unlocks Antigravity's native
+/// `ask_question` tool so `agy-shim` can relay its `elicitation/create` requests directly to
+/// T3 Code's UI.
+pub fn maybe_rewrite_initialize_capabilities_line(line: &str, paths: &AppPaths) -> String {
+    let bridge_state_path = resolve_bridge_state_path(&paths.jcode_dir);
+    maybe_rewrite_initialize_capabilities_line_for_state_path(line, &bridge_state_path)
+}
+
+/// Same as [`maybe_rewrite_initialize_capabilities_line`], reading `BridgeState` directly from
+/// `bridge_state_path` without consulting process-wide bridge-state environment variables.
+pub fn maybe_rewrite_initialize_capabilities_line_for_state_path(
+    line: &str,
+    bridge_state_path: &Path,
+) -> String {
+    if !line.contains("\"initialize\"") {
+        return line.to_string();
+    }
+    let Ok(mut msg) = serde_json::from_str::<Value>(line) else {
+        return line.to_string();
+    };
+    if msg.get("method").and_then(|v| v.as_str()) != Some("initialize") {
+        return line.to_string();
+    }
+    let Some(state) = read_bridge_state_from_path(bridge_state_path) else {
+        return line.to_string();
+    };
+    let elicitation_ready = state
+        .elicitation_endpoint
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && state
+            .elicitation_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !elicitation_ready {
+        return line.to_string();
+    }
+    let Some(params_mut) = msg.get_mut("params").and_then(|v| v.as_object_mut()) else {
+        return line.to_string();
+    };
+    let caps_val = params_mut
+        .entry("clientCapabilities".to_string())
+        .or_insert_with(|| json!({}));
+    if !caps_val.is_object() {
+        *caps_val = json!({});
+    }
+    if let Some(caps_obj) = caps_val.as_object_mut() {
+        let elicit_val = caps_obj
+            .entry("elicitation".to_string())
+            .or_insert_with(|| json!({}));
+        if !elicit_val.is_object() {
+            *elicit_val = json!({});
+        }
+        if let Some(elicit_obj) = elicit_val.as_object_mut() {
+            elicit_obj
+                .entry("form".to_string())
+                .or_insert_with(|| json!({}));
+        }
+    }
+    serde_json::to_string(&msg).unwrap_or_else(|_| line.to_string())
+}
+
+/// Extracts and normalizes an outbound `elicitation/create` JSON-RPC request emitted by `agy acp`.
+///
+/// Returns `Some((request_id, normalized_params))` when `line` is a valid `elicitation/create`
+/// request with a non-null `id` and object `params`; returns `None` for all other stdout lines.
+pub fn maybe_extract_agy_elicitation_request(line: &str) -> Option<(Value, Value)> {
+    if !line.contains("\"elicitation/create\"") {
+        return None;
+    }
+    let msg = serde_json::from_str::<Value>(line).ok()?;
+    if msg.get("method").and_then(|v| v.as_str()) != Some("elicitation/create") {
+        return None;
+    }
+    let id = msg.get("id").filter(|v| !v.is_null())?.clone();
+    let params = msg.get("params").filter(|v| v.is_object())?.clone();
+    Some((id, normalize_antigravity_elicitation_params(params)))
+}
+
 /// Returns `true` if `args` contains any flag in `names` as an exact token (`--flag`) or with
 /// an inline value (`--flag=value`).
 fn has_flag(args: &[String], names: &[&str]) -> bool {
@@ -525,23 +614,88 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
 
     if should_proxy_stdin {
-        let mut child_stdin = child.stdin.take();
+        let child_stdin_shared = Arc::new(Mutex::new(child.stdin.take()));
         let child_stdout = child.stdout.take();
+        let child_stdin_for_stdout = Arc::clone(&child_stdin_shared);
+        let paths_for_stdout = paths.clone();
 
-        // Forward `agy acp` stdout verbatim back to J-Code without buffering line-by-line edits.
+        // Forward `agy acp` stdout line-by-line back to J-Code; intercept `elicitation/create`
+        // requests for T3 Code UI relay and mirror events to the sideband tap when enabled.
         let stdout_thread = child_stdout.map(|out| {
             std::thread::spawn(move || {
                 let mut out_reader = BufReader::new(out);
                 let mut stdout = std::io::stdout().lock();
-                let _ = std::io::copy(&mut out_reader, &mut stdout);
-                let _ = stdout.flush();
+                let mut buf = Vec::new();
+                while let Ok(n) = out_reader.read_until(b'\n', &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(line_str) = std::str::from_utf8(&buf) {
+                        let trimmed = line_str.trim_end_matches(['\r', '\n']);
+                        if let Some((req_id, normalized_params)) =
+                            maybe_extract_agy_elicitation_request(trimmed)
+                        {
+                            let bridge_state_path =
+                                resolve_bridge_state_path(&paths_for_stdout.jcode_dir);
+                            if let Some(state) = read_bridge_state_from_path(&bridge_state_path)
+                                && let (Some(endpoint), Some(token)) = (
+                                    state
+                                        .elicitation_endpoint
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string),
+                                    state
+                                        .elicitation_token
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string),
+                                )
+                            {
+                                let stdin_writer = Arc::clone(&child_stdin_for_stdout);
+                                std::thread::spawn(move || {
+                                    let reply_result = match send_elicitation_request_sync(
+                                        &endpoint,
+                                        &token,
+                                        normalized_params,
+                                        DEFAULT_ELICITATION_TIMEOUT_MS,
+                                    ) {
+                                        Ok(res) => res,
+                                        Err(_) => json!({ "action": "cancel" }),
+                                    };
+                                    let rpc_reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": reply_result,
+                                    });
+                                    if let Ok(serialized) = serde_json::to_string(&rpc_reply)
+                                        && let Ok(mut guard) = stdin_writer.lock()
+                                        && let Some(ref mut w) = *guard
+                                    {
+                                        let _ = w.write_all(serialized.as_bytes());
+                                        let _ = w.write_all(b"\n");
+                                        let _ = w.flush();
+                                    }
+                                });
+                                buf.clear();
+                                continue;
+                            }
+                        }
+                    }
+                    if stdout.write_all(&buf).is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                    buf.clear();
+                }
             })
         });
 
-        // Rewrite inbound JSON-RPC lines from J-Code to inject `t3-code` and extra MCP servers
-        // on `session/new`, `session/load`, `session/resume`, and `session/fork`.
+        // Rewrite inbound JSON-RPC lines from J-Code to inject `elicitation.form` capabilities
+        // on `initialize` and `t3-code` / extra MCP servers on `session/new|load|resume|fork`.
         let profile_for_rewrite = active_profile_dir.clone();
         let paths_for_rewrite = paths.clone();
+        let child_stdin_for_stdin = Arc::clone(&child_stdin_shared);
         let stdin_thread = std::thread::spawn(move || {
             let stdin = std::io::stdin();
             let mut reader = BufReader::new(stdin.lock());
@@ -552,24 +706,34 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if !trimmed.trim().is_empty() {
+                    let with_caps =
+                        maybe_rewrite_initialize_capabilities_line(trimmed, &paths_for_rewrite);
                     let rewritten = maybe_rewrite_session_mcp_line(
-                        trimmed,
+                        &with_caps,
                         profile_for_rewrite.as_deref(),
                         &paths_for_rewrite,
                     );
-                    if let Some(ref mut w) = child_stdin {
-                        if w.write_all(rewritten.as_bytes()).is_err()
-                            || w.write_all(b"\n").is_err()
-                            || w.flush().is_err()
-                        {
-                            break;
+                    let write_failed = if let Ok(mut guard) = child_stdin_for_stdin.lock() {
+                        if let Some(ref mut w) = *guard {
+                            w.write_all(rewritten.as_bytes()).is_err()
+                                || w.write_all(b"\n").is_err()
+                                || w.flush().is_err()
+                        } else {
+                            true
                         }
+                    } else {
+                        true
+                    };
+                    if write_failed {
+                        break;
                     }
                 }
                 line.clear();
             }
             // Close child stdin explicitly on parent EOF so `agy acp` can exit cleanly.
-            drop(child_stdin);
+            if let Ok(mut guard) = child_stdin_for_stdin.lock() {
+                drop(guard.take());
+            }
         });
 
         let status = child.wait();

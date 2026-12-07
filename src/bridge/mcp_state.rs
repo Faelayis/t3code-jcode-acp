@@ -302,6 +302,13 @@ pub struct BridgeState {
     /// multiplexed by `mcp-bridge`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jcode_extra_mcp_servers: Option<Vec<ExtraMcpServer>>,
+    /// Localhost TCP address (`127.0.0.1:<port>`) served by the ACP proxy for relaying interactive
+    /// `elicitation/create` UI prompts from `mcp-bridge` (`ask_question`) and `agy-shim` to T3 Code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation_endpoint: Option<String>,
+    /// Per-proxy random shared secret required to authenticate requests to `elicitation_endpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation_token: Option<String>,
     /// Optional RFC 3339 UTC timestamp of when the ACP proxy last wrote this state file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -674,7 +681,15 @@ pub fn read_bridge_state_from_path(state_path: &Path) -> Option<BridgeState> {
                 .session_mcp_servers
                 .as_ref()
                 .is_some_and(|v| !v.is_empty());
-        if has_endpoint || has_extra {
+        let has_elicitation = raw
+            .elicitation_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && raw
+                .elicitation_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_endpoint || has_extra || has_elicitation {
             return Some(BridgeState {
                 endpoint: raw.endpoint.trim().to_string(),
                 ..raw

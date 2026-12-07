@@ -13,6 +13,10 @@ use t3code_jcode_acp::acp::catalog::bound_models_for_t3;
 use t3code_jcode_acp::acp::plan::PlanTracker;
 use t3code_jcode_acp::acp::skills::{build_normalized_available_commands, parse_skill_frontmatter};
 use t3code_jcode_acp::acp::types::{ModelReasoningMeta, ReasoningOptionInfo, T3_ACP_MAX_MODELS};
+use t3code_jcode_acp::bridge::elicitation::{
+    build_ask_question_elicitation_params, client_supports_form_elicitation,
+    normalize_antigravity_elicitation_params,
+};
 use t3code_jcode_acp::bridge::mcp_state::{
     BridgeState, ExtraMcpServer, MCP_PROTOCOL_VERSION_DEFAULT, T3_MCP_GATEWAY_PATH_SEGMENT,
     build_t3_headers_map, expand_mcp_env_string, find_header_ignore_case, is_mcp_server_enabled,
@@ -666,6 +670,67 @@ fn jcode_antigravity_cli_shim_and_version_contract() {
             "expected refs/jcode >= 1.4.0, got {jcode_ver_str}"
         );
     }
+}
+
+#[test]
+fn t3code_elicitation_form_and_antigravity_contract() {
+    if let Some(adapter_ts) =
+        read_ref_optional("refs/t3code/packages/provider-acp/src/server/adapter.ts")
+    {
+        assert!(adapter_ts.contains("handleElicitation"));
+        assert!(adapter_ts.contains("cognition.ai/allowOther"));
+        assert!(adapter_ts.contains("elicitation: { form: {}"));
+    }
+    if let Some(form_ts) =
+        read_ref_optional("refs/t3code/packages/provider-acp/src/server/elicitationForm.ts")
+    {
+        assert!(form_ts.contains("export function parseElicitationForm"));
+        assert!(form_ts.contains("multiChoice"));
+    }
+    if let Some(ag_proto_ts) =
+        read_ref_optional("refs/t3code/apps/server/src/provider/acp/AntigravityProtocol.ts")
+    {
+        assert!(ag_proto_ts.contains("extractAntigravityElicitationForm"));
+    }
+    if let Some(transport_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs")
+    {
+        assert!(transport_rs.contains("clientCapabilities"));
+        assert!(transport_rs.contains("session/request_permission"));
+    }
+
+    assert!(client_supports_form_elicitation(&json!({
+        "clientCapabilities": { "elicitation": { "form": {} } }
+    })));
+    let (params, _) = build_ask_question_elicitation_params(&json!({
+        "questions": [{
+            "header": "Mode",
+            "question": "Pick mode?",
+            "options": ["fast", "thorough"]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(params["mode"], "form");
+    assert_eq!(params["_meta"]["cognition.ai/allowOther"], true);
+
+    let normalized = normalize_antigravity_elicitation_params(json!({
+        "mode": "form",
+        "message": "The agent has 1 question.",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "Proceed?",
+                    "oneOf": [{ "const": "1", "title": "Yes" }]
+                }
+            }
+        }
+    }));
+    assert_eq!(
+        normalized["requestedSchema"]["properties"]["q1"]["description"],
+        "Proceed?"
+    );
 }
 
 #[test]

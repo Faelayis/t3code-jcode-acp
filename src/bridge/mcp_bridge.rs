@@ -20,6 +20,10 @@
 // Ref: refs/t3code/packages/shared/src/mcpResponsePayloads.ts (SSE delimiter regex, HTTP 202/204 handling)
 // Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (McpClient::shutdown notification, numeric id preservation)
 
+use crate::bridge::elicitation::{
+    ASK_QUESTION_TOOL_NAME, ask_question_tool_definition, build_ask_question_elicitation_params,
+    format_ask_question_tool_result, send_elicitation_request_async,
+};
 use crate::bridge::mcp_state::{
     BridgeState, ExtraMcpServer, MCP_PROTOCOL_VERSION_DEFAULT, build_t3_headers_map,
     read_bridge_state_from_path, resolve_bridge_state_path,
@@ -867,6 +871,26 @@ impl BridgeRuntime {
             .get("params")
             .and_then(|p| p.get("cursor"))
             .is_some_and(|c| c.is_string());
+
+        // Inject synthetic `ask_question` tool when the ACP proxy advertised a live T3 Code
+        // `elicitation/create` relay endpoint, unless T3 Code already provides one natively.
+        let elicitation_ready = state
+            .elicitation_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && state
+                .elicitation_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !has_cursor
+            && elicitation_ready
+            && !primary_tools
+                .iter()
+                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(ASK_QUESTION_TOOL_NAME))
+        {
+            primary_tools.push(ask_question_tool_definition());
+        }
+
         if extra_clients.is_empty() || has_cursor {
             if let Some(obj) = primary_result.as_object_mut() {
                 obj.insert("tools".to_string(), Value::Array(primary_tools));
@@ -1089,6 +1113,62 @@ impl BridgeRuntime {
                     .and_then(|p| p.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if requested_name == ASK_QUESTION_TOOL_NAME
+                    && let (Some(elicit_endpoint), Some(elicit_token)) = (
+                        state
+                            .elicitation_endpoint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        state
+                            .elicitation_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    )
+                {
+                    let args = msg
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let (elicit_params, field_metas) =
+                        match build_ask_question_elicitation_params(&args) {
+                            Ok(v) => v,
+                            Err(validation_err) => {
+                                self.writer.write_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.clone().unwrap_or(Value::Null),
+                                    "result": {
+                                        "content": [
+                                            { "type": "text", "text": validation_err }
+                                        ],
+                                        "isError": true
+                                    }
+                                }));
+                                return Ok(());
+                            }
+                        };
+                    let timeout_ms = if self.call_timeout_ms == 0 {
+                        86_400_000
+                    } else {
+                        self.call_timeout_ms
+                    };
+                    let acp_result = send_elicitation_request_async(
+                        elicit_endpoint,
+                        elicit_token,
+                        elicit_params,
+                        timeout_ms,
+                    )
+                    .await?;
+                    let formatted = format_ask_question_tool_result(&acp_result, &field_metas);
+                    self.writer.write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id.clone().unwrap_or(Value::Null),
+                        "result": formatted
+                    }));
+                    return Ok(());
+                }
                 let route_empty = self
                     .tool_route_map
                     .lock()
