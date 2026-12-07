@@ -2,8 +2,7 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
-## [0.1.1] - 2026-12-07
-
+## [v0.1.1] - 2026-12-07
 
 ### Features
 
@@ -12,19 +11,17 @@ All notable changes to `t3code-jcode-acp` are documented in this file.
 - [`8d3ca32`](https://github.com/Faelayis/t3code-jcode-acp/commit/8d3ca327be84bb75bbf7ee3caacc694c9d40b882) Add release dispatch workflow, GitHub Packages, changelog, and harness benchmark (@Faelayis)
 - [`9e42465`](https://github.com/Faelayis/t3code-jcode-acp/commit/9e42465ee7444f62a9eee4e9e776d4914204b30e) Add npm publish config and curl/irm install scripts (@Faelayis)
 
-
 ### Changed
 
 - [`924c96e`](https://github.com/Faelayis/t3code-jcode-acp/commit/924c96e6e2a4eb2220a6a107337a0ffc374c5281) Clean up repository root layout (@Faelayis)
 
+**Full Changelog**: [`v0.1.0...v0.1.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.1.0...v0.1.1)
 
-**Compare**: [`v0.1.0...v0.1.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.1.0...v0.1.1)
+## [v0.1.0] - 2026-12-07
 
-## [0.1.0] - 2026-12-07
+### Features
 
-### Added
-
-- Native Rust multi-call binary (`t3code-jcode-acp`) replacing the TypeScript/Bun wrapper with zero runtime dependencies.
-- Unified multi-provider ACP model catalog, per-model `Provider` and `Account` menus, `$skill` rewrite, `plan_update`, and token tracking.
-- Streamable HTTP/SSE + stdio MCP multiplexer (`mcp-bridge`) and isolated `agy-shim` profile wrapper.
-- Cross-platform binary releases via `cargo-dist` (`x86_64-pc-windows-msvc`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`) plus `install.sh` and `install.ps1` one-liners.
+- [`9f8ed92`](https://github.com/Faelayis/t3code-jcode-acp/commit/9f8ed92cf5182cdb716b215b21dca372d1195a8a) Native Rust multi-call binary (`t3code-jcode-acp`) replacing the TypeScript/Bun wrapper with zero runtime dependencies (@Faelayis)
+- [`9f8ed92`](https://github.com/Faelayis/t3code-jcode-acp/commit/9f8ed92cf5182cdb716b215b21dca372d1195a8a) Unified multi-provider ACP model catalog, per-model `Provider` and `Account` menus, `$skill` rewrite, `plan_update`, and token tracking (@Faelayis)
+- [`9f8ed92`](https://github.com/Faelayis/t3code-jcode-acp/commit/9f8ed92cf5182cdb716b215b21dca372d1195a8a) Streamable HTTP/SSE + stdio MCP multiplexer (`mcp-bridge`) and isolated `agy-shim` profile wrapper (@Faelayis)
+- [`9f8ed92`](https://github.com/Faelayis/t3code-jcode-acp/commit/9f8ed92cf5182cdb716b215b21dca372d1195a8a) Cross-platform binary releases via `cargo-dist` (`x86_64-pc-windows-msvc`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`) with shell and PowerShell installers (@Faelayis)
