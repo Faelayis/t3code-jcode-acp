@@ -2,6 +2,27 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.3.0] - 2026-12-07
+
+### Features
+
+- [`6d26918`](https://github.com/Faelayis/t3code-jcode-acp/commit/6d2691831ff66060882cea10749cc1d866c6938b) Add interactive T3 Code elicitation relay and ask_question tool (@Faelayis)
+
+### Documentation
+
+- [`802c3f3`](https://github.com/Faelayis/t3code-jcode-acp/commit/802c3f3533db2ce71b704ff71f67b8d512ef7391) Update README and compatibility docs for sideband streaming and elicitation (@Faelayis)
+- [`44088c3`](https://github.com/Faelayis/t3code-jcode-acp/commit/44088c37c995ee56e291906bab9657ca47236c36) Add feature compatibility guide and update README (@Faelayis)
+
+### Maintenance
+
+- [`c3b2443`](https://github.com/Faelayis/t3code-jcode-acp/commit/c3b24434a5d2272382b7a8d97d91851c82e5c4b8) Map J-Code swarm status and plan events to isolated ACP plan slots (@Faelayis)
+- [`b5146a1`](https://github.com/Faelayis/t3code-jcode-acp/commit/b5146a12ac3a09e8b102507374bff020122c43dd) Enable extended J-Code ACP profile and KV cache telemetry (@Faelayis)
+- [`0987db6`](https://github.com/Faelayis/t3code-jcode-acp/commit/0987db6ac2ec8da829d78f3a5f4a23c567262853) Stream Antigravity sideband updates and turn token footers (@Faelayis)
+- [`76df5be`](https://github.com/Faelayis/t3code-jcode-acp/commit/76df5be52a04e6cdef4af37863fdcd3bb3af9159) Persist per-session Antigravity accounts and recover stale session loads (@Faelayis)
+- [`08edc3b`](https://github.com/Faelayis/t3code-jcode-acp/commit/08edc3b0451dc2e44cb4661e7cc267be546d41fd) Use superscript links for README compatibility notes (@Faelayis)
+- [`a638ee4`](https://github.com/Faelayis/t3code-jcode-acp/commit/a638ee4fcf10f95f4c19c0deec5716ea6a8b6855) Move README compatibility notes to docs and tighten table (@Faelayis)
+
+**Full Changelog**: [`v0.2.1...v0.3.0`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.2.1...v0.3.0)
 ## [v0.2.1] - 2026-12-07
 
 ### Documentation
