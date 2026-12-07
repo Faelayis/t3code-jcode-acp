@@ -77,22 +77,33 @@ jobs:
           fetch-depth: 0
           submodules: recursive
       - uses: oven-sh/setup-bun@v2
+      - uses: taiki-e/install-action@git-cliff
       - id: bump
         shell: bash
         run: |
           set -euo pipefail
-          bun scripts/bump-release.ts --bump "${{ inputs.version_type }}" --repo "${{ github.repository }}"
+          bun scripts/bump-release.ts --bump "${{ inputs.version_type }}"
+      - name: Generate changelog
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git-cliff --config cliff.toml --unreleased --tag "${{ steps.bump.outputs.tag }}" --prepend CHANGELOG.md
       - name: Preview dry-run plan
         if: ${{ inputs.dry_run == true }}
         shell: bash
         run: |
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+          ~/.cargo/bin/dist plan --tag="${{ steps.bump.outputs.tag }}" --output-format=json --allow-dirty > /tmp/dry-run-plan.json
           {
             echo "## Dry Run: \`${{ steps.bump.outputs.tag }}\`"
             echo '```diff'
             git diff Cargo.toml CHANGELOG.md
             echo '```'
+            echo "### Rendered GitHub Release Body"
+            jq -r '.announcement_github_body // ""' /tmp/dry-run-plan.json
             echo '```text'
             ~/.cargo/bin/dist plan --tag="${{ steps.bump.outputs.tag }}" --allow-dirty
             echo '```'
