@@ -22,7 +22,8 @@ use t3code_jcode_acp::acp::skills::{
 };
 use t3code_jcode_acp::acp::tokens::TokenTracker;
 use t3code_jcode_acp::acp::types::{
-    CatalogCachePayload, JcodeModelRoute, ProviderRoute, T3_ACP_MAX_MODELS, UnifiedModelEntry,
+    CatalogCachePayload, JcodeModelRoute, ModelCatalog, ProviderRoute, T3_ACP_MAX_MODELS,
+    UnifiedModelEntry,
 };
 use t3code_jcode_acp::core::config::{
     AcpConfig, CatalogFingerprintParams, compute_catalog_fingerprint, read_acp_config,
@@ -1080,6 +1081,101 @@ fn read_acp_config_ignores_legacy_account_source_field() {
     let cfg = read_acp_config(&jcode_dir);
     assert_eq!(cfg.disabled_providers, vec!["zai".to_string()]);
     assert!(!cfg.models_dev_sync);
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn catalog_default_entry_prefers_highest_ranked_provider_over_alphabetical_first() {
+    let tmp = make_temp_dir("t3j-cat-default-entry");
+    let mut paths = AppPaths::from_env();
+    paths.t3_dir = tmp.join("t3");
+    paths.jcode_dir = tmp.join("jcode");
+    paths.appdata = tmp.join("appdata");
+    paths.local_appdata = tmp.join("localappdata");
+    fs::create_dir_all(&paths.t3_dir).unwrap();
+    fs::create_dir_all(&paths.jcode_dir).unwrap();
+
+    let write_cache = |paths: &AppPaths, cache_path: &PathBuf| {
+        let fp = compute_catalog_fingerprint(&CatalogFingerprintParams {
+            jcode_bin: std::path::Path::new(&paths.jcode_bin),
+            jcode_dir: &paths.jcode_dir,
+            t3_dir: &paths.t3_dir,
+            models_dev_cache_path: &get_models_dev_cache_path(&paths.jcode_dir),
+        });
+        let payload = CatalogCachePayload {
+            fingerprint: fp,
+            cached_at: unix_millis_now(),
+            providers: vec![],
+            routes: vec![
+                JcodeModelRoute {
+                    provider: Some("openrouter".to_string()),
+                    model: Some("beam-contributor".to_string()),
+                    method: None,
+                    available: Some(true),
+                },
+                JcodeModelRoute {
+                    provider: Some("claude".to_string()),
+                    model: Some("claude-haiku-4.5".to_string()),
+                    method: None,
+                    available: Some(true),
+                },
+                JcodeModelRoute {
+                    provider: Some("antigravity".to_string()),
+                    model: Some("gemini-4-neon".to_string()),
+                    method: None,
+                    available: Some(true),
+                },
+                JcodeModelRoute {
+                    provider: Some("antigravity".to_string()),
+                    model: Some("claude-sonnet-4.6".to_string()),
+                    method: None,
+                    available: Some(true),
+                },
+                JcodeModelRoute {
+                    provider: Some("openai".to_string()),
+                    model: Some("gpt-5.6-luna".to_string()),
+                    method: None,
+                    available: Some(true),
+                },
+            ],
+        };
+        fs::write(cache_path, serde_json::to_string(&payload).unwrap()).unwrap();
+    };
+
+    let cache_path = paths.jcode_dir.join("cat-cache.json");
+    write_cache(&paths, &cache_path);
+
+    let bundle = load_catalog(&paths, false, &[], &cache_path, 300_000);
+    assert_eq!(bundle.catalog.exposed_list[0].id, "beam-contributor");
+    assert_eq!(
+        bundle.catalog.default_model_id.as_deref(),
+        Some("claude-sonnet-4.6")
+    );
+    let default_entry = bundle
+        .catalog
+        .default_entry()
+        .expect("missing default entry");
+    assert_eq!(default_entry.id, "claude-sonnet-4.6");
+    assert_eq!(default_entry.primary_provider, "antigravity");
+
+    fs::write(
+        paths.jcode_dir.join("acp-config.json"),
+        serde_json::to_string(&json!({ "providerOrder": ["openai", "antigravity"] })).unwrap(),
+    )
+    .unwrap();
+    write_cache(&paths, &cache_path);
+
+    let reordered = load_catalog(&paths, false, &[], &cache_path, 300_000);
+    assert_eq!(reordered.catalog.exposed_list[0].id, "beam-contributor");
+    let reordered_default = reordered
+        .catalog
+        .default_entry()
+        .expect("missing reordered default entry");
+    assert_eq!(reordered_default.id, "gpt-5.6-luna");
+    assert_eq!(reordered_default.primary_provider, "openai");
+
+    assert!(ModelCatalog::default().default_entry().is_none());
 
     let _ = fs::remove_dir_all(tmp);
 }

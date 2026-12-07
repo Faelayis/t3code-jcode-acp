@@ -446,6 +446,18 @@ pub fn load_catalog(
         compare_model_names(&a.name, &b.name).then_with(|| natural_cmp(&a.id, &b.id))
     });
 
+    // Pick the first model belonging to the highest-ranked configured provider so `"default"`
+    // fallback does not land on an unrelated alphabetically-first model (e.g. `Beam Contributor`).
+    let default_model_id = ordered_provider_ids
+        .iter()
+        .find_map(|provider_id| {
+            exposed_list
+                .iter()
+                .find(|entry| entry.primary_provider == *provider_id)
+                .map(|entry| entry.id.clone())
+        })
+        .or_else(|| exposed_list.first().map(|entry| entry.id.clone()));
+
     // Build reverse-lookup indexes covering exact/lowercase exposed IDs, raw slugs, and bare slugs.
     let mut model_by_id = HashMap::new();
     let mut route_by_provider_and_raw = HashMap::new();
@@ -519,6 +531,7 @@ pub fn load_catalog(
     LoadedCatalogBundle {
         catalog: ModelCatalog {
             exposed_list,
+            default_model_id,
             model_by_id,
             route_by_provider_and_raw,
             raw_bare_to_exposed,

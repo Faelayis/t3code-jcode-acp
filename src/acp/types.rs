@@ -62,7 +62,7 @@ pub struct UnifiedModelEntry {
     pub id: String,
     /// Human-readable display name resolved via `models.dev`, T3 caches, and J-Code caches.
     pub name: String,
-    /// Provider ID of the highest-ranked route in `providers` for catalog sorting and default selection.
+    /// Provider ID of the highest-ranked route in `providers` for default selection and fallback resolution.
     pub primary_provider: String,
     /// Ordered list of backend `ProviderRoute`s capable of serving this model.
     pub providers: Vec<ProviderRoute>,
@@ -84,8 +84,12 @@ pub struct RouteMatchHit {
 /// Aggregated multi-provider catalog indexed by exposed slug, provider prefix, and raw model key.
 #[derive(Debug, Clone, Default)]
 pub struct ModelCatalog {
-    /// Deduplicated model entries ordered by configured provider rank then `compare_model_names`.
+    /// Deduplicated model entries ordered globally by display name (`compare_model_names`) then natural ID.
     pub exposed_list: Vec<UnifiedModelEntry>,
+    /// Exposed `UnifiedModelEntry::id` of the first model owned by the highest-ranked provider
+    /// in configured provider order, used as the fallback for `"default"` and initial/reconciled
+    /// session state.
+    pub default_model_id: Option<String>,
     /// Lookup index keyed by `entry.id`, lowercase `entry.id`, and `entry.entry_key`.
     pub model_by_id: HashMap<String, UnifiedModelEntry>,
     /// Lookup index keyed by `"<provider>:<id_or_raw>"` and `"<provider>/<id_or_raw>"` (exact and lowercase).
@@ -98,6 +102,17 @@ pub struct ModelCatalog {
     pub models_by_provider: HashMap<String, (String, usize)>,
     /// Unfiltered provider IDs with at least one available, non-excluded route prior to `acp-config.json` filtering.
     pub all_discovered_providers: Vec<String>,
+}
+
+impl ModelCatalog {
+    /// Returns the fallback default model entry: the first model of the highest-ranked provider
+    /// (`default_model_id`), falling back to `exposed_list.first()` if unset or missing.
+    pub fn default_entry(&self) -> Option<&UnifiedModelEntry> {
+        self.default_model_id
+            .as_deref()
+            .and_then(|id| self.model_by_id.get(id))
+            .or_else(|| self.exposed_list.first())
+    }
 }
 
 /// Single route record parsed from `jcode model list --json --no-update`.

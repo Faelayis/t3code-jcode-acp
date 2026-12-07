@@ -959,9 +959,9 @@ impl ProxyState {
         let mut entry = None;
         let mut forced_provider = explicit_provider_id.map(|s| s.trim().to_ascii_lowercase());
 
-        // 1. `"default"` resolves to the highest-ranked model in the catalog.
-        if requested_value == "default" && !catalog.exposed_list.is_empty() {
-            entry = Some(catalog.exposed_list[0].clone());
+        // 1. `"default"` resolves to the first model of the highest-ranked provider in the catalog.
+        if requested_value == "default" {
+            entry = catalog.default_entry().cloned();
         }
 
         // 2. Exact or lowercase `<provider>:<raw>` / `<provider>/<raw>` route index lookup.
@@ -1203,11 +1203,12 @@ impl ProxyState {
         let catalog = &self.bundle.catalog;
         let registry = &self.bundle.provider_registry;
 
-        if raw == "default" && !catalog.exposed_list.is_empty() {
-            let entry = catalog
+        if raw == "default"
+            && let Some(entry) = catalog
                 .model_by_id
                 .get(&fallback_exposed)
-                .unwrap_or(&catalog.exposed_list[0]);
+                .or_else(|| catalog.default_entry())
+        {
             let preferred = self.selected_provider_by_model.get(&entry.id);
             let provider_id = preferred
                 .filter(|pm| entry.providers.iter().any(|p| p.provider_id == **pm))
@@ -2392,7 +2393,7 @@ impl ProxyState {
 
     /// Reconciles active model/provider state with the current catalog and builds a `configOptions` snapshot.
     ///
-    /// Falls back to the first model in `exposed_list` if the previous model disappeared after a
+    /// Falls back to the catalog's default model (first model of the highest-ranked provider) if the previous model disappeared after a
     /// `/provider` or `/clear` catalog reload, refreshes bounded `model` choices, and updates
     /// `last_rewritten_config_options`.
     fn build_config_options_snapshot(&mut self) -> Vec<Value> {
@@ -2423,10 +2424,10 @@ impl ProxyState {
                     .insert(ent.id.clone(), ent.primary_provider.clone());
             }
             ent.id.clone()
-        } else if let Some(first) = self.bundle.catalog.exposed_list.first() {
-            self.current_provider_prefix = first.primary_provider.clone();
-            self.last_requested_exposed_id = Some(first.id.clone());
-            first.id.clone()
+        } else if let Some(default_entry) = self.bundle.catalog.default_entry() {
+            self.current_provider_prefix = default_entry.primary_provider.clone();
+            self.last_requested_exposed_id = Some(default_entry.id.clone());
+            default_entry.id.clone()
         } else {
             prev_model
         };
@@ -3642,16 +3643,11 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         &model_catalog_cache_path,
         catalog_cache_ttl_ms,
     );
-    let current_exposed_model_id = bundle
-        .catalog
-        .exposed_list
-        .first()
+    let default_entry = bundle.catalog.default_entry();
+    let current_exposed_model_id = default_entry
         .map(|e| e.id.clone())
         .unwrap_or_else(|| "default".to_string());
-    let current_provider_prefix = bundle
-        .catalog
-        .exposed_list
-        .first()
+    let current_provider_prefix = default_entry
         .map(|e| e.primary_provider.clone())
         .unwrap_or_else(|| "antigravity".to_string());
 

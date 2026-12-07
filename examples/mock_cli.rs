@@ -304,6 +304,8 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
                         );
                     }
                     "session/new" => {
+                        let initial_model = std::env::var("MOCK_SESSION_NEW_MODEL")
+                            .unwrap_or_else(|_| "antigravity:gemini-4-neon-medium".to_string());
                         let _ = writeln!(
                             stdout,
                             "{}",
@@ -318,7 +320,7 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
                                             "name": "Model",
                                             "category": "model",
                                             "type": "select",
-                                            "currentValue": "antigravity:gemini-4-neon-medium",
+                                            "currentValue": initial_model,
                                             "options": []
                                         },
                                         {
@@ -335,7 +337,7 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
                                         }
                                     ],
                                     "models": {
-                                        "currentModelId": "antigravity:gemini-4-neon-medium",
+                                        "currentModelId": initial_model,
                                         "availableModels": []
                                     }
                                 }

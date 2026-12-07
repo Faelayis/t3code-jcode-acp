@@ -715,3 +715,190 @@ fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_default_model_fallback_uses_highest_ranked_provider() {
+    let tmp = make_temp_dir("t3j-acp-default-model");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    fs::write(
+        jcode_dir.join("acp-config.json"),
+        serde_json::to_string(&json!({ "providerOrder": ["openai", "antigravity"] })).unwrap(),
+    )
+    .unwrap();
+
+    let log_file = tmp.join("jcode-default-model.log");
+    let mut child = Command::new(bin_exe())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_SESSION_NEW_MODEL", "default")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_AG_PROFILE_HASH")
+        .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let read_until_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Vec<Value> {
+            let mut msgs = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF waiting for id {target_id}");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                let done = v.get("id").and_then(|x| x.as_i64()) == Some(target_id);
+                msgs.push(v);
+                if done {
+                    break;
+                }
+            }
+            msgs
+        };
+
+    // 1. initialize + session/new -> verify initial `"default"` resolves to `gpt-5.6-luna` (openai),
+    // not `claude-opus-4.6` (`exposed_list[0]`).
+    writeln!(
+        stdin,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 1);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let new_msgs = read_until_id(&mut reader, 2);
+    let new_res = &new_msgs.last().unwrap()["result"];
+    assert_eq!(
+        new_res["models"]["availableModels"][0]["modelId"],
+        "claude-opus-4.6"
+    );
+    assert_eq!(new_res["models"]["currentModelId"], "gpt-5.6-luna");
+    let new_opts = new_res["configOptions"].as_array().unwrap();
+    assert_eq!(
+        new_opts.iter().find(|o| o["id"] == "model").unwrap()["currentValue"],
+        "gpt-5.6-luna"
+    );
+    assert_eq!(
+        new_opts.iter().find(|o| o["id"] == "provider").unwrap()["currentValue"],
+        "openai"
+    );
+    // Drain trailing available_commands_update emitted on session/new.
+    let mut cmd_line = String::new();
+    reader.read_line(&mut cmd_line).unwrap();
+
+    // 2. Explicit `session/set_config_option(model, "default")` resolves to `gpt-5.6-luna` (`openai:gpt-5.6-luna`).
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "model", "value": "default" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let def_msgs = read_until_id(&mut reader, 3);
+    let def_opts = def_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        def_opts.iter().find(|o| o["id"] == "model").unwrap()["currentValue"],
+        "gpt-5.6-luna"
+    );
+
+    // 3. `/provider disable openai` reconciles disappeared `gpt-5.6-luna` to `claude-sonnet-4.6`
+    // (first model of next-highest provider `antigravity`), NOT `claude-opus-4.6`.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-1", "prompt": [{ "type": "text", "text": "/provider disable openai" }] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let dis_msgs = read_until_id(&mut reader, 4);
+    let cfg_upd = dis_msgs
+        .iter()
+        .find(|m| {
+            m.get("params")
+                .and_then(|p| p.get("update"))
+                .and_then(|u| u.get("sessionUpdate"))
+                == Some(&json!("config_option_update"))
+        })
+        .expect("missing config_option_update on /provider disable openai");
+    let upd_opts = cfg_upd["params"]["update"]["configOptions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        upd_opts.iter().find(|o| o["id"] == "model").unwrap()["currentValue"],
+        "claude-sonnet-4.6"
+    );
+    assert_eq!(
+        upd_opts.iter().find(|o| o["id"] == "provider").unwrap()["currentValue"],
+        "antigravity"
+    );
+
+    // 4. Close gracefully.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-1", "prompt": [{ "type": "text", "text": "/close" }] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 5);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    let log_str = fs::read_to_string(&log_file).unwrap();
+    assert!(log_str.contains("\"openai:gpt-5.6-luna\""));
+
+    let _ = fs::remove_dir_all(tmp);
+}
