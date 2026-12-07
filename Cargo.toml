@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/Faelayis/t3code-jcode-acp"
 authors = ["Faelayis"]
 keywords = ["jcode", "t3code", "acp", "mcp", "antigravity"]
-description = "Native Rust ACP proxy, unified multi-provider catalog, MCP bridge, and Antigravity profile shim connecting J-Code to T3 Code"
+description = "Native Rust ACP proxy bringing J-Code's 55+ providers, multi-account routing, MCP bridge, and isolated per-thread daemons into T3 Code"
 
 [[bin]]
 name = "t3code-jcode-acp"

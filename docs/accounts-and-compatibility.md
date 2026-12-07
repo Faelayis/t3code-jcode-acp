@@ -33,7 +33,7 @@ t3code-jcode-acp switch-ag 1 --restart     # switch to account #1 and stop share
 
 ## J-Code OAuth Multi-Account Menus
 
-For `claude-oauth` and `openai-oauth` models, the proxy exposes J-Code's saved accounts from `~/.jcode/auth.json` (`anthropic_accounts` / `openai_accounts`) in T3 Code's `Account` submenu:
+For `claude-oauth` and `openai-oauth` models, the proxy exposes J-Code's saved accounts from `~/.jcode/auth.json` (`anthropic_accounts`) and `~/.jcode/openai-auth.json` (`openai_accounts`) in T3 Code's `Account` submenu:
 
 - Picking a named account sends `<provider>@<label>:<model>` to J-Code (`MultiProvider::set_model`).
 - Picking `Auto` or `Default` matches J-Code's pool failover settings (`JCODE_CROSS_PROVIDER_FAILOVER`, `JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER`, `account-pool.json`).
