@@ -4,6 +4,7 @@ Guides and reference documentation for `t3code-jcode-acp`.
 
 | Document | Contents |
 | --- | --- |
+| [Feature Compatibility](feature-compatibility.md) | Full T3 Code × J-Code breakdown across ACP lifecycle, T3 tools, MCP, UI, AI, subagents, J-Code harness, and Preview |
 | [Architecture](architecture.md) | Multi-call binary dispatch, per-thread daemon isolation, `mcp-bridge`, `agy-shim`, and model catalog translation |
 | [Commands, Skills & Configuration](commands-and-config.md) | CLI commands/flags, in-thread slash commands, `$skill` discovery, `~/.jcode/acp-config.json`, and environment variables |
 | [Accounts, Compatibility & Troubleshooting](accounts-and-compatibility.md) | Manual Antigravity account switching, J-Code OAuth pools, version compatibility matrix, caches, and diagnostics |

@@ -139,11 +139,37 @@ Running through **`t3code-jcode-acp`** gives [T3 Code](https://t3.codes) the ups
 
 > **Wrapper overhead:** `t3code-jcode-acp` adds `10–12 MB` on disk and `7.8–14.4 MB` idle RSS (`2–18 ms` startup, zero Node/Bun runtime). *Trade-offs:* `jcode` ACP does not stream `agent_thought_chunk` yet, and T3's sidebar quota panel probes built-in drivers only (use `/usage` or `/ag`).
 
+## Feature Comparison & Compatibility
+
+`t3code-jcode-acp` brings **T3 Code's UI/tools** and **J-Code's multi-provider Rust harness** together in one thread. See [Feature Compatibility](docs/feature-compatibility.md) for the full RPC, MCP tool, protocol bound, and workaround breakdown.
+
+| Capability | T3 Built-in Drivers | Standalone J-Code | T3 + `t3code-jcode-acp` |
+| --- | --- | --- | --- |
+| [**ACP Lifecycle & Windows Setup**](docs/feature-compatibility.md#t3-code)[^1] | ✅ Built-in | ⚠️ Raw `jcode acp` | ✅ Full lifecycle + `.exe` setup |
+| [**T3 Tools (PR, CI, Issues, Worktrees, Queue)**](docs/feature-compatibility.md#t3-tools)[^2] | ✅ Native | ❌ | ✅ Via `t3-code` MCP |
+| [**Preview, HTML Visuals & Mobile Devices**](docs/feature-compatibility.md#preview)[^2] | ✅ Native | ❌ | ✅ Via `t3-code` MCP |
+| [**MCP Gateway & Extra Multiplexing**](docs/feature-compatibility.md#mcp) | ✅ Native | ⚠️ Manual `~/.jcode` | ✅ `mcp-bridge` + `agy-shim` |
+| [**Model, Provider & Account Menus**](docs/feature-compatibility.md#ui)[^3] | ⚠️ Model / effort | — *(TUI only)* | ✅ **J-Code** tab + live menus |
+| [**Tasks UI, Inline Tokens & Compaction**](docs/feature-compatibility.md#ui) | ⚠️ Driver-dependent | — *(TUI only)* | ✅ `plan_update`, inline tok, `>=35%` |
+| [**55+ Providers & Multi-Account Routing**](docs/feature-compatibility.md#ai)[^4] | ❌ 1 vendor/thread | ✅ OAuth + `agy` | ✅ Mid-thread pools + manual `agy` |
+| [**Slash Commands & `$skill` Palette**](docs/feature-compatibility.md#ai)[^5] | ⚠️ Driver-dependent | ✅ TUI commands | ✅ 14 zero-tok, 6 fwd, 8+ roots |
+| [**Subagents & Orchestration**](docs/feature-compatibility.md#subagent)[^2] | ✅ T3 orchestrator | ✅ `/swarm` only | ✅ Both T3 orchestrator & `/swarm` |
+| [**Isolated Daemon & J-Code Harness**](docs/feature-compatibility.md#j-code)[^5] | ❌ | ✅ `agentgrep` / KV | ✅ Per-thread daemon + harness |
+| [**Thinking Stream (`agent_thought_chunk`)**](docs/feature-compatibility.md#ui)[^3] | ✅ Native UI | ✅ TUI / ❌ ACP | ❌ Awaits upstream `jcode` |
+| [**T3 Sidebar Quota Panel**](docs/feature-compatibility.md#ui)[^3] | ✅ Built-in drivers | — | ⚠️ Use `/usage` or `/ag` |
+
+[^1]: **Versions:** T3 Code `>= 0.1.14`, J-Code `>= 1.4.0`, optional `agy >= 1.5.22` — see [Version Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility).
+[^2]: **Timeouts:** `install` sets `timeout_secs: 600` on `servers["t3-code"]` (`MCP_BRIDGE_CALL_TIMEOUT_MS=600000`) to avoid J-Code's 30s default.
+[^3]: **UI Limits:** Menus bound to `256` models / `64` choices; `agent_thought_chunk` awaits upstream `jcode`; sidebar quota probes built-in drivers only — see [UI details](docs/feature-compatibility.md#ui).
+[^4]: **ToS-Safe:** Antigravity switching is manual-only (no polling or 429 auto-switch; non-auth `-32000` remapped) — see [Antigravity Accounts](docs/accounts-and-compatibility.md#antigravity-accounts--manual-switching).
+[^5]: **Opt-outs:** Leading space (`" /cmd"`, `" $skill"`) sends literally; `T3CODE_JCODE_SHARED_DAEMON=1` shares one daemon.
+
 ## Documentation
 
 Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` and [**J-Code**](https://jcode.sh) `>= 1.4.0` — see the [Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility) for optional provider CLIs (such as `agy >= 1.5.22`).
 
 - [Documentation Index](docs/README.md) — Overview of all guides
+- [Feature Compatibility](docs/feature-compatibility.md) — Full T3 Code × J-Code matrix across ACP lifecycle, T3 tools, MCP, UI, AI, subagents, J-Code harness, and Preview
 - [Architecture](docs/architecture.md) — Multi-call dispatch, per-thread daemon isolation, `mcp-bridge`, `agy-shim`, and model catalog pipeline
 - [Commands, Skills & Configuration](docs/commands-and-config.md) — CLI subcommands, local/forwarded slash commands, `$skill` roots, `acp-config.json`, and environment variables
 - [Accounts, Compatibility & Troubleshooting](docs/accounts-and-compatibility.md) — J-Code OAuth account menus, manual Antigravity switching, compatibility matrix, caches, and troubleshooting
