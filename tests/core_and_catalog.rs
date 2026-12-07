@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use t3code_jcode_acp::accounts::discovery::{
-    AntigravityUsageWindow, discover_t3_antigravity_accounts, load_t3_antigravity_cache_meta,
+    AntigravityUsageWindow, discover_jcode_oauth_accounts, discover_t3_antigravity_accounts,
+    load_t3_antigravity_cache_meta,
 };
 use t3code_jcode_acp::accounts::switch_ag::{parse_agy_usage_json, sort_antigravity_usage_windows};
 use t3code_jcode_acp::acp::catalog::{
@@ -156,6 +157,46 @@ fn providers_resolution_filtering_and_usage_matching() {
 fn labels_sorting_efforts_and_error_classifiers() {
     assert_eq!(
         compare_model_names("gpt-5.6", "gpt-5.4"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("Claude Opus 5.5", "Claude Opus 4.6"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("Claude Opus 4.6", "Claude Opus 4.6 Fast"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("Claude Opus 4.6 Fast", "Claude Sonnet 4"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("GPT-6 Luna", "GPT-5.6 Luna"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("GPT-5.6 Luna", "GPT 5.6 Pro [web]"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("GPT-5.4", "GPT-5.4 Pro"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("GPT-5.4 Pro", "GPT Reserve"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("MiniMax M4", "MiniMax M3.1 Flash"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("MiniMax M3.1 Flash", "MiniMax-M3"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_model_names("Qwen4 Max", "Qwen3.8 Flash"),
         std::cmp::Ordering::Less
     );
     assert_eq!(
@@ -806,6 +847,218 @@ fn plan_skills_and_labels_protocol_edges() {
             is_unsupported_reasoning_effort_error(&json!({ "message": msg })),
             "expected reasoning error match for: {msg}"
         );
+    }
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn catalog_sorts_across_providers_by_display_name_while_preserving_provider_order() {
+    let tmp = make_temp_dir("t3j-cat-sort");
+    let mut paths = AppPaths::from_env();
+    paths.t3_dir = tmp.join("t3");
+    paths.jcode_dir = tmp.join("jcode");
+    paths.appdata = tmp.join("appdata");
+    paths.local_appdata = tmp.join("localappdata");
+    fs::create_dir_all(paths.t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&paths.jcode_dir).unwrap();
+
+    fs::write(
+        paths.t3_dir.join("userdata").join("model-manifest.json"),
+        serde_json::to_string(&json!({
+            "manifest": {
+                "providers": {
+                    "antigravity": {
+                        "models": [
+                            { "slug": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                        ]
+                    },
+                    "openai": {
+                        "models": [
+                            { "slug": "gpt-5.6-luna", "name": "GPT-5.6 Luna" }
+                        ]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        paths.jcode_dir.join("acp-config.json"),
+        serde_json::to_string(&json!({
+            "providerOrder": ["openai", "antigravity", "claude", "zai"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cache_path = paths.jcode_dir.join("cat-sort-cache.json");
+    let fp = compute_catalog_fingerprint(&CatalogFingerprintParams {
+        jcode_bin: std::path::Path::new(&paths.jcode_bin),
+        jcode_dir: &paths.jcode_dir,
+        t3_dir: &paths.t3_dir,
+        models_dev_cache_path: &get_models_dev_cache_path(&paths.jcode_dir),
+        account_source: AccountSource::Auto,
+    });
+    let payload = CatalogCachePayload {
+        fingerprint: fp,
+        cached_at: unix_millis_now(),
+        providers: vec![],
+        routes: vec![
+            JcodeModelRoute {
+                provider: Some("zai".to_string()),
+                model: Some("glm-5".to_string()),
+                method: None,
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("antigravity".to_string()),
+                model: Some("gemini-pro-orchestrator-neon".to_string()),
+                method: None,
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("openai".to_string()),
+                model: Some("gpt-5.6-luna".to_string()),
+                method: None,
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("claude".to_string()),
+                model: Some("claude-opus-4.6".to_string()),
+                method: None,
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("antigravity".to_string()),
+                model: Some("claude-opus-4.6".to_string()),
+                method: None,
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("openai".to_string()),
+                model: Some("claude-sonnet-4.6".to_string()),
+                method: None,
+                available: Some(true),
+            },
+            JcodeModelRoute {
+                provider: Some("claude".to_string()),
+                model: Some("claude-haiku-4.5".to_string()),
+                method: None,
+                available: Some(true),
+            },
+        ],
+    };
+    fs::write(&cache_path, serde_json::to_string(&payload).unwrap()).unwrap();
+
+    let bundle = load_catalog(&paths, false, &[], &cache_path, 300_000);
+    let names: Vec<&str> = bundle
+        .catalog
+        .exposed_list
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "Claude Opus 4.6",
+            "Claude Sonnet 4.6",
+            "Claude Haiku 4.5",
+            "GLM 5",
+            "GPT-5.6 Luna",
+            "Orchestrator (Neon)",
+        ]
+    );
+
+    // `provider_order` still governs `primary_provider` and `Provider` dropdown ordering.
+    let claude_opus = bundle
+        .catalog
+        .model_by_id
+        .get("claude-opus-4.6")
+        .expect("missing claude-opus-4.6");
+    assert_eq!(claude_opus.primary_provider, "antigravity");
+    let prov_ids: Vec<&str> = claude_opus
+        .providers
+        .iter()
+        .map(|p| p.provider_id.as_str())
+        .collect();
+    assert_eq!(prov_ids, vec!["antigravity", "claude"]);
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn discover_jcode_oauth_accounts_reads_claude_and_openai_and_ignores_api_providers() {
+    let tmp = make_temp_dir("t3j-oauth-discovery");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    // 1. Legacy single-account Claude fallback synthesizes `claude-1`.
+    fs::write(
+        jcode_dir.join("auth.json"),
+        serde_json::to_string(&json!({
+            "anthropic": { "access": "tok-legacy" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let legacy = discover_jcode_oauth_accounts("claude", &jcode_dir);
+    assert_eq!(legacy.active_label.as_deref(), Some("claude-1"));
+    assert_eq!(legacy.accounts.len(), 1);
+    assert_eq!(legacy.accounts[0].label, "claude-1");
+    assert!(legacy.accounts[0].is_active);
+
+    // 2. Multi-account Claude auth.json with active label.
+    fs::write(
+        jcode_dir.join("auth.json"),
+        serde_json::to_string(&json!({
+            "anthropic_accounts": [
+                { "label": "claude-1", "email": "alice@example.com", "subscription_type": "max" },
+                { "label": "claude-2", "email": "bob@example.com" }
+            ],
+            "active_anthropic_account": "claude-2"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let claude = discover_jcode_oauth_accounts("claude", &jcode_dir);
+    assert_eq!(claude.active_label.as_deref(), Some("claude-2"));
+    assert_eq!(claude.accounts.len(), 2);
+    assert_eq!(claude.accounts[0].name, "alice@example.com");
+    assert_eq!(claude.accounts[0].description, "claude-1 · max");
+    assert!(!claude.accounts[0].is_active);
+    assert_eq!(claude.accounts[1].name, "bob@example.com");
+    assert!(claude.accounts[1].is_active);
+
+    // 3. Multi-account OpenAI with direct email + JWT `id_token` email extraction and fallback active label.
+    fs::write(
+        jcode_dir.join("openai-auth.json"),
+        serde_json::to_string(&json!({
+            "openai_accounts": [
+                { "label": "openai-1", "email": "alice@example.com" },
+                { "label": "openai-2", "id_token": "hdr.eyJlbWFpbCI6ImJvYkBleGFtcGxlLmNvbSJ9.sig" }
+            ],
+            "active_openai_account": "nonexistent-label"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let openai = discover_jcode_oauth_accounts("openai", &jcode_dir);
+    assert_eq!(openai.active_label.as_deref(), Some("openai-1"));
+    assert_eq!(openai.accounts.len(), 2);
+    assert_eq!(openai.accounts[0].email, "alice@example.com");
+    assert!(openai.accounts[0].is_active);
+    assert_eq!(openai.accounts[1].email, "bob@example.com");
+    assert_eq!(openai.accounts[1].name, "bob@example.com");
+    assert!(!openai.accounts[1].is_active);
+
+    // 4. API-key and non-Jcode-OAuth providers must never surface the Jcode OAuth Account menu.
+    for non_oauth in ["anthropic-api", "openai-api", "antigravity", "zai"] {
+        let empty = discover_jcode_oauth_accounts(non_oauth, &jcode_dir);
+        assert!(empty.accounts.is_empty(), "{non_oauth} should be empty");
+        assert!(empty.active_label.is_none());
     }
 
     let _ = fs::remove_dir_all(tmp);

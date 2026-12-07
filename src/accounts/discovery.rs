@@ -16,6 +16,9 @@
 // Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
 // Ref: refs/t3code/packages/contracts/src/providerUsageLimits.ts (ServerProviderUsageLimits, ServerProviderUsageWindow)
 // Ref: refs/jcode/crates/jcode-base/src/auth/antigravity.rs (AntigravityTokens)
+// Ref: refs/jcode/crates/jcode-base/src/auth/claude.rs (JcodeAuthFile, AnthropicAccount, LegacyAnthropicAuth)
+// Ref: refs/jcode/crates/jcode-base/src/auth/codex.rs (JcodeOpenAiAuthFile, OpenAiAccount, extract_email)
+// Ref: refs/jcode/crates/jcode-base/src/auth/account_store.rs (canonical_account_label)
 
 use crate::core::config::AccountSource;
 use crate::core::paths::{
@@ -1155,4 +1158,281 @@ pub fn find_account_choice_value(
         }
     }
     options[0].value.clone()
+}
+
+/// Discovered J-Code OAuth account entry for Claude (`auth.json`) or OpenAI (`openai-auth.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JcodeOAuthAccountOption {
+    /// Stable J-Code account label (such as `"claude-1"` or `"openai-2"`).
+    pub label: String,
+    /// Account email extracted from stored metadata or an OpenAI JWT `id_token` (empty if absent).
+    pub email: String,
+    /// Primary UI display label (prefers non-empty `email`, falling back to `label`).
+    pub name: String,
+    /// Concise secondary metadata (label, subscription tier, or provider fallback).
+    pub description: String,
+    /// `true` when this account matches the resolved active label in J-Code's auth file.
+    pub is_active: bool,
+}
+
+/// Collection of J-Code OAuth accounts and the active label for a single provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JcodeOAuthAccountList {
+    /// Discovered saved OAuth accounts in file order.
+    pub accounts: Vec<JcodeOAuthAccountOption>,
+    /// Active account label matching `active_*_account` or defaulting to the first account.
+    pub active_label: Option<String>,
+}
+
+/// Lenient deserialization target for J-Code's multi-account `<jcode_dir>/auth.json` (Claude OAuth).
+#[derive(Deserialize)]
+struct ClaudeAuthFilePartial {
+    /// Saved multi-account Anthropic OAuth entries.
+    #[serde(default)]
+    anthropic_accounts: Vec<ClaudeAccountEntryPartial>,
+    /// Globally active Claude account label.
+    #[serde(default)]
+    active_anthropic_account: Option<String>,
+    /// Legacy single-account Anthropic OAuth block migrated automatically when `anthropic_accounts` is empty.
+    #[serde(default)]
+    anthropic: Option<ClaudeLegacyAuthPartial>,
+}
+
+/// Single Anthropic OAuth account entry deserialized from `<jcode_dir>/auth.json`.
+#[derive(Deserialize)]
+struct ClaudeAccountEntryPartial {
+    /// Internal J-Code account label (e.g. `"claude-1"`).
+    label: Option<String>,
+    /// Optional account email address.
+    email: Option<String>,
+    /// Optional Claude subscription tier (e.g. `"max"`, `"pro"`).
+    subscription_type: Option<String>,
+}
+
+/// Legacy single-account `anthropic` block inside `<jcode_dir>/auth.json`.
+#[derive(Deserialize)]
+struct ClaudeLegacyAuthPartial {
+    /// Stored OAuth access token; presence indicates a usable legacy login.
+    access: Option<String>,
+}
+
+/// Lenient deserialization target for J-Code's `<jcode_dir>/openai-auth.json` (OpenAI/Codex OAuth).
+#[derive(Deserialize)]
+struct OpenAiAuthFilePartial {
+    /// Saved multi-account OpenAI OAuth entries.
+    #[serde(default)]
+    openai_accounts: Vec<OpenAiAccountEntryPartial>,
+    /// Globally active OpenAI account label.
+    #[serde(default)]
+    active_openai_account: Option<String>,
+}
+
+/// Single OpenAI OAuth account entry deserialized from `<jcode_dir>/openai-auth.json`.
+#[derive(Deserialize)]
+struct OpenAiAccountEntryPartial {
+    /// Internal J-Code account label (e.g. `"openai-1"`).
+    label: Option<String>,
+    /// Optional cached account email address.
+    email: Option<String>,
+    /// Optional JWT `id_token` whose payload may carry an `"email"` claim.
+    id_token: Option<String>,
+}
+
+/// Decodes a standard or URL-safe base64 string (with or without `=` padding) into raw bytes.
+fn decode_base64_url(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim().trim_end_matches('=');
+    if trimmed.is_empty() || trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(trimmed.len());
+    for b in trimmed.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    for chunk in vals.chunks(4) {
+        match chunk.len() {
+            4 => {
+                let n = ((chunk[0] as u32) << 18)
+                    | ((chunk[1] as u32) << 12)
+                    | ((chunk[2] as u32) << 6)
+                    | (chunk[3] as u32);
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+                out.push(n as u8);
+            }
+            3 => {
+                let n = ((chunk[0] as u32) << 12) | ((chunk[1] as u32) << 6) | (chunk[2] as u32);
+                out.push((n >> 10) as u8);
+                out.push((n >> 2) as u8);
+            }
+            2 => {
+                let n = ((chunk[0] as u32) << 6) | (chunk[1] as u32);
+                out.push((n >> 4) as u8);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Extracts the `"email"` claim from the base64url-encoded payload segment of a JWT `id_token`.
+fn decode_jwt_email(id_token: &str) -> Option<String> {
+    let payload_b64 = id_token.split('.').nth(1)?;
+    let decoded = decode_base64_url(payload_b64)?;
+    let payload: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    payload
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Discovers saved J-Code OAuth accounts for `"claude"` (`auth.json`) or `"openai"` (`openai-auth.json`).
+///
+/// Any other `provider_id` (including API-key providers such as `"anthropic-api"` and `"openai-api"`,
+/// or `"antigravity"`) returns an empty [`JcodeOAuthAccountList`]. When `active_*_account` does not
+/// match a discovered entry, `active_label` falls back to the first account's label.
+pub fn discover_jcode_oauth_accounts(provider_id: &str, jcode_dir: &Path) -> JcodeOAuthAccountList {
+    let norm = provider_id.trim().to_ascii_lowercase();
+    let (mut accounts, raw_active) = match norm.as_str() {
+        "claude" => {
+            let Ok(content) = fs::read_to_string(jcode_dir.join("auth.json")) else {
+                return JcodeOAuthAccountList::default();
+            };
+            let Ok(parsed) = serde_json::from_str::<ClaudeAuthFilePartial>(&content) else {
+                return JcodeOAuthAccountList::default();
+            };
+            let mut list = Vec::new();
+            for acc in parsed.anthropic_accounts {
+                let label = acc.label.as_deref().map(str::trim).unwrap_or("");
+                if label.is_empty() {
+                    continue;
+                }
+                let email = acc
+                    .email
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let name = if email.is_empty() {
+                    label.to_string()
+                } else {
+                    email.clone()
+                };
+                let mut desc_parts = Vec::new();
+                if name != label {
+                    desc_parts.push(label.to_string());
+                }
+                if let Some(sub) = acc
+                    .subscription_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    desc_parts.push(sub.to_string());
+                }
+                let description = if desc_parts.is_empty() {
+                    "J-Code Claude OAuth".to_string()
+                } else {
+                    desc_parts.join(" · ")
+                };
+                list.push(JcodeOAuthAccountOption {
+                    label: label.to_string(),
+                    email,
+                    name,
+                    description,
+                    is_active: false,
+                });
+            }
+            // Synthesize `claude-1` when only the legacy single-account `anthropic` object is present.
+            if list.is_empty()
+                && parsed
+                    .anthropic
+                    .as_ref()
+                    .and_then(|a| a.access.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                list.push(JcodeOAuthAccountOption {
+                    label: "claude-1".to_string(),
+                    email: String::new(),
+                    name: "claude-1".to_string(),
+                    description: "J-Code Claude OAuth".to_string(),
+                    is_active: false,
+                });
+            }
+            (list, parsed.active_anthropic_account)
+        }
+        "openai" => {
+            let Ok(content) = fs::read_to_string(jcode_dir.join("openai-auth.json")) else {
+                return JcodeOAuthAccountList::default();
+            };
+            let Ok(parsed) = serde_json::from_str::<OpenAiAuthFilePartial>(&content) else {
+                return JcodeOAuthAccountList::default();
+            };
+            let mut list = Vec::new();
+            for acc in parsed.openai_accounts {
+                let label = acc.label.as_deref().map(str::trim).unwrap_or("");
+                if label.is_empty() {
+                    continue;
+                }
+                let email = acc
+                    .email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| acc.id_token.as_deref().and_then(decode_jwt_email))
+                    .unwrap_or_default();
+                let name = if email.is_empty() {
+                    label.to_string()
+                } else {
+                    email.clone()
+                };
+                let description = if name != label {
+                    label.to_string()
+                } else {
+                    "J-Code OpenAI OAuth".to_string()
+                };
+                list.push(JcodeOAuthAccountOption {
+                    label: label.to_string(),
+                    email,
+                    name,
+                    description,
+                    is_active: false,
+                });
+            }
+            (list, parsed.active_openai_account)
+        }
+        _ => return JcodeOAuthAccountList::default(),
+    };
+
+    if accounts.is_empty() {
+        return JcodeOAuthAccountList::default();
+    }
+
+    let active_label = raw_active
+        .as_deref()
+        .map(str::trim)
+        .filter(|lbl| !lbl.is_empty() && accounts.iter().any(|acc| acc.label == *lbl))
+        .map(str::to_string)
+        .or_else(|| accounts.first().map(|acc| acc.label.clone()));
+
+    for acc in &mut accounts {
+        acc.is_active = active_label.as_deref() == Some(acc.label.as_str());
+    }
+
+    JcodeOAuthAccountList {
+        accounts,
+        active_label,
+    }
 }

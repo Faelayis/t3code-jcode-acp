@@ -441,14 +441,24 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        // Force `driver = "acpRegistry"` and `config.source = "local"`, while keeping user `displayName` / `enabled`.
+        // Force `driver = "acpRegistry"` and `config.source = "local"`. Set default
+        // `displayName = "Jcode"` (migrating prior `"J-Code"` defaults on re-install) while
+        // preserving any user-customized `displayName` and `enabled` flag.
         jcode_entry.insert(
             "driver".to_string(),
             Value::String("acpRegistry".to_string()),
         );
-        jcode_entry
-            .entry("displayName".to_string())
-            .or_insert_with(|| Value::String("J-Code".to_string()));
+        let needs_default_display_name =
+            match jcode_entry.get("displayName").and_then(|v| v.as_str()) {
+                None => true,
+                Some(existing) => existing.trim().is_empty() || existing == "J-Code",
+            };
+        if needs_default_display_name {
+            jcode_entry.insert(
+                "displayName".to_string(),
+                Value::String("Jcode".to_string()),
+            );
+        }
         jcode_entry
             .entry("enabled".to_string())
             .or_insert(Value::Bool(true));

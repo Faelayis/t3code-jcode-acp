@@ -167,6 +167,10 @@ fn install_doctor_config_clear_and_uninstall_preserve_other_settings() {
         t3_json["providerInstances"]["jcode"]["driver"],
         "acpRegistry"
     );
+    assert_eq!(
+        t3_json["providerInstances"]["jcode"]["displayName"],
+        "Jcode"
+    );
 
     let mcp_json: Value =
         serde_json::from_str(&fs::read_to_string(jcode_dir.join("mcp.json")).unwrap()).unwrap();
@@ -1147,6 +1151,95 @@ fn uninstall_dry_run_caches_and_project_overrides_cleanup() {
         after["projectSettingsOverrides"]["/proj/a"]["providerInstances"]["antigravity"]
             .is_object()
     );
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn install_migrates_legacy_jcode_display_name_and_preserves_custom_name() {
+    let tmp = make_temp_dir("t3j-display-name");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    let settings_path = t3_dir.join("userdata").join("settings.json");
+
+    // Prior default "J-Code" should migrate to "Jcode" on re-install.
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "providerInstances": {
+                "jcode": {
+                    "driver": "acpRegistry",
+                    "displayName": "J-Code",
+                    "enabled": true
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let migrate = Command::new(bin_exe())
+        .args(["install", "--no-models-dev", "--use-binary-path"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(
+        migrate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    let after_migrate: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        after_migrate["providerInstances"]["jcode"]["displayName"],
+        "Jcode"
+    );
+
+    // Custom displayName must be preserved on re-install.
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "providerInstances": {
+                "jcode": {
+                    "driver": "acpRegistry",
+                    "displayName": "My Custom Jcode",
+                    "enabled": false
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let keep = Command::new(bin_exe())
+        .args(["install", "--no-models-dev", "--use-binary-path"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(
+        keep.status.success(),
+        "{}",
+        String::from_utf8_lossy(&keep.stderr)
+    );
+    let after_keep: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        after_keep["providerInstances"]["jcode"]["displayName"],
+        "My Custom Jcode"
+    );
+    assert_eq!(after_keep["providerInstances"]["jcode"]["enabled"], false);
 
     let _ = fs::remove_dir_all(tmp);
 }

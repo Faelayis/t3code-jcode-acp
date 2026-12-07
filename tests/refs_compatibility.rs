@@ -4,8 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use t3code_jcode_acp::accounts::discovery::{
-    AccountMode, discover_t3_antigravity_accounts, get_t3_acp_auth_cache_path,
-    get_t3_acp_model_options_cache_path, load_t3_antigravity_cache_meta,
+    AccountMode, discover_jcode_oauth_accounts, discover_t3_antigravity_accounts,
+    get_t3_acp_auth_cache_path, get_t3_acp_model_options_cache_path,
+    load_t3_antigravity_cache_meta,
 };
 use t3code_jcode_acp::accounts::switch_ag::parse_agy_usage_json;
 use t3code_jcode_acp::acp::catalog::bound_models_for_t3;
@@ -553,6 +554,53 @@ fn jcode_acp_protocol_and_mcp_validation_contract() {
         update.pointer("/plan/entries/1/priority"),
         Some(&json!("medium"))
     );
+
+    if let Some(provider_mod_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-base/src/provider/mod.rs")
+    {
+        assert!(provider_mod_rs.contains("\"claude-oauth\""));
+        assert!(provider_mod_rs.contains("\"openai-oauth\""));
+        assert!(provider_mod_rs.contains("set_model_on_saved_account"));
+    }
+    if let Some(acct_sel_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-base/src/provider/account_selection.rs")
+    {
+        assert!(acct_sel_rs.contains("fn set_model_on_saved_account"));
+    }
+    if let Some(claude_auth_rs) =
+        read_ref_optional("refs/jcode/crates/jcode-base/src/auth/claude.rs")
+    {
+        assert!(claude_auth_rs.contains("anthropic_accounts"));
+        assert!(claude_auth_rs.contains("active_anthropic_account"));
+    }
+    if let Some(codex_auth_rs) = read_ref_optional("refs/jcode/crates/jcode-base/src/auth/codex.rs")
+    {
+        assert!(codex_auth_rs.contains("openai_accounts"));
+        assert!(codex_auth_rs.contains("active_openai_account"));
+    }
+
+    let oauth_tmp = make_temp_dir("t3j-refs-oauth");
+    fs::write(
+        oauth_tmp.join("auth.json"),
+        serde_json::to_string(&json!({
+            "anthropic_accounts": [
+                { "label": "claude-1", "email": "alice@example.com" },
+                { "label": "claude-2", "email": "bob@example.com" }
+            ],
+            "active_anthropic_account": "claude-2"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let discovered_oauth = discover_jcode_oauth_accounts("claude", &oauth_tmp);
+    assert_eq!(discovered_oauth.active_label.as_deref(), Some("claude-2"));
+    assert_eq!(discovered_oauth.accounts.len(), 2);
+    assert!(
+        discover_jcode_oauth_accounts("anthropic-api", &oauth_tmp)
+            .accounts
+            .is_empty()
+    );
+    let _ = fs::remove_dir_all(&oauth_tmp);
 }
 
 #[test]

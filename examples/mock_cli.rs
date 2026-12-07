@@ -199,6 +199,7 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
             json!({
                 "providers": [
                     { "id": "antigravity", "display_name": "Antigravity", "auth_kind": "OAuth", "aliases": ["ag"] },
+                    { "id": "claude", "display_name": "Claude", "auth_kind": "OAuth", "aliases": ["anthropic"] },
                     { "id": "openai", "display_name": "OpenAI", "auth_kind": "OAuth", "aliases": ["gpt"] },
                     { "id": "copilot", "display_name": "Copilot", "auth_kind": "device code", "aliases": ["github"] },
                     { "id": "zai", "display_name": "Z.AI", "auth_kind": "API key", "aliases": ["z.ai"] }
@@ -216,8 +217,11 @@ fn run_mock_jcode(args: &[String], log_path: Option<&str>) {
                     { "provider": "antigravity", "model": "gemini-4-neon-medium", "available": true },
                     { "provider": "antigravity", "model": "gemini-4-neon-high", "available": true },
                     { "provider": "antigravity", "model": "claude-sonnet-4.6", "available": true },
+                    { "provider": "claude", "model": "claude-opus-4.6", "available": true },
+                    { "provider": "claude", "model": "claude-haiku-4.5", "available": true },
                     { "provider": "copilot", "model": "claude-sonnet-4.6", "available": true },
                     { "provider": "openai", "model": "gpt-5.6-luna", "available": true },
+                    { "provider": "openai", "model": "gpt-5.4", "available": true },
                     { "provider": "zai", "model": "glm-5", "available": true },
                     { "provider": "antigravity", "model": "tab_complete", "available": true }
                 ]

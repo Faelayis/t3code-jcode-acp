@@ -417,3 +417,301 @@ fn acp_proxy_end_to_end_catalog_menus_commands_plan_tokens_and_cleanup() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_claude_and_openai_oauth_account_menu_and_pinning() {
+    let tmp = make_temp_dir("t3j-acp-oauth");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    fs::write(
+        jcode_dir.join("auth.json"),
+        serde_json::to_string(&json!({
+            "anthropic_accounts": [
+                { "label": "claude-1", "email": "alice@example.com", "subscription_type": "max" },
+                { "label": "claude-2", "email": "bob@example.com" }
+            ],
+            "active_anthropic_account": "claude-1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        jcode_dir.join("openai-auth.json"),
+        serde_json::to_string(&json!({
+            "openai_accounts": [
+                { "label": "openai-1", "email": "alice@example.com" },
+                { "label": "openai-2", "id_token": "hdr.eyJlbWFpbCI6ImJvYkBleGFtcGxlLmNvbSJ9.sig" }
+            ],
+            "active_openai_account": "openai-1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_file = tmp.join("jcode-oauth.log");
+    let mut child = Command::new(bin_exe())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let read_until_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Vec<Value> {
+            let mut msgs = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF waiting for id {target_id}");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                let done = v.get("id").and_then(|x| x.as_i64()) == Some(target_id);
+                msgs.push(v);
+                if done {
+                    break;
+                }
+            }
+            msgs
+        };
+
+    // 1. initialize + session/new
+    writeln!(
+        stdin,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 1);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 2);
+    // Drain trailing available_commands_update emitted on session/new.
+    let mut cmd_line = String::new();
+    reader.read_line(&mut cmd_line).unwrap();
+
+    // 2. Switch to Claude model (`claude-opus-4.6`) -> Account menu shows Auto + 2 accounts.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "model", "value": "claude-opus-4.6" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let claude_msgs = read_until_id(&mut reader, 3);
+    let claude_opts = claude_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let claude_acc = claude_opts.iter().find(|o| o["id"] == "account").unwrap();
+    assert_eq!(claude_acc["currentValue"], "auto");
+    let claude_acc_vals: Vec<&str> = claude_acc["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(claude_acc_vals, vec!["auto", "claude-1", "claude-2"]);
+    assert_eq!(claude_acc["options"][0]["name"], "Auto (alice@example.com)");
+
+    // 3. Pin `claude-2` via Account dropdown -> rewrites to `claude-oauth@claude-2:claude-opus-4.6`.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": "claude-2" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let pin_msgs = read_until_id(&mut reader, 4);
+    let pin_opts = pin_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let pin_acc = pin_opts.iter().find(|o| o["id"] == "account").unwrap();
+    assert_eq!(pin_acc["currentValue"], "claude-2");
+
+    // 4. Switch to `claude-haiku-4.5` -> keeps pinned `claude-2` across model switches.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "model", "value": "claude-haiku-4.5" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let haiku_msgs = read_until_id(&mut reader, 5);
+    let haiku_opts = haiku_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let haiku_acc = haiku_opts.iter().find(|o| o["id"] == "account").unwrap();
+    assert_eq!(haiku_acc["currentValue"], "claude-2");
+
+    // 5. Reset back to `auto` -> sends `claude-oauth:claude-haiku-4.5` and updates Account to `auto`.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": "auto" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let auto_msgs = read_until_id(&mut reader, 6);
+    let auto_opts = auto_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let auto_acc = auto_opts.iter().find(|o| o["id"] == "account").unwrap();
+    assert_eq!(auto_acc["currentValue"], "auto");
+
+    // 6. Switch to OpenAI (`gpt-5.6-luna`) -> Account shows `auto`, `openai-1`, `openai-2` (JWT email).
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "model", "value": "gpt-5.6-luna" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let oai_msgs = read_until_id(&mut reader, 7);
+    let oai_opts = oai_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let oai_acc = oai_opts.iter().find(|o| o["id"] == "account").unwrap();
+    assert_eq!(oai_acc["currentValue"], "auto");
+    assert_eq!(oai_acc["options"][2]["value"], "openai-2");
+    assert_eq!(oai_acc["options"][2]["name"], "bob@example.com");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": "openai-2" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let oai_pin_msgs = read_until_id(&mut reader, 8);
+    let oai_pin_opts = oai_pin_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        oai_pin_opts.iter().find(|o| o["id"] == "account").unwrap()["currentValue"],
+        "openai-2"
+    );
+
+    // 7. Unknown OpenAI account fails locally with JSON-RPC -32602.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": "openai-999" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let err_msgs = read_until_id(&mut reader, 9);
+    assert_eq!(err_msgs.last().unwrap()["error"]["code"], -32602);
+
+    // 8. Switch to Z.AI (`glm-5`) -> Account menu is hidden.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "model", "value": "glm-5" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let zai_msgs = read_until_id(&mut reader, 10);
+    let zai_opts = zai_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    assert!(zai_opts.iter().all(|o| o["id"] != "account"));
+
+    // Close gracefully.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-1", "prompt": [{ "type": "text", "text": "/close" }] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 11);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    let log_str = fs::read_to_string(&log_file).unwrap();
+    assert!(log_str.contains("\"claude-oauth@claude-2:claude-opus-4.6\""));
+    assert!(log_str.contains("\"claude-oauth@claude-2:claude-haiku-4.5\""));
+    assert!(log_str.contains("\"claude-oauth:claude-haiku-4.5\""));
+    assert!(log_str.contains("\"openai-oauth@openai-2:gpt-5.6-luna\""));
+
+    let _ = fs::remove_dir_all(tmp);
+}

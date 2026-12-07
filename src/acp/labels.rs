@@ -79,9 +79,10 @@ static BROKEN_PIPE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Captures the leading lowercase alphabetical family prefix (e.g. `"claude"`, `"gemini"`, `"gpt"`) for sorting.
 static FAMILY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([a-z]+)").expect("valid regex"));
-/// Captures the primary `major` and optional `minor` numeric version from a model slug for descending sort.
+/// Captures the primary `major` and optional `minor` numeric version from a model slug or display
+/// name for descending version ordering.
 static VER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[-_a-z])(\d+)(?:[.-](\d{1,3}))?(?:$|[-_a-z\[])").expect("valid regex")
+    Regex::new(r"(?:^|[\s\-_a-z])(\d+)(?:[.-](\d{1,3}))?(?:$|[\s\-_a-z\[])").expect("valid regex")
 });
 /// Splits camelCase token boundaries (e.g. `"extraHigh"` -> `"extra High"`) during title-case formatting.
 static CAMEL_SPLIT_RE: LazyLock<Regex> =
@@ -136,11 +137,13 @@ pub struct ModelSortKey {
     pub major: i64,
     /// Parsed minor version number (`0` if major-only, `-1` if unversioned), sorted descending.
     pub minor: i64,
-    /// Dash/bracket segment count, sorted ascending so canonical base models precede tagged variants.
+    /// Whitespace, dash, underscore, and bracket segment count, sorted ascending so canonical base
+    /// models precede tagged variants.
     pub segment_count: usize,
 }
 
-/// Extracts a `ModelSortKey` from `raw_name` for family-first, newest-version-first model ordering.
+/// Extracts a `ModelSortKey` from `raw_name` (either a raw model slug or a formatted display name
+/// containing spaces) for family-first, newest-version-first ordering.
 pub fn parse_model_sort_key(raw_name: &str) -> ModelSortKey {
     let lower = raw_name.to_ascii_lowercase();
     let family = FAMILY_RE
@@ -148,7 +151,7 @@ pub fn parse_model_sort_key(raw_name: &str) -> ModelSortKey {
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| lower.clone());
     let rest = lower.strip_prefix(&family).unwrap_or(&lower);
-    // Unversioned slugs get (-1, -1) so they sort below versioned models in the same family.
+    // Unversioned strings get (-1, -1) so they sort below versioned models in the same family.
     let (major, minor) = if let Some(caps) = VER_RE.captures(rest) {
         let maj = caps[1].parse::<i64>().unwrap_or(-1);
         let min = caps
@@ -159,7 +162,10 @@ pub fn parse_model_sort_key(raw_name: &str) -> ModelSortKey {
     } else {
         (-1, -1)
     };
-    let segment_count = lower.split(['-', '[']).filter(|s| !s.is_empty()).count();
+    let segment_count = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '['))
+        .filter(|s| !s.is_empty())
+        .count();
     ModelSortKey {
         family,
         major,
@@ -168,8 +174,8 @@ pub fn parse_model_sort_key(raw_name: &str) -> ModelSortKey {
     }
 }
 
-/// Orders two model slugs by ascending `family`, descending `(major, minor)`, ascending `segment_count`,
-/// and `natural_cmp` as a deterministic tie-breaker.
+/// Orders two model names or slugs by ascending `family`, descending `(major, minor)`, ascending
+/// `segment_count`, and `natural_cmp` as a deterministic tie-breaker.
 pub fn compare_model_names(a: &str, b: &str) -> std::cmp::Ordering {
     let ka = parse_model_sort_key(a);
     let kb = parse_model_sort_key(b);

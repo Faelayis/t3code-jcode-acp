@@ -29,12 +29,15 @@
 // Ref: refs/t3code/packages/provider-acp/src/server/sessionConfig.ts (isAcpThoughtLevelOption, MAX_OPTION_CHOICES=64)
 // Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (MAX_MODELS=256, category="model_config")
 // Ref: refs/jcode/src/cli/acp.rs (handle_request, session/set_model, session/set_reasoning_effort, session/close, leading-space escape)
+// Ref: refs/jcode/crates/jcode-base/src/provider/mod.rs (MultiProvider::set_model claude-oauth@<label>:<model>, openai-oauth@<label>:<model>)
+// Ref: refs/jcode/crates/jcode-base/src/provider/account_selection.rs (set_model_on_saved_account)
 // Ref: refs/jcode/crates/jcode-app-core/src/server/lifecycle.rs (JCODE_TEMP_SERVER, JCODE_SERVER_OWNER_PID, metadata_path)
 // Ref: refs/jcode/crates/jcode-app-core/src/server/socket.rs (sibling debug socket cleanup)
 
 use crate::accounts::discovery::{
-    ActiveAccountState, find_account_choice_value, list_selectable_antigravity_accounts,
-    read_account_state_file, resolve_active_antigravity_account, write_account_state_file,
+    ActiveAccountState, discover_jcode_oauth_accounts, find_account_choice_value,
+    list_selectable_antigravity_accounts, read_account_state_file,
+    resolve_active_antigravity_account, write_account_state_file,
 };
 use crate::accounts::switch_ag::execute_switch_ag;
 use crate::acp::catalog::{
@@ -288,6 +291,40 @@ fn json_id_key(id: &Value) -> Option<String> {
     }
 }
 
+/// Maps an ACP provider ID to J-Code's per-session OAuth route prefix when multi-account
+/// switching is supported (`"claude-oauth"` or `"openai-oauth"`). API-key routes (`"anthropic-api"`,
+/// `"openai-api"`) intentionally return `None`.
+fn jcode_oauth_method_for_provider(provider_id: &str) -> Option<&'static str> {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some("claude-oauth"),
+        "openai" => Some("openai-oauth"),
+        _ => None,
+    }
+}
+
+/// Parses an explicit J-Code OAuth model target (`claude-oauth[@<label>]:<model>` or
+/// `openai-oauth[@<label>]:<model>`) into `(provider_id, optional_label, bare_model)`.
+fn parse_jcode_oauth_model_target(raw: &str) -> Option<(&'static str, Option<&str>, &str)> {
+    let (prefix, rest) = raw.trim().split_once(':')?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let (method, label) = match prefix.split_once('@') {
+        Some((m, lbl)) => {
+            let lbl = lbl.trim();
+            (m.trim(), (!lbl.is_empty()).then_some(lbl))
+        }
+        None => (prefix.trim(), None),
+    };
+    let provider_id = match method.to_ascii_lowercase().as_str() {
+        "claude-oauth" => "claude",
+        "openai-oauth" => "openai",
+        _ => return None,
+    };
+    Some((provider_id, label, rest))
+}
+
 /// Mutable session, catalog, MCP, and retry state maintained for one ACP proxy process lifetime.
 struct ProxyState {
     /// Resolved host filesystem directories and executable paths (`T3CODE_HOME`, `JCODE_HOME`, `jcode`, `agy-shim`).
@@ -323,6 +360,9 @@ struct ProxyState {
     current_provider_prefix: String,
     /// Sticky provider selection keyed by exposed `UnifiedModelEntry::id` across model switches.
     selected_provider_by_model: HashMap<String, String>,
+    /// Sticky J-Code OAuth account label pinned per provider (`"claude"` or `"openai"`).
+    /// Absent key selects `"auto"` (J-Code's active account and pool failover).
+    selected_oauth_account_by_provider: HashMap<String, String>,
     /// Active lowercase reasoning effort level (initialized to `"medium"`).
     current_effort: String,
     /// Most recent rewritten `configOptions` array sent to T3 Code, reused for fallback snapshots.
@@ -636,12 +676,13 @@ impl ProxyState {
         }))
     }
 
-    /// Builds a synthetic ACP `"account"` select config option (`category: "model_config"`) for Antigravity.
+    /// Builds a synthetic ACP `"account"` select config option (`category: "model_config"`).
     ///
-    /// Emitted only when `active_provider` or `active_model` targets `"antigravity"` and at least
-    /// one selectable T3/native Antigravity account exists; derives `currentValue` from
-    /// `self.session_ag_account`.
-    fn build_antigravity_account_config_option(
+    /// Emits T3/native profiles when targeting `"antigravity"`, or J-Code OAuth accounts when
+    /// targeting `"claude"` (`auth.json`) or `"openai"` (`openai-auth.json`), never for API-key
+    /// routes (`"anthropic-api"` / `"openai-api"`). For Claude/OpenAI with `>= 2` accounts, prepends
+    /// an `"auto"` option backed by J-Code's active account & pool failover.
+    fn build_account_config_option(
         &self,
         active_model: &str,
         active_provider: &str,
@@ -651,36 +692,116 @@ impl ProxyState {
         let is_ag = provider_lower == "antigravity"
             || model_lower.starts_with("antigravity/")
             || model_lower.starts_with("antigravity:");
-        if !is_ag {
+        if is_ag {
+            let accounts = list_selectable_antigravity_accounts(
+                self.bundle.acp_config.account_source,
+                &self.paths,
+            );
+            if accounts.is_empty() {
+                return None;
+            }
+            let current_value =
+                find_account_choice_value(Some(&self.session_ag_account), &accounts);
+            let opts: Vec<Value> = accounts
+                .into_iter()
+                .map(|acc| {
+                    json!({
+                        "value": acc.value,
+                        "name": acc.name,
+                        "description": acc.description
+                    })
+                })
+                .collect();
+            return Some(json!({
+                "id": "account",
+                "name": "Account",
+                "description": "Select Google Antigravity account for this session",
+                "category": "model_config",
+                "type": "select",
+                "currentValue": current_value,
+                "options": opts
+            }));
+        }
+
+        if provider_lower != "claude" && provider_lower != "openai" {
             return None;
         }
-        let accounts = list_selectable_antigravity_accounts(
-            self.bundle.acp_config.account_source,
-            &self.paths,
-        );
-        if accounts.is_empty() {
+        let list = discover_jcode_oauth_accounts(&provider_lower, &self.paths.jcode_dir);
+        if list.accounts.is_empty() {
             return None;
         }
-        let current_value = find_account_choice_value(Some(&self.session_ag_account), &accounts);
-        let opts: Vec<Value> = accounts
-            .into_iter()
-            .map(|acc| {
-                json!({
-                    "value": acc.value,
+        let pinned = self
+            .selected_oauth_account_by_provider
+            .get(&provider_lower)
+            .filter(|lbl| list.accounts.iter().any(|acc| acc.label == **lbl))
+            .cloned();
+
+        let mut opts: Vec<Value> = Vec::with_capacity(list.accounts.len() + 1);
+        let current_value = if list.accounts.len() >= 2 {
+            let active_display = list
+                .active_label
+                .as_deref()
+                .and_then(|al| {
+                    list.accounts
+                        .iter()
+                        .find(|a| a.label == al)
+                        .map(|a| a.name.as_str())
+                })
+                .or(list.active_label.as_deref())
+                .unwrap_or(list.accounts[0].name.as_str());
+            opts.push(json!({
+                "value": "auto",
+                "name": format!("Auto ({active_display})"),
+                "description": "Use J-Code active account & pool failover"
+            }));
+            for acc in &list.accounts {
+                opts.push(json!({
+                    "value": acc.label,
                     "name": acc.name,
                     "description": acc.description
-                })
-            })
-            .collect();
+                }));
+            }
+            pinned.unwrap_or_else(|| "auto".to_string())
+        } else {
+            let acc = &list.accounts[0];
+            opts.push(json!({
+                "value": acc.label,
+                "name": acc.name,
+                "description": acc.description
+            }));
+            acc.label.clone()
+        };
+
+        let provider_title = if provider_lower == "claude" {
+            "Claude"
+        } else {
+            "OpenAI"
+        };
         Some(json!({
             "id": "account",
             "name": "Account",
-            "description": "Select Google Antigravity account for this session",
+            "description": format!("Select {provider_title} OAuth account for this session"),
             "category": "model_config",
             "type": "select",
             "currentValue": current_value,
             "options": opts
         }))
+    }
+
+    /// Rewrites `<provider>:<raw_model>` into `<oauth_method>@<label>:<raw_model>` when a J-Code
+    /// OAuth account label is pinned for `provider_id`.
+    fn apply_pinned_oauth_target(&self, provider_id: &str, target: String) -> String {
+        if let Some(oauth_method) = jcode_oauth_method_for_provider(provider_id)
+            && let Some(pinned_label) = self.selected_oauth_account_by_provider.get(provider_id)
+            && !pinned_label.is_empty()
+        {
+            let raw_model = target
+                .split_once(':')
+                .map(|(_, rest)| rest)
+                .unwrap_or(target.as_str());
+            return format!("{oauth_method}@{pinned_label}:{raw_model}");
+        }
+        target
     }
 
     /// Builds a `configOptions` array locally when replying without a fresh J-Code response.
@@ -696,8 +817,7 @@ impl ProxyState {
             .unwrap_or(&self.current_exposed_model_id);
         let active_provider = self.current_provider_prefix();
         let provider_opt = self.build_provider_config_option(active_model, active_provider);
-        let account_opt =
-            self.build_antigravity_account_config_option(active_model, active_provider);
+        let account_opt = self.build_account_config_option(active_model, active_provider);
 
         if !self.last_rewritten_config_options.is_empty() {
             let model_base: Vec<Value> = self
@@ -865,6 +985,41 @@ impl ProxyState {
             }
         }
 
+        // 2b. Explicit J-Code OAuth account target (`claude-oauth[@<label>]:<model>` or `openai-oauth[@<label>]:<model>`).
+        if entry.is_none()
+            && let Some((prov_id, opt_label, rest)) =
+                parse_jcode_oauth_model_target(requested_value)
+        {
+            if forced_provider.is_none() {
+                forced_provider = Some(prov_id.to_string());
+            }
+            match opt_label {
+                Some(lbl) => {
+                    self.selected_oauth_account_by_provider
+                        .insert(prov_id.to_string(), lbl.to_string());
+                }
+                None => {
+                    self.selected_oauth_account_by_provider.remove(prov_id);
+                }
+            }
+            let hit_exposed = catalog
+                .model_by_id
+                .get(rest)
+                .or_else(|| catalog.model_by_id.get(&rest.to_ascii_lowercase()))
+                .or_else(|| catalog.model_by_id.get(&normalize_merge_key(rest)))
+                .map(|e| e.id.clone())
+                .or_else(|| catalog.raw_bare_to_exposed.get(rest).cloned())
+                .or_else(|| {
+                    catalog
+                        .raw_bare_to_exposed
+                        .get(&rest.to_ascii_lowercase())
+                        .cloned()
+                });
+            if let Some(exp_id) = hit_exposed {
+                entry = catalog.model_by_id.get(&exp_id).cloned();
+            }
+        }
+
         // 3. Split `<provider>/<rest>` or `<provider>:<rest>` when the prefix is a known provider.
         if entry.is_none() {
             let slash = requested_value.find('/');
@@ -949,13 +1104,14 @@ impl ProxyState {
                 .or_else(|| ent.providers.first())
                 .cloned();
             if let Some(r) = route {
-                let target = r
+                let raw_target = r
                     .variants
                     .as_ref()
                     .filter(|_| !effort.is_empty())
                     .and_then(|v| v.get(effort))
                     .cloned()
                     .unwrap_or_else(|| r.jcode_target.clone());
+                let target = self.apply_pinned_oauth_target(&r.provider_id, raw_target);
                 self.last_requested_exposed_id = Some(ent.id.clone());
                 self.current_provider_prefix = r.provider_id.clone();
                 self.selected_provider_by_model
@@ -964,8 +1120,30 @@ impl ProxyState {
             }
         }
 
-        // 6. Uncataloged fallback: normalize `<provider>/<model>` to `<provider>:<model>`, pass
-        //    `<provider>:<model>` through, or qualify bare strings with `forced_provider`/current.
+        // 6. Uncataloged fallback: normalize explicit OAuth targets or `<provider>/<model>` to
+        //    `<provider>:<model>`, pass `<provider>:<model>` through, or qualify bare strings.
+        if let Some((prov_id, opt_label, rest)) = parse_jcode_oauth_model_target(requested_value) {
+            self.last_requested_exposed_id = Some(rest.to_string());
+            self.current_provider_prefix = prov_id.to_string();
+            if let Some(lbl) = opt_label {
+                self.selected_oauth_account_by_provider
+                    .insert(prov_id.to_string(), lbl.to_string());
+                return (
+                    rest.to_string(),
+                    prov_id.to_string(),
+                    requested_value.to_string(),
+                    None,
+                );
+            }
+            self.selected_oauth_account_by_provider.remove(prov_id);
+            let oauth_method = jcode_oauth_method_for_provider(prov_id).unwrap_or(prov_id);
+            return (
+                rest.to_string(),
+                prov_id.to_string(),
+                format!("{oauth_method}:{rest}"),
+                None,
+            );
+        }
         let colon_idx = requested_value.find(':');
         let slash_idx = requested_value.find('/');
         if let Some(s_idx) = slash_idx
@@ -975,14 +1153,10 @@ impl ProxyState {
             let pref = requested_value[..s_idx].to_ascii_lowercase();
             let rest = &requested_value[s_idx + 1..];
             if catalog.provider_prefixes.contains(&pref) || registry.by_id.contains_key(&pref) {
+                let target = self.apply_pinned_oauth_target(&pref, format!("{pref}:{rest}"));
                 self.last_requested_exposed_id = Some(rest.to_string());
                 self.current_provider_prefix = pref.clone();
-                return (
-                    rest.to_string(),
-                    pref.clone(),
-                    format!("{pref}:{rest}"),
-                    None,
-                );
+                return (rest.to_string(), pref, target, None);
             }
         }
         if let Some(c_idx) = colon_idx
@@ -991,28 +1165,23 @@ impl ProxyState {
             let pref = requested_value[..c_idx].to_ascii_lowercase();
             if catalog.provider_prefixes.contains(&pref) || registry.by_id.contains_key(&pref) {
                 let rest = &requested_value[c_idx + 1..];
+                let target = self.apply_pinned_oauth_target(&pref, requested_value.to_string());
                 self.last_requested_exposed_id = Some(rest.to_string());
-                self.current_provider_prefix = pref;
-                return (
-                    rest.to_string(),
-                    self.current_provider_prefix.clone(),
-                    requested_value.to_string(),
-                    None,
-                );
+                self.current_provider_prefix = pref.clone();
+                return (rest.to_string(), pref, target, None);
             }
         }
 
         let fallback_pref = forced_provider
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.current_provider_prefix().to_string());
+        let target = self.apply_pinned_oauth_target(
+            &fallback_pref,
+            format!("{fallback_pref}:{requested_value}"),
+        );
         self.last_requested_exposed_id = Some(requested_value.to_string());
         self.current_provider_prefix = fallback_pref.clone();
-        (
-            requested_value.to_string(),
-            fallback_pref.clone(),
-            format!("{fallback_pref}:{requested_value}"),
-            None,
-        )
+        (requested_value.to_string(), fallback_pref, target, None)
     }
 
     /// Convenience wrapper returning only the J-Code `<provider>:<model>` target for `requested_value`.
@@ -1055,6 +1224,34 @@ impl ProxyState {
                     }
                 });
             return (entry.id.clone(), provider_id);
+        }
+
+        if let Some((prov_id, _label, rest)) = parse_jcode_oauth_model_target(raw) {
+            let prefixed = format!("{prov_id}:{rest}");
+            if let Some(hit) = catalog
+                .route_by_provider_and_raw
+                .get(&prefixed)
+                .or_else(|| {
+                    catalog
+                        .route_by_provider_and_raw
+                        .get(&prefixed.to_ascii_lowercase())
+                })
+            {
+                return (hit.exposed_id.clone(), hit.provider_id.clone());
+            }
+            let exposed_id = catalog
+                .raw_bare_to_exposed
+                .get(rest)
+                .or_else(|| catalog.raw_bare_to_exposed.get(&rest.to_ascii_lowercase()))
+                .cloned()
+                .or_else(|| {
+                    catalog
+                        .model_by_id
+                        .get(&normalize_merge_key(rest))
+                        .map(|e| e.id.clone())
+                })
+                .unwrap_or_else(|| rest.to_string());
+            return (exposed_id, prov_id.to_string());
         }
 
         if let Some(hit) = catalog.route_by_provider_and_raw.get(raw).or_else(|| {
@@ -1157,6 +1354,12 @@ impl ProxyState {
             .and_then(|obj| obj.get("currentValue"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        // Sync pinned OAuth account only when `jcode` explicitly echoes `@<label>`; never clear
+        // the proxy's pinned account when `jcode` echoes a bare resolved model name.
+        if let Some((prov_id, Some(lbl), _)) = parse_jcode_oauth_model_target(raw_model_val) {
+            self.selected_oauth_account_by_provider
+                .insert(prov_id.to_string(), lbl.to_string());
+        }
         let mapped = if !raw_model_val.is_empty() {
             Some(self.map_raw_to_route(Some(raw_model_val)))
         } else {
@@ -1211,10 +1414,8 @@ impl ProxyState {
 
         let provider_opt = self
             .build_provider_config_option(&active_model_for_config, &active_provider_for_config);
-        let account_opt = self.build_antigravity_account_config_option(
-            &active_model_for_config,
-            &active_provider_for_config,
-        );
+        let account_opt =
+            self.build_account_config_option(&active_model_for_config, &active_provider_for_config);
 
         let mut rewritten_model_opt: Option<Value> = None;
         let mut other_options: Vec<Value> = Vec::new();
@@ -1679,8 +1880,9 @@ impl ProxyState {
     ///   with `[]` because J-Code rejects session-scoped MCP server arrays.
     /// - `session/prompt`: flushes `BridgeState` to disk so `mcp-bridge` / `agy-shim` see fresh
     ///   auth headers and `cwd`.
-    /// - `session/set_config_option`: translates `provider` switches into `model` routes, delegates
-    ///   reasoning options to `apply_reasoning_effort_request`, and resolves `model` IDs.
+    /// - `session/set_config_option`: translates `provider` and Claude/OpenAI OAuth `account`
+    ///   switches into `model` routes, delegates reasoning options to
+    ///   `apply_reasoning_effort_request`, and resolves `model` IDs.
     /// - `session/set_reasoning_effort` / `session/set_model`: translates effort/model targets into
     ///   J-Code `<provider>:<model>` routing strings.
     fn transform_inbound(&mut self, msg: Value) -> Value {
@@ -1789,6 +1991,59 @@ impl ProxyState {
                     p.insert("value".to_string(), Value::String(target));
                 }
                 return next;
+            }
+
+            // Translate valid Claude/OpenAI OAuth `account` selections into `model` targets (`<method>@<label>:<model>` or `<method>:<model>`).
+            if cfg_id == "account"
+                && let Some(val_str) = params.get("value").and_then(|v| v.as_str())
+            {
+                let active_provider = self.current_provider_prefix().to_ascii_lowercase();
+                if let Some(oauth_method) = jcode_oauth_method_for_provider(&active_provider) {
+                    let raw_val = val_str.trim();
+                    let active_exposed = self
+                        .last_requested_exposed_id
+                        .clone()
+                        .unwrap_or_else(|| self.current_exposed_model_id.clone());
+                    let eff = self.current_effort.clone();
+                    let target = if raw_val.eq_ignore_ascii_case("auto") {
+                        self.selected_oauth_account_by_provider
+                            .remove(&active_provider);
+                        let (_, _, resolved_target, _) = self.resolve_model_and_provider(
+                            &active_exposed,
+                            Some(&active_provider),
+                            &eff,
+                        );
+                        let raw_model = resolved_target
+                            .split_once(':')
+                            .map(|(_, rest)| rest)
+                            .unwrap_or(resolved_target.as_str());
+                        format!("{oauth_method}:{raw_model}")
+                    } else {
+                        let list =
+                            discover_jcode_oauth_accounts(&active_provider, &self.paths.jcode_dir);
+                        if let Some(matched) = list.accounts.iter().find(|acc| {
+                            acc.label == raw_val
+                                || acc.label.eq_ignore_ascii_case(raw_val)
+                                || (!acc.email.is_empty()
+                                    && acc.email.eq_ignore_ascii_case(raw_val))
+                        }) {
+                            self.selected_oauth_account_by_provider
+                                .insert(active_provider.clone(), matched.label.clone());
+                        }
+                        let (_, _, resolved_target, _) = self.resolve_model_and_provider(
+                            &active_exposed,
+                            Some(&active_provider),
+                            &eff,
+                        );
+                        resolved_target
+                    };
+                    let mut next = msg;
+                    if let Some(p) = next.get_mut("params").and_then(|v| v.as_object_mut()) {
+                        p.insert("configId".to_string(), Value::String("model".to_string()));
+                        p.insert("value".to_string(), Value::String(target));
+                    }
+                    return next;
+                }
             }
         }
 
@@ -2236,17 +2491,22 @@ impl ProxyState {
     // Part 5: Local `account` / `provider` switching (`config_option_update`)
     // -----------------------------------------------------------------------
 
-    /// Handles `session/set_config_option` for `"provider"` (validation) and `"account"` (local switch).
+    /// Handles `session/set_config_option` for `"provider"` (validation) and `"account"`
+    /// (Claude/OpenAI OAuth validation or Antigravity local switch).
     ///
     /// Returns `true` when the proxy consumed the request and sent the JSON-RPC response directly;
     /// returns `false` to let `transform_inbound` rewrite and forward the message to `jcode acp`:
     /// - `"provider"`: validates that the requested provider supports the active model and replies
     ///   with JSON-RPC `-32602` if invalid or empty; otherwise returns `false` so `transform_inbound`
     ///   rewrites it into a `model` switch (`<provider>:<model>`).
-    /// - `"account"`: matches the requested Antigravity account by value, alias, hash, or email,
-    ///   updates `ag_instance_state_path` (plus `antigravity_oauth.json` and `ag_active_path` only
-    ///   when `agy_shim_path` does not exist), resets the Antigravity runtime if the identity changed,
-    ///   replies with updated `configOptions`, and emits a `config_option_update` notification.
+    /// - `"account"` (`claude` / `openai`): validates `"auto"` or saved account label/email against
+    ///   `discover_jcode_oauth_accounts` (`-32602` if invalid) and returns `false` so
+    ///   `transform_inbound` rewrites it into `claude-oauth[@<label>]:<model>` or `openai-oauth...`.
+    /// - `"account"` (`antigravity`): matches the requested Antigravity account by value, alias,
+    ///   hash, or email, updates `ag_instance_state_path` (plus `antigravity_oauth.json` and
+    ///   `ag_active_path` only when `agy_shim_path` does not exist), resets the Antigravity runtime
+    ///   if the identity changed, replies with updated `configOptions`, and emits a
+    ///   `config_option_update` notification.
     fn handle_local_config_option(&mut self, msg: &Value) -> bool {
         if msg.get("method").and_then(|v| v.as_str()) != Some("session/set_config_option") {
             return false;
@@ -2316,6 +2576,52 @@ impl ProxyState {
         }
 
         if cfg_id != "account" {
+            return false;
+        }
+
+        // Claude/OpenAI J-Code OAuth accounts: validate locally, then return `false` so
+        // `transform_inbound` rewrites into `model = claude-oauth@<label>:<model>` / `openai-oauth@...`.
+        let active_provider = self.current_provider_prefix().to_ascii_lowercase();
+        if jcode_oauth_method_for_provider(&active_provider).is_some() {
+            let raw_val = params
+                .get("value")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let list = discover_jcode_oauth_accounts(&active_provider, &self.paths.jcode_dir);
+            let is_auto = !list.accounts.is_empty() && raw_val.eq_ignore_ascii_case("auto");
+            let matched = !raw_val.is_empty()
+                && list.accounts.iter().any(|acc| {
+                    acc.label == raw_val
+                        || acc.label.eq_ignore_ascii_case(raw_val)
+                        || (!acc.email.is_empty() && acc.email.eq_ignore_ascii_case(raw_val))
+                });
+            if list.accounts.is_empty() || (!is_auto && !matched) {
+                let avail = if list.accounts.is_empty() {
+                    "none".to_string()
+                } else {
+                    let mut vals = Vec::new();
+                    if list.accounts.len() >= 2 {
+                        vals.push("auto".to_string());
+                    }
+                    vals.extend(list.accounts.iter().map(|a| a.label.clone()));
+                    vals.join(", ")
+                };
+                let provider_title = if active_provider == "claude" {
+                    "Claude"
+                } else {
+                    "OpenAI"
+                };
+                self.emit_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {
+                        "code": JSONRPC_INVALID_PARAMS,
+                        "message": format!("Unknown {provider_title} account \"{raw_val}\". Available: {avail}")
+                    }
+                }));
+                return true;
+            }
             return false;
         }
 
@@ -3626,6 +3932,7 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         current_exposed_model_id,
         current_provider_prefix,
         selected_provider_by_model: HashMap::new(),
+        selected_oauth_account_by_provider: HashMap::new(),
         current_effort: "medium".to_string(),
         last_rewritten_config_options: Vec::new(),
         pending_reasoning_effort_reqs: HashMap::new(),

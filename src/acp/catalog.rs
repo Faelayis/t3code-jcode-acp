@@ -14,6 +14,7 @@
 // Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acpRegistryModelsToDiscover)
 // Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeModels, MAX_MODELS=256)
 
+use crate::accounts::discovery::natural_cmp;
 use crate::acp::labels::{
     EFFORT_SORT_ORDER, EFFORT_SUFFIX_RE, PREFERRED_EFFORT_ORDER, compare_model_names,
     extract_bare_model_slug, format_effort_label, is_excluded_model, normalize_merge_key,
@@ -429,30 +430,11 @@ pub fn load_catalog(
         }
     }
 
-    // Sort exposed entries by configured provider order first, then version/family via `compare_model_names`.
-    let provider_rank: HashMap<&str, usize> = ordered_provider_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| (p.as_str(), idx))
-        .collect();
+    // Populate display names before sorting so the exposed menu sorts directly by user-visible
+    // model name (`family` A->Z, newest version first, canonical base before tagged variants)
+    // across all providers, breaking ties with `natural_cmp(&a.id, &b.id)`.
+    // `ordered_provider_ids` still dictates each model's `primary_provider` and `Provider` menu order.
     let mut exposed_list: Vec<UnifiedModelEntry> = unified_by_key.into_values().collect();
-    exposed_list.sort_by(|a, b| {
-        let ra = provider_rank
-            .get(a.primary_provider.as_str())
-            .copied()
-            .unwrap_or(usize::MAX);
-        let rb = provider_rank
-            .get(b.primary_provider.as_str())
-            .copied()
-            .unwrap_or(usize::MAX);
-        ra.cmp(&rb).then_with(|| compare_model_names(&a.id, &b.id))
-    });
-
-    // Build reverse-lookup indexes covering exact/lowercase exposed IDs, raw slugs, and bare slugs.
-    let mut model_by_id = HashMap::new();
-    let mut route_by_provider_and_raw = HashMap::new();
-    let mut raw_bare_to_exposed = HashMap::new();
-
     for entry in &mut exposed_list {
         let display_slug = if entry.id.contains('/') && !entry.entry_key.contains(':') {
             extract_bare_model_slug(&entry.id)
@@ -460,7 +442,17 @@ pub fn load_catalog(
             entry.id.as_str()
         };
         entry.name = format_model_display_name(display_slug, Some(&name_resolver));
+    }
+    exposed_list.sort_by(|a, b| {
+        compare_model_names(&a.name, &b.name).then_with(|| natural_cmp(&a.id, &b.id))
+    });
 
+    // Build reverse-lookup indexes covering exact/lowercase exposed IDs, raw slugs, and bare slugs.
+    let mut model_by_id = HashMap::new();
+    let mut route_by_provider_and_raw = HashMap::new();
+    let mut raw_bare_to_exposed = HashMap::new();
+
+    for entry in &exposed_list {
         model_by_id.insert(entry.id.clone(), entry.clone());
         model_by_id.insert(entry.id.to_ascii_lowercase(), entry.clone());
         model_by_id
