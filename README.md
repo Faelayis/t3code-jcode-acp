@@ -6,6 +6,19 @@
 
 Single static Rust binary bridging **J-Code** into **T3 Code** over ACP stdio JSON-RPC — with unified multi-provider models, per-model `Provider`/`Account` menus, Streamable HTTP/SSE MCP multiplexing, and an isolated `agy-shim` wrapper.
 
+<p align="center">
+  <img src="assets/demo.gif" width="840" alt="T3 Code model picker with t3code-jcode-acp showing Reasoning Effort, Provider, Account submenus, and live model search" />
+</p>
+
+## What You Get in T3 Code
+
+Once installed, **J-Code** adds a dedicated tab in T3 Code's model picker:
+
+- **One searchable list across 55+ providers** — Browse models from Claude, OpenAI, Gemini, DeepSeek, Kimi, GLM, Qwen, Grok, OpenRouter, GitHub Copilot, and Ollama in one list with `Ctrl+1`–`Ctrl+9` shortcuts.
+- **Per-model `Provider`, `Account`, and `Reasoning Effort` menus** — Switch which provider serves a model, pick a T3/native Antigravity profile or J-Code OAuth account manually, or change reasoning effort mid-thread.
+- **Zero-token slash commands & `$skill` routing** — Run `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, and `/close` locally at 0 tokens; forward `/compact`, `/memory`, `/swarm`, `/model`, `/models`, and `/effort` to J-Code; and expand `$<skill>` from `.jcode`, `.agents`, `.claude`, `.codex`, `.gemini`, `.cursor`, `.opencode`, and Skillshare.
+- **Isolated per-thread daemons & MCP bridge** — Each T3 thread gets its own isolated daemon with `t3-code` and extra Streamable HTTP/SSE/stdio MCP servers via `mcp-bridge`, plus `agy-shim` profile isolation.
+
 ## Install
 
 **Linux / macOS (x64 & ARM64)**
