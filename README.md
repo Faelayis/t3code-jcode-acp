@@ -22,19 +22,31 @@ One static Rust executable (`t3code-jcode-acp`) handles every role via `argv[0]`
 
 ## Install
 
-### Prebuilt Binary (`cargo-dist`)
-
 **Linux / macOS / Raspberry Pi (ARM64 & x64):**
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Faelayis/t3code-jcode-acp/releases/latest/download/t3code-jcode-acp-installer.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Faelayis/t3code-jcode-acp/main/install.sh | bash
 t3code-jcode-acp install
 ```
+
+Pin a specific release tag with `T3CODE_JCODE_ACP_VERSION=v0.1.0`, or run the `cargo-dist` release script directly:
+`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Faelayis/t3code-jcode-acp/releases/latest/download/t3code-jcode-acp-installer.sh | sh`
 
 **Windows (PowerShell):**
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/Faelayis/t3code-jcode-acp/releases/latest/download/t3code-jcode-acp-installer.ps1 | iex"
+irm https://raw.githubusercontent.com/Faelayis/t3code-jcode-acp/main/install.ps1 | iex
+t3code-jcode-acp install
+```
+
+Or run the `cargo-dist` release script directly:
+`powershell -ExecutionPolicy Bypass -c "irm https://github.com/Faelayis/t3code-jcode-acp/releases/latest/download/t3code-jcode-acp-installer.ps1 | iex"`
+
+**npm / Bun:**
+
+```sh
+npm install -g t3code-jcode-acp
+# or: bun add -g t3code-jcode-acp
 t3code-jcode-acp install
 ```
 
