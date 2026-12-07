@@ -2,6 +2,33 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.2.0] - 2026-12-07
+
+### Features
+
+- [`e0a8695`](https://github.com/Faelayis/t3code-jcode-acp/commit/e0a8695dd11572c97da62bb225f0a9ce38088a68) Add uninstall scripts and hidden short URL aliases (@Faelayis)
+
+### Fixes
+
+- [`d56f42d`](https://github.com/Faelayis/t3code-jcode-acp/commit/d56f42da6273dbfee072285be3a972a33fe9f85c) Fix tilde backslash path assertion on POSIX (@Faelayis)
+
+### Changed
+
+- [`a891ac0`](https://github.com/Faelayis/t3code-jcode-acp/commit/a891ac0e7d3ef7b4dfaa50fff1e7dc6027709f3a) Remove accountSource setting and unify account discovery (@Faelayis)
+
+### Documentation
+
+- [`8d0c930`](https://github.com/Faelayis/t3code-jcode-acp/commit/8d0c93000f61381dd46edd8b71761101d859a5a9) Add animated T3 Code model picker demo to README (@Faelayis)
+- [`ad47561`](https://github.com/Faelayis/t3code-jcode-acp/commit/ad475610f412f74a318f08e83b8e8c40b2be55b7) Add auto-setup short installers and expand README package managers (@Faelayis)
+
+### Maintenance
+
+- [`3762a7a`](https://github.com/Faelayis/t3code-jcode-acp/commit/3762a7a86bdfc2a18036657133b319d21f5e6d5f) Match OAuth Auto or Default menu option to J-Code pool failover (@Faelayis)
+- [`44a6575`](https://github.com/Faelayis/t3code-jcode-acp/commit/44a6575b2565c66d3a2d06dfedc5b6b5330816c5) Fallback default model to highest-ranked provider (@Faelayis)
+- [`f6f95ef`](https://github.com/Faelayis/t3code-jcode-acp/commit/f6f95ef12bd846d95bfaf12caf2f3a4fe18a021d) Use Jcode display name, sort by model name, and add OAuth account menu (@Faelayis)
+- [`ee105ff`](https://github.com/Faelayis/t3code-jcode-acp/commit/ee105ff8fbb77a97b1946f8989cecca8b25fdbcb) Align with upstream refs, add PR tests, and document src modules (@Faelayis)
+
+**Full Changelog**: [`v0.1.2...v0.2.0`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.1.2...v0.2.0)
 ## [v0.1.2] - 2026-12-07
 
 ### Maintenance
