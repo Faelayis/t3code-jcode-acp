@@ -2,6 +2,15 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.1.2] - 2026-12-07
+
+### Maintenance
+
+- [`9252d74`](https://github.com/Faelayis/t3code-jcode-acp/commit/9252d7410fa2169e9819c3fadfecea3f1cc43a8a) Trim non-npm sections from published npm README (@Faelayis)
+- [`038f86d`](https://github.com/Faelayis/t3code-jcode-acp/commit/038f86df95cbf3e5ddf4688b4251308a3b493be7) Use v-prefixed release notes and npm OIDC (@Faelayis)
+- [`285bca2`](https://github.com/Faelayis/t3code-jcode-acp/commit/285bca200727198e6e7048c0e520ea763beea30a) Publish release installers via GitHub Pages (@Faelayis)
+
+**Full Changelog**: [`v0.1.1...v0.1.2`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.1.1...v0.1.2)
 ## [v0.1.1] - 2026-12-07
 
 ### Features
