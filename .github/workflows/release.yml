@@ -284,6 +284,28 @@ jobs:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
+      - name: Trim README for npm package
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          p = pathlib.Path("README.md")
+          text = p.read_text(encoding="utf-8")
+          for heading in ("Linux / macOS (x64 & ARM64)", "Windows (PowerShell)", "Cargo (from source)"):
+              text = re.sub(rf"\*\*{re.escape(heading)}\*\*\n```[\s\S]*?```\n\n", "", text)
+          text = re.sub(r" To pin a version, use [^\n]+", "", text)
+          text = re.sub(
+              r"# Linux / macOS \(Shell installer\)[\s\S]*?# npm / Bun / GitHub Packages / Cargo\n",
+              "# npm / Bun / GitHub Packages\n",
+              text,
+          )
+          text = text.replace(" / cargo uninstall t3code-jcode-acp", "")
+          text = re.sub(r"## Architecture\n[\s\S]*?(?=## Commands\n)", "", text)
+          for forbidden in ("Cargo (from source)", "Windows (PowerShell)", "Linux / macOS", "## Architecture"):
+              assert forbidden not in text, f"Unexpected section left in npm README: {forbidden}"
+          p.write_text(text, encoding="utf-8")
+          PY
       - id: cargo-dist
         shell: bash
         run: |
