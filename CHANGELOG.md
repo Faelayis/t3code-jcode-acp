@@ -2,6 +2,24 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [0.1.1] - 2026-12-07
+
+
+### Features
+
+- [`ac01e75`](https://github.com/Faelayis/t3code-jcode-acp/commit/ac01e7573703a632380963fce22c16857fd2447d) Add git-cliff changelog pipeline and compatibility matrix (@Faelayis)
+- [`803a8ae`](https://github.com/Faelayis/t3code-jcode-acp/commit/803a8ae3ea91868302f01d9d84a2105b8f7184a9) Add optional t3code and jcode reference submodules (@Faelayis)
+- [`8d3ca32`](https://github.com/Faelayis/t3code-jcode-acp/commit/8d3ca327be84bb75bbf7ee3caacc694c9d40b882) Add release dispatch workflow, GitHub Packages, changelog, and harness benchmark (@Faelayis)
+- [`9e42465`](https://github.com/Faelayis/t3code-jcode-acp/commit/9e42465ee7444f62a9eee4e9e776d4914204b30e) Add npm publish config and curl/irm install scripts (@Faelayis)
+
+
+### Changed
+
+- [`924c96e`](https://github.com/Faelayis/t3code-jcode-acp/commit/924c96e6e2a4eb2220a6a107337a0ffc374c5281) Clean up repository root layout (@Faelayis)
+
+
+**Compare**: [`v0.1.0...v0.1.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.1.0...v0.1.1)
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
