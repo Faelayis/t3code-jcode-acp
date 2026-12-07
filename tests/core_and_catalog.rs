@@ -422,9 +422,16 @@ fn paths_t3code_home_tilde_expansion_managed_agy_and_manifest_aliases() {
         expand_home_path("~/sub/dir", &home),
         home.join("sub").join("dir")
     );
+    assert_eq!(expand_home_path("~\\win", &home), home.join("win"));
+    #[cfg(windows)]
     assert_eq!(
         expand_home_path("~\\win\\dir", &home),
         home.join("win").join("dir")
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        expand_home_path("~\\win\\dir", &home),
+        home.join("win\\dir")
     );
 
     // T3CODE_HOME (~-prefixed) takes precedence over T3_HOME in subprocess execution
