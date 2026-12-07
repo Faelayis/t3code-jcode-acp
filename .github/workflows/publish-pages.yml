@@ -71,6 +71,83 @@ jobs:
           cp installers/t3code-jcode-acp-installer.sh _site/install.sh
           cp installers/t3code-jcode-acp-installer.ps1 _site/install.ps1
 
+          cat <<'HOOK' >> _site/install.sh
+
+          if [ "${T3CODE_JCODE_NO_SETUP:-0}" != "1" ]; then
+              _t3j_dir=""
+              for _t3j_cand in \
+                  "${T3CODE_JCODE_ACP_INSTALL_DIR:+${T3CODE_JCODE_ACP_INSTALL_DIR}/bin}" \
+                  "${CARGO_DIST_FORCE_INSTALL_DIR:+${CARGO_DIST_FORCE_INSTALL_DIR}/bin}" \
+                  "${T3CODE_JCODE_ACP_UNMANAGED_INSTALL:-}" \
+                  "${T3CODE_JCODE_ACP_UNMANAGED_INSTALL:+${T3CODE_JCODE_ACP_UNMANAGED_INSTALL}/bin}" \
+                  "${CARGO_HOME:-${HOME:-}/.cargo}/bin"; do
+                  if [ -n "$_t3j_cand" ] && [ -x "$_t3j_cand/t3code-jcode-acp" ]; then
+                      _t3j_dir="$_t3j_cand"
+                      break
+                  fi
+              done
+              _t3j_setup_args=""
+              if [ "${PRINT_QUIET:-0}" = "1" ]; then
+                  _t3j_setup_args="--quiet"
+              fi
+              if [ -n "$_t3j_dir" ]; then
+                  # shellcheck disable=SC2086
+                  PATH="$_t3j_dir:${PATH:-}" "$_t3j_dir/t3code-jcode-acp" install $_t3j_setup_args || exit 1
+              elif command -v t3code-jcode-acp >/dev/null 2>&1; then
+                  # shellcheck disable=SC2086
+                  t3code-jcode-acp install $_t3j_setup_args || exit 1
+              fi
+          fi
+          HOOK
+
+          cat <<'HOOK' >> _site/install.ps1
+
+          if ($env:T3CODE_JCODE_NO_SETUP -ne "1") {
+            & {
+              $candidates = @()
+              if ($env:T3CODE_JCODE_ACP_INSTALL_DIR) { $candidates += (Join-Path $env:T3CODE_JCODE_ACP_INSTALL_DIR "bin") }
+              if ($env:CARGO_DIST_FORCE_INSTALL_DIR) { $candidates += (Join-Path $env:CARGO_DIST_FORCE_INSTALL_DIR "bin") }
+              if ($env:T3CODE_JCODE_ACP_UNMANAGED_INSTALL) {
+                $candidates += $env:T3CODE_JCODE_ACP_UNMANAGED_INSTALL
+                $candidates += (Join-Path $env:T3CODE_JCODE_ACP_UNMANAGED_INSTALL "bin")
+              }
+              $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } elseif ($HOME) { Join-Path $HOME ".cargo" } else { $null }
+              if ($cargoHome) { $candidates += (Join-Path $cargoHome "bin") }
+
+              $t3jDir = $null
+              $t3jBin = $null
+              foreach ($cand in $candidates) {
+                $exe = Join-Path $cand "t3code-jcode-acp.exe"
+                if (Test-Path -LiteralPath $exe) {
+                  $t3jDir = $cand
+                  $t3jBin = $exe
+                  break
+                }
+              }
+
+              if ($t3jBin) {
+                $pathParts = @($env:Path -split ';')
+                if (-not ($pathParts -contains $t3jDir)) {
+                  $env:Path = "$t3jDir;$env:Path"
+                }
+                & $t3jBin install
+                if ($LASTEXITCODE -ne 0) {
+                  throw "t3code-jcode-acp install failed with exit code $LASTEXITCODE"
+                }
+              } elseif (Get-Command "t3code-jcode-acp" -ErrorAction SilentlyContinue) {
+                & t3code-jcode-acp install
+                if ($LASTEXITCODE -ne 0) {
+                  throw "t3code-jcode-acp install failed with exit code $LASTEXITCODE"
+                }
+              }
+            }
+          }
+          HOOK
+
+          sh -n _site/install.sh
+          cp _site/install.sh _site/i.sh
+          cp _site/install.ps1 _site/i.ps1
+
           cat > _site/index.html <<EOF
           <!doctype html>
           <html lang="en">
@@ -98,7 +175,7 @@ jobs:
           {
             echo "### Published GitHub Pages Installers (\`${PUBLISHED_TAG}\`)"
             echo '```text'
-            sha256sum _site/install.sh _site/install.ps1
+            sha256sum _site/i.sh _site/i.ps1 _site/install.sh _site/install.ps1
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload GitHub Pages artifact
