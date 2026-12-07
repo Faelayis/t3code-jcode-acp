@@ -146,7 +146,229 @@ jobs:
 
           sh -n _site/install.sh
           cp _site/install.sh _site/i.sh
+          cp _site/install.sh _site/i
+          cp _site/install.sh _site/install
           cp _site/install.ps1 _site/i.ps1
+
+          cat <<'UNINSTALL_SH' > _site/uninstall.sh
+          #!/bin/sh
+          set -eu
+
+          _purge=0
+          _dry_run=0
+          if [ "${T3CODE_JCODE_PURGE:-0}" = "1" ]; then _purge=1; fi
+          if [ "${T3CODE_JCODE_DRY_RUN:-0}" = "1" ]; then _dry_run=1; fi
+
+          for _arg in "$@"; do
+              case "$_arg" in
+                  --purge) _purge=1 ;;
+                  --dry-run) _dry_run=1 ;;
+                  -h|--help)
+                      cat <<'EOF'
+          t3code-jcode-acp uninstaller
+
+          Usage:
+            curl -fsSL https://faelayis.github.io/t3code-jcode-acp/uninstall.sh | sh
+            curl -fsSL https://faelayis.github.io/t3code-jcode-acp/uninstall.sh | sh -s -- [--purge] [--dry-run]
+
+          Env:
+            T3CODE_JCODE_PURGE=1     Also remove wrapper config & state files
+            T3CODE_JCODE_DRY_RUN=1   Preview without deleting files
+          EOF
+                      exit 0
+                      ;;
+                  *)
+                      echo "Unknown option: $_arg" >&2
+                      exit 1
+                      ;;
+              esac
+          done
+
+          _t3j_bin=""
+          for _cand in \
+              "${T3CODE_JCODE_ACP_INSTALL_DIR:+${T3CODE_JCODE_ACP_INSTALL_DIR}/bin/t3code-jcode-acp}" \
+              "${CARGO_DIST_FORCE_INSTALL_DIR:+${CARGO_DIST_FORCE_INSTALL_DIR}/bin/t3code-jcode-acp}" \
+              "${T3CODE_JCODE_ACP_UNMANAGED_INSTALL:+${T3CODE_JCODE_ACP_UNMANAGED_INSTALL}/t3code-jcode-acp}" \
+              "${T3CODE_JCODE_ACP_UNMANAGED_INSTALL:+${T3CODE_JCODE_ACP_UNMANAGED_INSTALL}/bin/t3code-jcode-acp}" \
+              "${CARGO_HOME:-${HOME:-}/.cargo}/bin/t3code-jcode-acp"; do
+              if [ -n "$_cand" ] && [ -x "$_cand" ]; then
+                  _t3j_bin="$_cand"
+                  break
+              fi
+          done
+          if [ -z "$_t3j_bin" ] && command -v t3code-jcode-acp >/dev/null 2>&1; then
+              _t3j_bin="$(command -v t3code-jcode-acp)"
+          fi
+
+          if [ -n "$_t3j_bin" ]; then
+              set -- uninstall
+              if [ "$_purge" = "1" ]; then set -- "$@" --purge; fi
+              if [ "$_dry_run" = "1" ]; then set -- "$@" --dry-run; fi
+              "$_t3j_bin" "$@"
+          else
+              echo "t3code-jcode-acp binary not found; skipping config cleanup."
+          fi
+
+          _removed_any=0
+          for _dir in \
+              "${T3CODE_JCODE_ACP_INSTALL_DIR:+${T3CODE_JCODE_ACP_INSTALL_DIR}/bin}" \
+              "${CARGO_DIST_FORCE_INSTALL_DIR:+${CARGO_DIST_FORCE_INSTALL_DIR}/bin}" \
+              "${T3CODE_JCODE_ACP_UNMANAGED_INSTALL:-}" \
+              "${T3CODE_JCODE_ACP_UNMANAGED_INSTALL:+${T3CODE_JCODE_ACP_UNMANAGED_INSTALL}/bin}" \
+              "${CARGO_HOME:-${HOME:-}/.cargo}/bin"; do
+              if [ -z "$_dir" ]; then continue; fi
+              _bin="$_dir/t3code-jcode-acp"
+              if [ -e "$_bin" ] || [ -L "$_bin" ]; then
+                  if [ "$_dry_run" = "1" ]; then
+                      echo "[dry-run] Would remove $_bin"
+                  else
+                      rm -f "$_bin"
+                      echo "Removed $_bin"
+                  fi
+                  _removed_any=1
+              fi
+              for _old in "$_dir"/t3code-jcode-acp.old.*; do
+                  if [ -e "$_old" ]; then
+                      if [ "$_dry_run" = "1" ]; then
+                          echo "[dry-run] Would remove $_old"
+                      else
+                          rm -f "$_old"
+                          echo "Removed $_old"
+                      fi
+                      _removed_any=1
+                  fi
+              done
+          done
+
+          _receipt_dir="${XDG_CONFIG_HOME:-${HOME:-}/.config}/t3code-jcode-acp"
+          _receipt="$_receipt_dir/t3code-jcode-acp-receipt.json"
+          if [ -e "$_receipt" ]; then
+              if [ "$_dry_run" = "1" ]; then
+                  echo "[dry-run] Would remove $_receipt"
+              else
+                  rm -f "$_receipt"
+                  rmdir "$_receipt_dir" 2>/dev/null || true
+                  echo "Removed $_receipt"
+              fi
+          fi
+
+          if [ "$_dry_run" = "0" ] && command -v t3code-jcode-acp >/dev/null 2>&1; then
+              _remaining="$(command -v t3code-jcode-acp)"
+              echo "Note: t3code-jcode-acp is still available at $_remaining (possibly installed via a package manager)."
+              echo "Remove it with your package manager (e.g. npm uninstall -g t3code-jcode-acp, bun remove -g t3code-jcode-acp, cargo uninstall t3code-jcode-acp)."
+          elif [ "$_removed_any" = "0" ] && [ -z "$_t3j_bin" ]; then
+              echo "Nothing to uninstall."
+          fi
+          UNINSTALL_SH
+
+          cat <<'UNINSTALL_PS1' > _site/uninstall.ps1
+          & {
+            $purge = ($env:T3CODE_JCODE_PURGE -eq "1")
+            $dryRun = ($env:T3CODE_JCODE_DRY_RUN -eq "1")
+
+            $candidates = @()
+            if ($env:T3CODE_JCODE_ACP_INSTALL_DIR) { $candidates += (Join-Path $env:T3CODE_JCODE_ACP_INSTALL_DIR "bin") }
+            if ($env:CARGO_DIST_FORCE_INSTALL_DIR) { $candidates += (Join-Path $env:CARGO_DIST_FORCE_INSTALL_DIR "bin") }
+            if ($env:T3CODE_JCODE_ACP_UNMANAGED_INSTALL) {
+              $candidates += $env:T3CODE_JCODE_ACP_UNMANAGED_INSTALL
+              $candidates += (Join-Path $env:T3CODE_JCODE_ACP_UNMANAGED_INSTALL "bin")
+            }
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } elseif ($HOME) { Join-Path $HOME ".cargo" } else { $null }
+            if ($cargoHome) { $candidates += (Join-Path $cargoHome "bin") }
+
+            $seenDirs = @{}
+            $uniqueDirs = @()
+            foreach ($d in $candidates) {
+              if ($d -and -not $seenDirs.ContainsKey($d.ToLowerInvariant())) {
+                $seenDirs[$d.ToLowerInvariant()] = $true
+                $uniqueDirs += $d
+              }
+            }
+
+            $t3jBin = $null
+            foreach ($d in $uniqueDirs) {
+              $exe = Join-Path $d "t3code-jcode-acp.exe"
+              if (Test-Path -LiteralPath $exe) {
+                $t3jBin = $exe
+                break
+              }
+            }
+            if (-not $t3jBin) {
+              $cmd = Get-Command "t3code-jcode-acp" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($cmd) { $t3jBin = $cmd.Source }
+            }
+
+            if ($t3jBin) {
+              $uninstallArgs = @("uninstall")
+              if ($purge) { $uninstallArgs += "--purge" }
+              if ($dryRun) { $uninstallArgs += "--dry-run" }
+              & $t3jBin @uninstallArgs
+              if ($LASTEXITCODE -ne 0) {
+                throw "t3code-jcode-acp uninstall failed with exit code $LASTEXITCODE"
+              }
+            } else {
+              Write-Output "t3code-jcode-acp binary not found; skipping config cleanup."
+            }
+
+            $removedAny = $false
+            foreach ($d in $uniqueDirs) {
+              $exe = Join-Path $d "t3code-jcode-acp.exe"
+              if (Test-Path -LiteralPath $exe) {
+                if ($dryRun) {
+                  Write-Output "[dry-run] Would remove $exe"
+                } else {
+                  Remove-Item -LiteralPath $exe -Force
+                  Write-Output "Removed $exe"
+                }
+                $removedAny = $true
+              }
+              if (Test-Path -LiteralPath $d) {
+                Get-ChildItem -LiteralPath $d -Filter "t3code-jcode-acp.exe.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
+                  if ($dryRun) {
+                    Write-Output "[dry-run] Would remove $($_.FullName)"
+                  } else {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                    Write-Output "Removed $($_.FullName)"
+                  }
+                  $removedAny = $true
+                }
+              }
+            }
+
+            $receiptBase = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { $env:LOCALAPPDATA }
+            if ($receiptBase) {
+              $receiptDir = Join-Path $receiptBase "t3code-jcode-acp"
+              $receipt = Join-Path $receiptDir "t3code-jcode-acp-receipt.json"
+              if (Test-Path -LiteralPath $receipt) {
+                if ($dryRun) {
+                  Write-Output "[dry-run] Would remove $receipt"
+                } else {
+                  Remove-Item -LiteralPath $receipt -Force
+                  if (-not (Get-ChildItem -LiteralPath $receiptDir -Force -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $receiptDir -Force -ErrorAction SilentlyContinue
+                  }
+                  Write-Output "Removed $receipt"
+                }
+              }
+            }
+
+            if (-not $dryRun) {
+              $remaining = Get-Command "t3code-jcode-acp" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($remaining) {
+                Write-Output "Note: t3code-jcode-acp is still available at $($remaining.Source) (possibly installed via a package manager)."
+                Write-Output "Remove it with your package manager (e.g. npm uninstall -g t3code-jcode-acp, bun remove -g t3code-jcode-acp, cargo uninstall t3code-jcode-acp)."
+              } elseif (-not $removedAny -and -not $t3jBin) {
+                Write-Output "Nothing to uninstall."
+              }
+            }
+          }
+          UNINSTALL_PS1
+
+          sh -n _site/uninstall.sh
+          cp _site/uninstall.sh _site/u.sh
+          cp _site/uninstall.sh _site/u
+          cp _site/uninstall.sh _site/uninstall
+          cp _site/uninstall.ps1 _site/u.ps1
 
           cat > _site/index.html <<EOF
           <!doctype html>
@@ -175,7 +397,7 @@ jobs:
           {
             echo "### Published GitHub Pages Installers (\`${PUBLISHED_TAG}\`)"
             echo '```text'
-            sha256sum _site/i.sh _site/i.ps1 _site/install.sh _site/install.ps1
+            sha256sum _site/install.sh _site/install.ps1 _site/uninstall.sh _site/uninstall.ps1 _site/i.sh _site/i.ps1 _site/u.sh _site/u.ps1
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload GitHub Pages artifact
