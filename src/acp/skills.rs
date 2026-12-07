@@ -1,0 +1,685 @@
+use crate::acp::types::DiscoveredSkill;
+use crate::core::paths::AppPaths;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+pub const PROJECT_SKILL_SUBDIRS: &[&[&str]] = &[
+    &[".jcode", "skills"],
+    &[".agents", "skills"],
+    &[".claude", "skills"],
+    &[".claude", "commands"],
+    &[".codex", "skills"],
+    &[".gemini", "skills"],
+    &[".cursor", "skills"],
+    &[".opencode", "skills"],
+];
+
+pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
+    "ag", "usage", "tokens", "close", "swarm", "compact", "memory", "auth", "doctor", "mcp",
+    "version", "model", "models", "effort", "clear", "help", "status", "config", "new", "resume",
+    "quit", "exit", "login", "logout", "reload", "provider", "skills",
+];
+
+pub fn is_builtin_slash_command(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    BUILTIN_SLASH_COMMANDS.contains(&lower.as_str())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandInputHint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvailableCommand {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<CommandInputHint>,
+}
+
+pub fn ag_command() -> AvailableCommand {
+    AvailableCommand {
+        name: "ag".to_string(),
+        description: Some(
+            "List or switch Google Antigravity account (<alias|email|number|jcode>, sync, --live)"
+                .to_string(),
+        ),
+        input: Some(CommandInputHint {
+            hint: Some(
+                "list | --live | <alias|email|number|jcode> | sync | source <auto|t3|jcode>"
+                    .to_string(),
+            ),
+        }),
+    }
+}
+
+pub fn usage_command() -> AvailableCommand {
+    AvailableCommand {
+        name: "usage".to_string(),
+        description: Some(
+            "Show live usage limits for the active model's provider (or /usage all for every provider)"
+                .to_string(),
+        ),
+        input: Some(CommandInputHint {
+            hint: Some("[all | <provider>]".to_string()),
+        }),
+    }
+}
+
+pub fn extra_slash_commands() -> Vec<AvailableCommand> {
+    let specs: &[(&str, &str, Option<&str>)] = &[
+        (
+            "status",
+            "Show active J-Code session status, model, effort, account, and skills count (0 tokens)",
+            None,
+        ),
+        (
+            "help",
+            "Show available J-Code slash commands and $skill usage (0 tokens)",
+            None,
+        ),
+        (
+            "reload",
+            "Rescan project and global skills and refresh commands in T3 Code (0 tokens)",
+            None,
+        ),
+        (
+            "clear",
+            "Clear J-Code & T3 model caches and reload available models (0 tokens)",
+            Some("[models | cache]"),
+        ),
+        (
+            "skills",
+            "List discovered project and global skills for the active workspace (0 tokens)",
+            Some("[project | all | <filter>]"),
+        ),
+        (
+            "provider",
+            "Inspect or configure J-Code providers & account source (0 tokens)",
+            Some(
+                "[list | source <auto|t3|jcode> | enable <id> | disable <id> | only <ids> | reset]",
+            ),
+        ),
+        (
+            "swarm",
+            "Check jcode swarm status or parallelize work across swarm workers",
+            Some("status | <task to parallelize>"),
+        ),
+        (
+            "compact",
+            "Summarize and compact the current jcode session context",
+            None,
+        ),
+        (
+            "memory",
+            "Search, list, or save notes in jcode memory",
+            Some("[search <query> | list | save <note>]"),
+        ),
+        (
+            "auth",
+            "Show jcode authentication status for all providers (0 tokens)",
+            None,
+        ),
+        (
+            "doctor",
+            "Run jcode auth & provider health diagnostics (0 tokens)",
+            None,
+        ),
+        ("mcp", "List configured jcode MCP servers (0 tokens)", None),
+        (
+            "version",
+            "Show t3code-jcode-acp and jcode CLI versions (0 tokens)",
+            None,
+        ),
+        (
+            "tokens",
+            "Toggle per-turn token summary footer (on | off | status)",
+            Some("on | off | status"),
+        ),
+        (
+            "close",
+            "Close this J-Code ACP process tree now to free RAM (send any message later to resume)",
+            None,
+        ),
+    ];
+
+    specs
+        .iter()
+        .map(|(name, desc, hint)| AvailableCommand {
+            name: (*name).to_string(),
+            description: Some((*desc).to_string()),
+            input: hint.map(|h| CommandInputHint {
+                hint: Some(h.to_string()),
+            }),
+        })
+        .collect()
+}
+
+pub fn get_project_skill_roots(cwd: &str) -> Vec<PathBuf> {
+    if cwd.is_empty() {
+        return Vec::new();
+    }
+    let base = Path::new(cwd);
+    PROJECT_SKILL_SUBDIRS
+        .iter()
+        .map(|parts| {
+            let mut p = base.to_path_buf();
+            for part in *parts {
+                p.push(part);
+            }
+            p
+        })
+        .collect()
+}
+
+pub fn get_skill_search_roots(session_cwd: &str, paths: &AppPaths) -> Vec<PathBuf> {
+    let mut roots = get_project_skill_roots(session_cwd);
+    roots.push(paths.jcode_dir.join("skills"));
+    roots.push(paths.home_dir.join(".agents").join("skills"));
+    roots.push(paths.home_dir.join(".claude").join("skills"));
+    roots.push(paths.home_dir.join(".claude").join("commands"));
+    if cfg!(windows) {
+        roots.push(paths.appdata.join("skillshare").join("skills"));
+    } else {
+        roots.push(
+            paths
+                .home_dir
+                .join(".config")
+                .join("skillshare")
+                .join("skills"),
+        );
+        roots.push(
+            paths
+                .home_dir
+                .join(".local")
+                .join("share")
+                .join("skillshare")
+                .join("skills"),
+        );
+    }
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for r in roots {
+        if seen.insert(r.clone()) {
+            unique.push(r);
+        }
+    }
+    unique
+}
+
+static FRONTMATTER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^---\r?\n([\s\S]*?)\r?\n---").expect("valid regex"));
+static FM_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9_-]+)\s*:\s*(.*)$").expect("valid regex"));
+static LEADING_DOLLAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*\$([a-zA-Z0-9][a-zA-Z0-9_-]*)(?:\s+([\s\S]*))?$").expect("valid regex")
+});
+static INLINE_DOLLAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|\s)\$([a-zA-Z0-9][a-zA-Z0-9_-]*)(?:$|\s|[.,!?:;])").expect("valid regex")
+});
+static USER_REQ_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(<user_request>\r?\n?)([\s\S]*?)(\r?\n?</user_request>)").expect("valid regex")
+});
+
+pub fn parse_skill_frontmatter(skill_file_path: &Path) -> HashMap<String, String> {
+    let mut fm = HashMap::new();
+    let Ok(raw) = fs::read_to_string(skill_file_path) else {
+        return fm;
+    };
+    let Some(caps) = FRONTMATTER_RE.captures(&raw) else {
+        return fm;
+    };
+    for line in caps[1].lines() {
+        let line = line.trim_end_matches('\r');
+        let Some(m) = FM_LINE_RE.captures(line) else {
+            continue;
+        };
+        let key = m[1].to_string();
+        let mut val = m[2].trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        fm.insert(key, val.to_string());
+    }
+    fm
+}
+
+pub fn discover_skills_in_roots(roots: &[PathBuf]) -> Vec<DiscoveredSkill> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut add_skill_file = |skill_file: &Path, fallback_name: &str| {
+        if !skill_file.exists() {
+            return;
+        }
+        let fm = parse_skill_frontmatter(skill_file);
+        let name = fm
+            .get("name")
+            .map(String::as_str)
+            .unwrap_or(fallback_name)
+            .trim()
+            .to_string();
+        if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+            return;
+        }
+        found.push(DiscoveredSkill {
+            name,
+            description: fm
+                .get("description")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            path: skill_file.to_string_lossy().into_owned(),
+        });
+    };
+
+    for root in roots {
+        if !root.exists() {
+            continue;
+        }
+        let is_commands_dir = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("commands"));
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
+            if is_commands_dir && ft.is_file() && entry_name.to_ascii_lowercase().ends_with(".md") {
+                let fallback = entry_name[..entry_name.len() - 3].to_string();
+                add_skill_file(&entry.path(), &fallback);
+                continue;
+            }
+            if !ft.is_dir() && !ft.is_symlink() {
+                continue;
+            }
+            let direct_file = entry.path().join("SKILL.md");
+            if direct_file.exists() {
+                add_skill_file(&direct_file, &entry_name);
+                continue;
+            }
+            if let Ok(subs) = fs::read_dir(entry.path()) {
+                for sub in subs.flatten() {
+                    let Ok(sft) = sub.file_type() else {
+                        continue;
+                    };
+                    let sub_name = sub.file_name().to_string_lossy().into_owned();
+                    if is_commands_dir
+                        && sft.is_file()
+                        && sub_name.to_ascii_lowercase().ends_with(".md")
+                    {
+                        let fallback = sub_name[..sub_name.len() - 3].to_string();
+                        add_skill_file(&sub.path(), &fallback);
+                        continue;
+                    }
+                    if !sft.is_dir() && !sft.is_symlink() {
+                        continue;
+                    }
+                    add_skill_file(&sub.path().join("SKILL.md"), &sub_name);
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn find_skill_file_path(
+    skill_name: &str,
+    session_cwd: &str,
+    paths: &AppPaths,
+) -> Option<String> {
+    let roots = get_skill_search_roots(session_cwd, paths);
+    let target = skill_name.to_ascii_lowercase();
+    for root in roots {
+        if !root.exists() {
+            continue;
+        }
+        let is_commands_dir = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("commands"));
+        let direct = root.join(skill_name).join("SKILL.md");
+        if direct.exists() {
+            return Some(direct.to_string_lossy().into_owned());
+        }
+        if is_commands_dir {
+            let direct_md = root.join(format!("{skill_name}.md"));
+            if direct_md.exists() {
+                return Some(direct_md.to_string_lossy().into_owned());
+            }
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
+            if is_commands_dir
+                && ft.is_file()
+                && entry_name.eq_ignore_ascii_case(&format!("{target}.md"))
+            {
+                return Some(entry.path().to_string_lossy().into_owned());
+            }
+            if !ft.is_dir() && !ft.is_symlink() {
+                continue;
+            }
+            if entry_name.eq_ignore_ascii_case(&target) {
+                let p = entry.path().join("SKILL.md");
+                if p.exists() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+            let nested = entry.path().join(skill_name).join("SKILL.md");
+            if nested.exists() {
+                return Some(nested.to_string_lossy().into_owned());
+            }
+            if is_commands_dir {
+                let nested_md = entry.path().join(format!("{skill_name}.md"));
+                if nested_md.exists() {
+                    return Some(nested_md.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn build_normalized_available_commands(
+    raw_commands: Option<&[Value]>,
+    known_commands: &mut HashSet<String>,
+    session_cwd: &str,
+    paths: &AppPaths,
+) -> Vec<Value> {
+    let existing = raw_commands.unwrap_or(&[]);
+    let mut normalized: Vec<Value> = Vec::with_capacity(existing.len());
+
+    for c in existing {
+        let Some(obj) = c.as_object() else {
+            normalized.push(c.clone());
+            continue;
+        };
+        let Some(raw_name) = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            normalized.push(c.clone());
+            continue;
+        };
+        let bare = raw_name.strip_prefix('$').unwrap_or(raw_name);
+        known_commands.insert(bare.to_string());
+        known_commands.insert(bare.to_ascii_lowercase());
+
+        let mut next = obj.clone();
+        if !is_builtin_slash_command(bare) {
+            let skill_path = find_skill_file_path(bare, session_cwd, paths);
+            let base_desc = obj
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let desc = match skill_path {
+                Some(sp) if !base_desc.is_empty() => format!("{base_desc} ({sp})"),
+                Some(sp) => sp,
+                None => base_desc.to_string(),
+            };
+            next.insert("name".to_string(), Value::String(format!("${bare}")));
+            if !desc.is_empty() {
+                next.insert("description".to_string(), Value::String(desc));
+            }
+        } else {
+            next.insert("name".to_string(), Value::String(bare.to_string()));
+        }
+        normalized.push(Value::Object(next));
+    }
+
+    let mut existing_names: HashSet<String> = normalized
+        .iter()
+        .filter_map(|v| {
+            v.get("name")
+                .and_then(|n| n.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+        })
+        .collect();
+
+    for discovered in discover_skills_in_roots(&get_skill_search_roots(session_cwd, paths)) {
+        let dollar_name = format!("${}", discovered.name);
+        if existing_names.contains(&dollar_name.to_ascii_lowercase())
+            || existing_names.contains(&discovered.name.to_ascii_lowercase())
+        {
+            continue;
+        }
+        known_commands.insert(discovered.name.clone());
+        known_commands.insert(discovered.name.to_ascii_lowercase());
+        existing_names.insert(dollar_name.to_ascii_lowercase());
+        let desc = if discovered.description.is_empty() {
+            discovered.path
+        } else {
+            format!("{} ({})", discovered.description, discovered.path)
+        };
+        normalized.push(json!({
+            "name": dollar_name,
+            "description": desc,
+            "input": { "hint": "request for this skill (optional)" }
+        }));
+    }
+
+    let mut injected = Vec::new();
+    let mut all_local = vec![ag_command(), usage_command()];
+    all_local.extend(extra_slash_commands());
+    for cmd in all_local {
+        if !existing_names.contains(&cmd.name.to_ascii_lowercase())
+            && let Ok(val) = serde_json::to_value(cmd)
+        {
+            injected.push(val);
+        }
+    }
+    injected.extend(normalized);
+    injected
+}
+
+enum ResolvedSkillKind {
+    Builtin(String),
+    Skill {
+        name: String,
+        skill_path: Option<String>,
+    },
+}
+
+fn resolve_skill(
+    name: &str,
+    known_commands: &HashSet<String>,
+    session_cwd: &str,
+    paths: &AppPaths,
+) -> Option<ResolvedSkillKind> {
+    let lower = name.to_ascii_lowercase();
+    if is_builtin_slash_command(&lower) {
+        return Some(ResolvedSkillKind::Builtin(name.to_string()));
+    }
+    let skill_path = find_skill_file_path(name, session_cwd, paths);
+    if skill_path.is_some() || known_commands.contains(name) || known_commands.contains(&lower) {
+        return Some(ResolvedSkillKind::Skill {
+            name: name.to_string(),
+            skill_path,
+        });
+    }
+    None
+}
+
+pub fn rewrite_user_message_dollar_skills(
+    segment: &str,
+    known_commands: &HashSet<String>,
+    session_cwd: &str,
+    paths: &AppPaths,
+) -> String {
+    if !segment.contains('$') {
+        return segment.to_string();
+    }
+    if let Some(caps) = LEADING_DOLLAR_RE.captures(segment) {
+        let name = &caps[1];
+        if let Some(resolved) = resolve_skill(name, known_commands, session_cwd, paths) {
+            let rest = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+            return match resolved {
+                ResolvedSkillKind::Builtin(b) => {
+                    if rest.is_empty() {
+                        format!("/{b}")
+                    } else {
+                        format!("/{b} {rest}")
+                    }
+                }
+                ResolvedSkillKind::Skill { name, skill_path } => {
+                    let path_hint = skill_path
+                        .map(|p| format!(" (from {p})"))
+                        .unwrap_or_default();
+                    if rest.is_empty() {
+                        format!(
+                            "Load and run the \"{name}\" skill{path_hint} via skill_manage (or read its SKILL.md) now."
+                        )
+                    } else {
+                        format!(
+                            "Load and use the \"{name}\" skill{path_hint} via skill_manage (or read its SKILL.md) for this request:\n{rest}"
+                        )
+                    }
+                }
+            };
+        }
+    }
+
+    // Inline occurrences (preserving trailing delimiter, unlike JS lookahead)
+    let mut out = String::with_capacity(segment.len());
+    let mut last_idx = 0usize;
+    for caps in INLINE_DOLLAR_RE.captures_iter(segment) {
+        let m = caps.get(0).unwrap();
+        let pre = &caps[1];
+        let name = &caps[2];
+        let end_of_name = caps.get(2).unwrap().end();
+        let trailing = &segment[end_of_name..m.end()];
+        out.push_str(&segment[last_idx..m.start()]);
+        match resolve_skill(name, known_commands, session_cwd, paths) {
+            None => out.push_str(m.as_str()),
+            Some(ResolvedSkillKind::Builtin(b)) => {
+                out.push_str(pre);
+                out.push('/');
+                out.push_str(&b);
+                out.push_str(trailing);
+            }
+            Some(ResolvedSkillKind::Skill { name, skill_path }) => {
+                let path_hint = skill_path
+                    .map(|p| format!(" (from {p})"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{pre}Load and use skill \"{name}\"{path_hint}{trailing}"
+                ));
+            }
+        }
+        last_idx = m.end();
+    }
+    out.push_str(&segment[last_idx..]);
+    out
+}
+
+pub fn rewrite_dollar_skills_in_text(
+    text: &str,
+    known_commands: &HashSet<String>,
+    session_cwd: &str,
+    paths: &AppPaths,
+) -> String {
+    if !text.contains('$') {
+        return text.to_string();
+    }
+    if let Some(caps) = USER_REQ_RE.captures(text) {
+        let open_tag = &caps[1];
+        let body = &caps[2];
+        let close_tag = &caps[3];
+        let handoff_marker = "\nUser message:\n";
+        let next_body = if let Some(marker_idx) = body.rfind(handoff_marker) {
+            let split = marker_idx + handoff_marker.len();
+            let before = &body[..split];
+            let user_msg = &body[split..];
+            format!(
+                "{before}{}",
+                rewrite_user_message_dollar_skills(user_msg, known_commands, session_cwd, paths)
+            )
+        } else {
+            rewrite_user_message_dollar_skills(body, known_commands, session_cwd, paths)
+        };
+        if next_body == body {
+            return text.to_string();
+        }
+        let whole = caps.get(0).unwrap();
+        let mut res = String::with_capacity(text.len() + 64);
+        res.push_str(&text[..whole.start()]);
+        res.push_str(open_tag);
+        res.push_str(&next_body);
+        res.push_str(close_tag);
+        res.push_str(&text[whole.end()..]);
+        return res;
+    }
+    rewrite_user_message_dollar_skills(text, known_commands, session_cwd, paths)
+}
+
+pub fn rewrite_prompt_dollar_skills(
+    msg: &Value,
+    known_commands: &HashSet<String>,
+    session_cwd: &str,
+    paths: &AppPaths,
+) -> Value {
+    if msg.get("method").and_then(|v| v.as_str()) != Some("session/prompt") {
+        return msg.clone();
+    }
+    let Some(params) = msg.get("params").and_then(|v| v.as_object()) else {
+        return msg.clone();
+    };
+    let Some(prompt_arr) = params.get("prompt").and_then(|v| v.as_array()) else {
+        return msg.clone();
+    };
+    let mut changed = false;
+    let next_prompt: Vec<Value> = prompt_arr
+        .iter()
+        .map(|block| {
+            let Some(obj) = block.as_object() else {
+                return block.clone();
+            };
+            if obj.get("type").and_then(|v| v.as_str()) != Some("text") {
+                return block.clone();
+            }
+            let Some(text) = obj.get("text").and_then(|v| v.as_str()) else {
+                return block.clone();
+            };
+            let next_text = rewrite_dollar_skills_in_text(text, known_commands, session_cwd, paths);
+            if next_text != text {
+                changed = true;
+                let mut copy = obj.clone();
+                copy.insert("text".to_string(), Value::String(next_text));
+                Value::Object(copy)
+            } else {
+                block.clone()
+            }
+        })
+        .collect();
+
+    if !changed {
+        return msg.clone();
+    }
+    let mut next_msg = msg.clone();
+    if let Some(p) = next_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
+        p.insert("prompt".to_string(), Value::Array(next_prompt));
+    }
+    next_msg
+}
