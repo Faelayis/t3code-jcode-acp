@@ -27,7 +27,7 @@ jobs:
       cancel-in-progress: false
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     steps:
       - name: Fetch release installer artifacts
         if: ${{ inputs.plan != '' }}
@@ -404,6 +404,18 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+      - name: Wait for artifact propagation
+        shell: bash
+        run: sleep 5
       - name: Deploy to GitHub Pages
         id: deployment
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - name: Wait before retrying GitHub Pages deployment
+        if: ${{ steps.deployment.outcome == 'failure' }}
+        shell: bash
+        run: sleep 15
+      - name: Deploy to GitHub Pages (retry)
+        if: ${{ steps.deployment.outcome == 'failure' }}
+        id: deployment_retry
         uses: actions/deploy-pages@v5
