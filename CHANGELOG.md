@@ -2,6 +2,26 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.0-beta.1] - 2026-12-08
+
+### Features
+
+- [`95ae1d7`](https://github.com/Faelayis/t3code-jcode-acp/commit/95ae1d70da73a9405b67eeccaef81479d35c0442) Add beta release channels and prerelease updates (@Faelayis)
+- [`eb8113c`](https://github.com/Faelayis/t3code-jcode-acp/commit/eb8113c05cc1f90d3cf544b67d3aa203d8911908) Add experiment restart prompts and T3 restart support (@Faelayis)
+- [`42370d0`](https://github.com/Faelayis/t3code-jcode-acp/commit/42370d03079914e33fd3844c002904b715722e68) Add per-workspace project skill isolation for experiments and update docs (@Faelayis)
+- [`730068c`](https://github.com/Faelayis/t3code-jcode-acp/commit/730068cab8c903cac16609161cfaadb9552dc6f0) Add opt-in experiments with quota sidebar panel support (@Faelayis)
+
+### Changed
+
+- [`ee21fdd`](https://github.com/Faelayis/t3code-jcode-acp/commit/ee21fddcd466b98004ed77e871e1509421710584) Remove zero-token phrasing from docs and tests and document concise-copy rule (@Faelayis)
+
+### Maintenance
+
+- [`fbb6dba`](https://github.com/Faelayis/t3code-jcode-acp/commit/fbb6dba545c5e8b235af1dc448bd9dfaa7528436) Cache cargo-dist and Rust build artifacts (@Faelayis)
+- [`7b9d5e4`](https://github.com/Faelayis/t3code-jcode-acp/commit/7b9d5e46762a051469b16a0eac04d73d46ce00a1) Gate experiments UI behind opt-in and document default-behavior invariant (@Faelayis)
+- [`d8913e2`](https://github.com/Faelayis/t3code-jcode-acp/commit/d8913e23217e36b4031152bb7e0b522c258fccb1) Isolate non-experiment patches, fix session/load skill sync, and add memo-safe model icons (@Faelayis)
+
+**Full Changelog**: [`v0.3.1...v0.4.0-beta.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.3.1...v0.4.0-beta.1)
 ## [v0.3.1] - 2026-12-08
 
 ### Features
