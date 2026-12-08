@@ -32,7 +32,9 @@ use t3code_jcode_acp::core::paths::{
     resolve_windows_path_extensions,
 };
 use t3code_jcode_acp::core::providers::{build_provider_registry, resolve_provider_id};
-use t3code_jcode_acp::core::t3_patch::{T3PatchState, apply_t3_patch, find_t3_resources_dir};
+use t3code_jcode_acp::core::t3_patch::{
+    T3PatchState, apply_t3_patch, find_t3_resources_dir, find_t3_standalone_binary,
+};
 
 // Note: `pingdotgg/t3code` bumps `apps/server/package.json` after tagging (release builds stamp
 // the tag version in CI), so source checkouts of `v0.1.14` / `v0.1.15` carry `0.1.13` / `0.1.14`.
@@ -158,6 +160,12 @@ fn t3code_mcp_bridge_headers_and_env_contract() {
             "{root}/apps/server/src/mcp/McpInvocationContext.ts"
         )) {
             assert!(ctx_ts.contains("t3-tool-exposure"));
+            if *root == "refs/t3code/v0.1.15" || *root == "refs/t3code/main" {
+                assert!(ctx_ts.contains("t3-link-label"));
+            }
+            if *root == "refs/t3code/main" {
+                assert!(ctx_ts.contains("threadGroups"));
+            }
         }
         if let Some(gw_ts) = read_ref_optional(&format!("{root}/apps/server/src/mcp/McpGateway.ts"))
         {
@@ -524,6 +532,28 @@ fn jcode_acp_protocol_and_mcp_validation_contract() {
             "{root}/packages/provider-acp/src/server/AcpSessionRuntime.ts"
         )) {
             assert!(session_rt.contains("session/fork"));
+            if *root == "refs/t3code/main" {
+                assert!(session_rt.contains("readonly newSession:"));
+            }
+        }
+        if *root == "refs/t3code/v0.1.15" || *root == "refs/t3code/main" {
+            if let Some(auth_ts) = read_ref_optional(&format!(
+                "{root}/packages/provider-acp-registry/src/server/auth.ts"
+            )) {
+                assert!(auth_ts.contains("describeFailure"));
+            }
+            if let Some(tg_ts) = read_ref_optional(&format!(
+                "{root}/packages/provider-acp-registry/src/server/textGeneration.ts"
+            )) {
+                assert!(tg_ts.contains("timesResponse: true"));
+            }
+        }
+        if *root == "refs/t3code/main"
+            && let Some(adapter_ts) = read_ref_optional(&format!(
+                "{root}/packages/provider-acp/src/server/adapter.ts"
+            ))
+        {
+            assert!(adapter_ts.contains("startFreshSession"));
         }
     }
     for (root, min_ver) in JCODE_REF_ROOTS {
@@ -678,6 +708,9 @@ fn jcode_antigravity_cli_shim_and_version_contract() {
             "{root}/crates/jcode-provider-antigravity-runtime/src/transport.rs"
         )) {
             assert!(transport_rs.contains(".arg(\"acp\")"));
+            if *min_ver >= SemVer::new(1, 5, 0) {
+                assert!(transport_rs.contains("Antigravity context:"));
+            }
         }
         if let Some(jcode_cargo) = read_ref_optional(&format!("{root}/Cargo.toml")) {
             let mut in_package = false;
@@ -881,20 +914,28 @@ fn cargo_toml_compatibility_metadata_matches_runtime_constants() {
 
 #[test]
 fn t3_installed_server_asar_dry_run_patch_contract() {
-    let Some(res_dir) = find_t3_resources_dir(None) else {
+    let target_path = find_t3_resources_dir(None).or_else(|| find_t3_standalone_binary(None));
+    let Some(target) = target_path else {
         if std::env::var("T3CODE_JCODE_REQUIRE_ASAR").as_deref() == Ok("1") {
-            panic!("T3CODE_JCODE_REQUIRE_ASAR=1 requires an installed T3 Code server.asar");
+            panic!(
+                "T3CODE_JCODE_REQUIRE_ASAR=1 requires an installed T3 Code server.asar or standalone t3 binary"
+            );
         }
         return;
     };
     let mut all = EffectiveExperiments::default();
     all.set_all(true);
-    let res_str = res_dir.to_string_lossy().into_owned();
-    let report = apply_t3_patch(Some(&res_str), &all, true)
-        .unwrap_or_else(|e| panic!("T3 server.asar dry-run patch failed for {res_str}: {e}"));
+    let target_str = target.to_string_lossy().into_owned();
+    let report = apply_t3_patch(Some(&target_str), &all, true)
+        .unwrap_or_else(|e| panic!("T3 dry-run patch failed for {target_str}: {e}"));
     assert!(
         matches!(report.state, T3PatchState::Patched(_)),
         "expected Patched dry-run state, got {:?}",
         report.state
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "expected zero dry-run patch warnings for {target_str}, got {:?}",
+        report.warnings
     );
 }

@@ -15,7 +15,7 @@
 
 use crate::core::asar::AsarArchive;
 use crate::core::compat::{
-    CompatProfile, T3CODE_MIN_VERSION, T3PatchStrategy, read_t3_version_from_asar,
+    CompatProfile, SemVer, T3CODE_MIN_VERSION, T3PatchStrategy, read_t3_version_from_asar,
 };
 use crate::core::config::{EffectiveExperiments, read_acp_config};
 use crate::core::paths::{AppPaths, expand_home_path, non_empty_env};
@@ -1277,6 +1277,24 @@ fn apply_t3_sea_patch(
     desired: &EffectiveExperiments,
     dry_run: bool,
 ) -> Result<T3PatchReport, String> {
+    if let Some(raw_ver) = binary_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        && let Some(t3_ver) = SemVer::parse(raw_ver)
+        && !t3_ver.is_placeholder()
+    {
+        let compat = CompatProfile {
+            t3_version: Some(t3_ver),
+            t3_version_raw: Some(raw_ver.to_string()),
+            ..CompatProfile::default()
+        };
+        if compat.t3_patch_strategy() == T3PatchStrategy::Unsupported {
+            return Err(format!(
+                "T3 Code v{t3_ver} is below minimum supported version {T3CODE_MIN_VERSION}; refusing to patch standalone binary"
+            ));
+        }
+    }
     let archive = SeaArchive::open(binary_path).map_err(|e| {
         format!(
             "Failed to open standalone T3 binary {}: {e}",
@@ -1667,5 +1685,28 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
             let _ = fs::rename(&old, dst);
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sea_patch_rejects_below_minimum_version() {
+        let mut desired = EffectiveExperiments::default();
+        desired.set_all(true);
+        let err = apply_t3_sea_patch(
+            Path::new("/tmp/runtime/versions/0.1.13/t3"),
+            Path::new("/tmp/runtime/versions/0.1.13/t3.runtimeLayer.t3jcode-bak"),
+            Path::new("/tmp/runtime/versions/0.1.13/client/assets"),
+            &desired,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("below minimum supported version"),
+            "got: {err}"
+        );
     }
 }
