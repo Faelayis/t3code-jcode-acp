@@ -342,6 +342,8 @@ pub struct UpdateOptions {
     pub self_update: bool,
     /// Skip re-running `t3code-jcode-acp install` after replacing the binary (`--no-setup`).
     pub no_setup: bool,
+    /// Include beta/prerelease GitHub Releases when resolving latest (`--beta` / `--pre` / `--prerelease`).
+    pub prerelease: bool,
     /// Specific release tag or version string (`--tag` / `--version`); `None` queries `latest`.
     pub tag: Option<String>,
     /// Print CLI usage and exit immediately (`--help` / `-h`).
@@ -358,6 +360,7 @@ Usage:
 
 Options:
   --check, --dry-run   Check installed version vs GitHub Release without installing
+  --beta, --pre        Include beta/prerelease GitHub Releases (default: stable only)
   --force, -f          Reinstall even when already up to date
   --self               Force self-updating binary even when managed by a package manager
   --no-setup           Skip re-running `{BIN_NAME} install` after updating
@@ -369,8 +372,9 @@ Options:
 
 /// Parses CLI arguments passed after `update` / `upgrade` into `UpdateOptions`.
 ///
-/// Accepts `--check` / `--dry-run`, `--force` / `-f`, `--self` / `--force-binary`, `--no-setup`,
-/// `--tag=<val>` / `--tag <val>`, `--version=<val>` / `--version <val>`, and `--help` / `-h`.
+/// Accepts `--check` / `--dry-run`, `--beta` / `--pre` / `--prerelease`, `--force` / `-f`,
+/// `--self` / `--force-binary`, `--no-setup`, `--tag=<val>` / `--tag <val>`,
+/// `--version=<val>` / `--version <val>`, and `--help` / `-h`.
 /// Returns an `Err` message if a flag value is missing/empty or an unrecognized argument appears.
 pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, String> {
     let mut opts = UpdateOptions::default();
@@ -380,6 +384,7 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, String> {
         match arg.as_str() {
             "--help" | "-h" => opts.help = true,
             "--check" | "--dry-run" => opts.check = true,
+            "--beta" | "--pre" | "--prerelease" => opts.prerelease = true,
             "--force" | "-f" => opts.force = true,
             "--self" | "--force-binary" => opts.self_update = true,
             "--no-setup" => opts.no_setup = true,
@@ -434,14 +439,15 @@ pub fn current_target_triple() -> &'static str {
     }
 }
 
-/// Compares two semantic version strings (`v0.1.2`, `0.2.0-beta.1`, etc.).
+/// Compares two semantic version strings (`v0.1.2`, `0.2.0-beta.1`, `0.2.0-beta.10`, etc.).
 ///
 /// Strips any leading `v`/`V`, compares `major.minor.patch` numerically (defaulting missing/invalid
-/// segments to `0`), and orders stable releases (`""` pre-release) greater than pre-releases,
-/// falling back to lexicographical comparison between two non-empty pre-release tags.
+/// segments to `0`), orders stable releases (`""` pre-release) greater than pre-releases, and
+/// compares dot-separated pre-release identifiers numerically when both are digits (SemVer 2.0.0).
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     let parse = |ver: &str| {
         let clean = ver.trim().trim_start_matches(['v', 'V']);
+        let clean = clean.split_once('+').map_or(clean, |(c, _)| c);
         let (core, pre) = match clean.split_once('-') {
             Some((c, p)) => (c, p),
             None => (clean, ""),
@@ -457,6 +463,22 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
             pre.to_string(),
         )
     };
+    let compare_prerelease = |a: &str, b: &str| -> Ordering {
+        let a_parts: Vec<&str> = a.split('.').collect();
+        let b_parts: Vec<&str> = b.split('.').collect();
+        for (pa, pb) in a_parts.iter().zip(b_parts.iter()) {
+            let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                (Ok(na), Ok(nb)) => na.cmp(&nb),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => pa.cmp(pb),
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a_parts.len().cmp(&b_parts.len())
+    };
     let pa = parse(a);
     let pb = parse(b);
     pa.0.cmp(&pb.0)
@@ -466,7 +488,7 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
-            (false, false) => pa.3.cmp(&pb.3),
+            (false, false) => compare_prerelease(&pa.3, &pb.3),
         })
 }
 
@@ -482,11 +504,25 @@ pub struct ReleaseAsset {
 /// Subset of fields deserialized from a GitHub Releases API response.
 #[derive(Debug, Deserialize)]
 pub struct GitHubRelease {
-    /// Git tag name associated with the release (for example `v0.1.2`).
+    /// Git tag name associated with the release (for example `v0.1.2` or `v0.2.0-beta.1`).
     pub tag_name: String,
+    /// Whether this GitHub Release is still an unpublished draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// Whether this GitHub Release is marked as a prerelease.
+    #[serde(default)]
+    pub prerelease: bool,
     /// Release artifacts attached to the tag (archives and `.sha256` checksum sidecars).
     #[serde(default)]
     pub assets: Vec<ReleaseAsset>,
+}
+
+/// Selects the highest SemVer non-draft release from a GitHub Releases list.
+pub fn select_latest_release(releases: Vec<GitHubRelease>) -> Option<GitHubRelease> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft && !r.tag_name.trim().is_empty())
+        .max_by(|a, b| compare_semver(&a.tag_name, &b.tag_name))
 }
 
 /// Selects the prebuilt archive asset matching `target` from `assets`.
@@ -604,6 +640,7 @@ pub async fn run_update(args: &[String]) -> i32 {
         .unwrap_or_else(|| format!("https://api.github.com/repos/{REPO_SLUG}/releases"));
     let api_base = api_base.trim_end_matches('/');
 
+    let query_list = opts.tag.is_none() && opts.prerelease;
     let release_url = match opts.tag {
         Some(ref t) => {
             let normalized_tag = if t.starts_with('v') {
@@ -613,6 +650,7 @@ pub async fn run_update(args: &[String]) -> i32 {
             };
             format!("{api_base}/tags/{normalized_tag}")
         }
+        None if opts.prerelease => format!("{api_base}?per_page=30"),
         None => format!("{api_base}/latest"),
     };
 
@@ -652,11 +690,26 @@ pub async fn run_update(args: &[String]) -> i32 {
         return 1;
     }
 
-    let release: GitHubRelease = match res.json().await {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("Invalid GitHub Releases JSON response: {err}");
+    let release: GitHubRelease = if query_list {
+        let releases: Vec<GitHubRelease> = match res.json().await {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("Invalid GitHub Releases JSON response: {err}");
+                return 1;
+            }
+        };
+        let Some(selected) = select_latest_release(releases) else {
+            eprintln!("No published GitHub Releases found at {release_url}");
             return 1;
+        };
+        selected
+    } else {
+        match res.json().await {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Invalid GitHub Releases JSON response: {err}");
+                return 1;
+            }
         }
     };
 
@@ -683,14 +736,22 @@ pub async fn run_update(args: &[String]) -> i32 {
         },
     };
     let install_method = detect_current_install_method(&target_exe);
-    let suggested_ver = opts.tag.as_ref().map(|_| remote_ver);
+    let suggested_ver = if opts.tag.is_some() || (opts.prerelease && release.prerelease) {
+        Some(remote_ver)
+    } else {
+        None
+    };
 
     if opts.check {
         println!("Source:       github releases ({REPO_SLUG})");
         println!("Install:      {}", install_method.label());
         println!("Target:       {target}");
         println!("Installed:    v{installed_version}");
-        println!("Latest:       {}", release.tag_name);
+        if release.prerelease {
+            println!("Latest:       {} (prerelease)", release.tag_name);
+        } else {
+            println!("Latest:       {}", release.tag_name);
+        }
         println!(
             "Status:       {}",
             if up_to_date {

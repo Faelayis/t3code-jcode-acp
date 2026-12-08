@@ -37,6 +37,19 @@ jobs:
         run: |
           set -euo pipefail
           owner="$(echo "$REPO" | cut -d/ -f1 | tr '[:upper:]' '[:lower:]')"
+          IS_PRERELEASE="$(echo "$PLAN" | jq -r '.announcement_is_prerelease // false')"
+          ANNOUNCEMENT_TAG="$(echo "$PLAN" | jq -r '.announcement_tag // ""')"
+          NPM_TAG=""
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_PART="${ANNOUNCEMENT_TAG#*-}"
+            CHANNEL="${PRERELEASE_PART%%.*}"
+            if [[ "$CHANNEL" =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]] && [ "$CHANNEL" != "latest" ]; then
+              NPM_TAG="$CHANNEL"
+            else
+              NPM_TAG="next"
+            fi
+            echo "Publishing prerelease ${ANNOUNCEMENT_TAG} to GitHub Packages with dist-tag '${NPM_TAG}'"
+          fi
           for release in $(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith("-npm-package.tar.gz")] | any)'); do
             pkg="$(echo "$release" | jq '.artifacts[] | select(endswith("-npm-package.tar.gz"))' --raw-output)"
             workdir="$(mktemp -d)"
@@ -64,6 +77,10 @@ jobs:
                 fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
               }
             '
-            npm publish --access public "$workdir/package"
+            if [ -n "$NPM_TAG" ]; then
+              npm publish --access public --tag "$NPM_TAG" "$workdir/package"
+            else
+              npm publish --access public "$workdir/package"
+            fi
             rm -rf "$workdir"
           done

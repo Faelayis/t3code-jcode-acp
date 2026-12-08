@@ -48,6 +48,7 @@
   - `reset [--restart|--no-restart]` — reset all experiment flags to `false` and revert any `server.asar` patch
 - **`update` / `upgrade`**:
   - `--check` / `--dry-run` — check latest GitHub Release without installing
+  - `--beta` / `--pre` / `--prerelease` — include beta/prerelease GitHub Releases (default: stable only)
   - `--force` / `-f` — reinstall even if already up to date
   - `--self` / `--force-binary` — overwrite package-manager-managed binary directly
   - `--no-setup` — skip running `t3code-jcode-acp install` after update

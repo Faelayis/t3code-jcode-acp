@@ -9,8 +9,8 @@ use t3code_jcode_acp::commands::setup::{
     ResolveSetupCommandsParams, SetupCommandMode, model_cache_paths, resolve_setup_commands,
 };
 use t3code_jcode_acp::commands::update::{
-    InstallMethod, JsPackageManager, JsRegistry, compare_semver, detect_install_method,
-    parse_update_args,
+    GitHubRelease, InstallMethod, JsPackageManager, JsRegistry, compare_semver,
+    detect_install_method, parse_update_args, select_latest_release,
 };
 use t3code_jcode_acp::core::paths::{AppPaths, CommandSearchEnv};
 
@@ -712,8 +712,166 @@ fn detect_install_method_identifies_all_package_managers_and_standalone() {
             .unwrap()
             .self_update
     );
+    assert!(
+        parse_update_args(&["--beta".to_string()])
+            .unwrap()
+            .prerelease
+    );
+    assert!(
+        parse_update_args(&["--pre".to_string()])
+            .unwrap()
+            .prerelease
+    );
+    assert!(
+        parse_update_args(&["--prerelease".to_string()])
+            .unwrap()
+            .prerelease
+    );
+
+    // Numeric prerelease ordering (SemVer 2.0.0)
+    assert_eq!(
+        compare_semver("0.2.0-beta.10", "0.2.0-beta.2"),
+        std::cmp::Ordering::Greater
+    );
+    assert_eq!(
+        compare_semver("0.2.0-beta", "0.2.0-beta.1"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_semver("0.2.0", "0.2.0-beta.10"),
+        std::cmp::Ordering::Greater
+    );
+
+    // select_latest_release ignores drafts and selects the highest SemVer tag
+    let picked = select_latest_release(vec![
+        GitHubRelease {
+            tag_name: "v9.9.9-beta.1".to_string(),
+            draft: true,
+            prerelease: true,
+            assets: vec![],
+        },
+        GitHubRelease {
+            tag_name: "v0.3.2-beta.2".to_string(),
+            draft: false,
+            prerelease: true,
+            assets: vec![],
+        },
+        GitHubRelease {
+            tag_name: "v0.3.2-beta.10".to_string(),
+            draft: false,
+            prerelease: true,
+            assets: vec![],
+        },
+        GitHubRelease {
+            tag_name: "v0.3.1".to_string(),
+            draft: false,
+            prerelease: false,
+            assets: vec![],
+        },
+    ])
+    .unwrap();
+    assert_eq!(picked.tag_name, "v0.3.2-beta.10");
 
     let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn update_beta_checks_prerelease_list_and_skips_drafts() {
+    let triple = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-apple-darwin"
+    };
+    let asset_ext = if cfg!(windows) { ".zip" } else { ".tar.gz" };
+    let asset_name = format!("t3code-jcode-acp-{triple}{asset_ext}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let base_clone = base_url.clone();
+    let asset_clone = asset_name.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut req_buf = [0u8; 4096];
+        let n = stream.read(&mut req_buf).unwrap_or(0);
+        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+        let req_line = req_str.lines().next().unwrap_or("");
+        assert!(
+            req_line.contains("/releases?per_page=30"),
+            "expected prerelease list endpoint, got: {req_line}"
+        );
+        let body = serde_json::to_string(&json!([
+            {
+                "tag_name": "v9.9.9-beta.99",
+                "draft": true,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": asset_clone,
+                        "browser_download_url": format!("{base_clone}/download/draft-{asset_clone}")
+                    }
+                ]
+            },
+            {
+                "tag_name": "v9.9.0-beta.2",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": asset_clone,
+                        "browser_download_url": format!("{base_clone}/download/{asset_clone}")
+                    }
+                ]
+            },
+            {
+                "tag_name": "v9.8.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": asset_clone,
+                        "browser_download_url": format!("{base_clone}/download/stable-{asset_clone}")
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let chk = Command::new(bin_exe())
+        .args(["update", "--check", "--beta"])
+        .env(
+            "T3CODE_JCODE_RELEASE_API_URL",
+            format!("{base_url}/releases"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "{}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(chk_out.contains("v9.9.0-beta.2 (prerelease)"), "{chk_out}");
+    assert!(chk_out.contains("Update available"), "{chk_out}");
+
+    let _ = server_handle.join();
 }
 
 #[test]

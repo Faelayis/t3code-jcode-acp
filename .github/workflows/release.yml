@@ -53,6 +53,14 @@ on:
           - patch
           - minor
           - major
+      channel:
+        description: "Release channel (stable -> vX.Y.Z, beta -> vX.Y.Z-beta.N)"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
       dry_run:
         description: "Dry run (preview bump, changelog, and dist plan without pushing or publishing)"
         required: false
@@ -108,7 +116,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun .github/scripts/bump-release.ts --bump "${{ inputs.version_type }}"
+          bun .github/scripts/bump-release.ts --bump "${{ inputs.version_type }}" --channel "${{ inputs.channel }}"
       - name: Check release prerequisites
         if: ${{ inputs.dry_run != true }}
         shell: bash
@@ -634,7 +642,6 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PLAN: ${{ needs.plan.outputs.val }}
-    if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
     steps:
       - name: Fetch npm packages
         uses: actions/download-artifact@v8
@@ -646,9 +653,27 @@ jobs:
         with:
           node-version: '24.x'
       - run: |
+          set -euo pipefail
+          IS_PRERELEASE="$(echo "$PLAN" | jq -r '.announcement_is_prerelease // false')"
+          ANNOUNCEMENT_TAG="$(echo "$PLAN" | jq -r '.announcement_tag // ""')"
+          NPM_TAG=""
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_PART="${ANNOUNCEMENT_TAG#*-}"
+            CHANNEL="${PRERELEASE_PART%%.*}"
+            if [[ "$CHANNEL" =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]] && [ "$CHANNEL" != "latest" ]; then
+              NPM_TAG="$CHANNEL"
+            else
+              NPM_TAG="next"
+            fi
+            echo "Publishing prerelease ${ANNOUNCEMENT_TAG} to npmjs with dist-tag '${NPM_TAG}'"
+          fi
           for release in $(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith("-npm-package.tar.gz")] | any)'); do
             pkg=$(echo "$release" | jq '.artifacts[] | select(endswith("-npm-package.tar.gz"))' --raw-output)
-            npm publish --provenance --access public "./npm/${pkg}"
+            if [ -n "$NPM_TAG" ]; then
+              npm publish --provenance --access public --tag "$NPM_TAG" "./npm/${pkg}"
+            else
+              npm publish --provenance --access public "./npm/${pkg}"
+            fi
           done
 
   finalize:
@@ -690,6 +715,7 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           TARGET_BRANCH: ${{ needs.plan.outputs.branch }}
           RELEASE_ID: ${{ needs.host.outputs.release_id }}
+          IS_PRERELEASE: ${{ fromJson(needs.plan.outputs.val).announcement_is_prerelease && 'true' || 'false' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -704,10 +730,11 @@ jobs:
             local published_url
             published_url="$(gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
               -F draft=false \
+              -F prerelease="${IS_PRERELEASE}" \
               -f tag_name="${TAG}" \
               -f target_commitish="${sha}" \
               --jq '.html_url')"
-            echo "Published GitHub Release ${TAG} (id=${RELEASE_ID}, commit=${sha}): ${published_url}"
+            echo "Published GitHub Release ${TAG} (id=${RELEASE_ID}, prerelease=${IS_PRERELEASE}, commit=${sha}): ${published_url}"
           }
 
           if git push origin "HEAD:refs/heads/${TARGET_BRANCH}" --follow-tags; then
@@ -735,7 +762,7 @@ jobs:
       - host
       - publish-npm
       - finalize
-    if: ${{ always() && !cancelled() && needs.host.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') && (needs.finalize.result == 'success' || needs.finalize.result == 'skipped') && (!fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases) }}
+    if: ${{ always() && !cancelled() && needs.host.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') && (needs.finalize.result == 'success' || needs.finalize.result == 'skipped') }}
     uses: ./.github/workflows/publish-github-packages.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
@@ -752,7 +779,7 @@ jobs:
       - host
       - publish-npm
       - finalize
-    if: ${{ always() && !cancelled() && needs.host.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') && (needs.finalize.result == 'success' || needs.finalize.result == 'skipped') && (!fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases) }}
+    if: ${{ always() && !cancelled() && needs.host.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') && (needs.finalize.result == 'success' || needs.finalize.result == 'skipped') && !fromJson(needs.plan.outputs.val).announcement_is_prerelease }}
     uses: ./.github/workflows/publish-pages.yml
     with:
       plan: ${{ needs.plan.outputs.val }}

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 type BumpKind = "patch" | "minor" | "major";
+type ReleaseChannel = "stable" | "beta";
 
 const PKG_NAME = "t3code-jcode-acp";
 
@@ -24,16 +25,72 @@ function readCargoVersion(cargoTomlPath: string): string {
   throw new Error(`Could not find [package] version in ${cargoTomlPath}`);
 }
 
-function bumpSemver(current: string, kind: BumpKind): string {
-  const base = current.split("-", 1)[0].split("+", 1)[0];
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease?: string;
+}
+
+function parseSemver(version: string): ParsedSemver {
+  const withoutBuild = version.split("+", 1)[0];
+  const dashIdx = withoutBuild.indexOf("-");
+  const base = dashIdx === -1 ? withoutBuild : withoutBuild.slice(0, dashIdx);
+  const prerelease = dashIdx === -1 ? undefined : withoutBuild.slice(dashIdx + 1);
   const parts = base.split(".");
   if (parts.length !== 3 || !parts.every((p) => /^\d+$/.test(p))) {
-    throw new Error(`Unsupported Cargo version format: ${current}`);
+    throw new Error(`Unsupported Cargo version format: ${version}`);
   }
   const [major, minor, patch] = parts.map((p) => Number.parseInt(p, 10));
-  if (kind === "patch") return `${major}.${minor}.${patch + 1}`;
-  if (kind === "minor") return `${major}.${minor + 1}.0`;
-  return `${major + 1}.0.0`;
+  return { major, minor, patch, prerelease };
+}
+
+function nextBetaNumber(prerelease: string | undefined): number {
+  if (!prerelease) return 1;
+  const m = prerelease.match(/^beta\.(\d+)$/);
+  return m ? Number.parseInt(m[1], 10) + 1 : 1;
+}
+
+export function bumpSemver(
+  current: string,
+  kind: BumpKind,
+  channel: ReleaseChannel = "stable"
+): string {
+  const { major, minor, patch, prerelease } = parseSemver(current);
+
+  if (channel === "stable") {
+    if (prerelease) {
+      // Graduate an existing prerelease when the requested bump stays on or below
+      // the current prerelease target; otherwise advance to the higher target.
+      if (kind === "patch") return `${major}.${minor}.${patch}`;
+      if (kind === "minor") {
+        return patch === 0 ? `${major}.${minor}.0` : `${major}.${minor + 1}.0`;
+      }
+      return minor === 0 && patch === 0 ? `${major}.0.0` : `${major + 1}.0.0`;
+    }
+    if (kind === "patch") return `${major}.${minor}.${patch + 1}`;
+    if (kind === "minor") return `${major}.${minor + 1}.0`;
+    return `${major + 1}.0.0`;
+  }
+
+  // channel === "beta"
+  if (prerelease) {
+    if (kind === "patch") {
+      return `${major}.${minor}.${patch}-beta.${nextBetaNumber(prerelease)}`;
+    }
+    if (kind === "minor") {
+      return patch === 0
+        ? `${major}.${minor}.0-beta.${nextBetaNumber(prerelease)}`
+        : `${major}.${minor + 1}.0-beta.1`;
+    }
+    return minor === 0 && patch === 0
+      ? `${major}.0.0-beta.${nextBetaNumber(prerelease)}`
+      : `${major + 1}.0.0-beta.1`;
+  }
+
+  if (kind === "patch") return `${major}.${minor}.${patch + 1}-beta.1`;
+  if (kind === "minor") return `${major}.${minor + 1}.0-beta.1`;
+  return `${major + 1}.0.0-beta.1`;
 }
 
 function writeCargoVersion(cargoTomlPath: string, newVersion: string): void {
@@ -111,11 +168,13 @@ function updateCargoLock(rootDir: string, newVersion: string): void {
 
 interface ParsedArgs {
   bump: BumpKind;
+  channel: ReleaseChannel;
   dryRun: boolean;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
   let bumpRaw: string | undefined;
+  let channelRaw = "stable";
   let dryRun = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -126,9 +185,13 @@ function parseArgs(argv: string[]): ParsedArgs {
       bumpRaw = argv[++i];
     } else if (arg.startsWith("--bump=")) {
       bumpRaw = arg.slice("--bump=".length);
+    } else if (arg === "--channel" && argv[i + 1]) {
+      channelRaw = argv[++i];
+    } else if (arg.startsWith("--channel=")) {
+      channelRaw = arg.slice("--channel=".length);
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun .github/scripts/bump-release.ts --bump <patch|minor|major> [--dry-run]"
+        "Usage: bun .github/scripts/bump-release.ts --bump <patch|minor|major> [--channel <stable|beta>] [--dry-run]"
       );
       process.exit(0);
     } else {
@@ -139,8 +202,11 @@ function parseArgs(argv: string[]): ParsedArgs {
   if (bumpRaw !== "patch" && bumpRaw !== "minor" && bumpRaw !== "major") {
     throw new Error(`--bump must be patch | minor | major (got: ${bumpRaw ?? "missing"})`);
   }
+  if (channelRaw !== "stable" && channelRaw !== "beta") {
+    throw new Error(`--channel must be stable | beta (got: ${channelRaw})`);
+  }
 
-  return { bump: bumpRaw, dryRun };
+  return { bump: bumpRaw, channel: channelRaw, dryRun };
 }
 
 function main(): void {
@@ -150,8 +216,10 @@ function main(): void {
   const cargoToml = path.join(rootDir, "Cargo.toml");
 
   const oldVersion = readCargoVersion(cargoToml);
-  const newVersion = bumpSemver(oldVersion, args.bump);
+  const newVersion = bumpSemver(oldVersion, args.bump, args.channel);
   const newTag = `v${newVersion}`;
+  const prerelease = newVersion.includes("-");
+  const npmTag = prerelease ? args.channel : "latest";
 
   if (!args.dryRun) {
     writeCargoVersion(cargoToml, newVersion);
@@ -161,15 +229,19 @@ function main(): void {
   console.log(`OLD_VERSION=${oldVersion}`);
   console.log(`NEW_VERSION=${newVersion}`);
   console.log(`NEW_TAG=${newTag}`);
+  console.log(`PRERELEASE=${prerelease}`);
+  console.log(`NPM_TAG=${npmTag}`);
 
   const githubOutput = process.env.GITHUB_OUTPUT;
   if (githubOutput) {
     fs.appendFileSync(
       githubOutput,
-      `version=${newVersion}\ntag=${newTag}\n`,
+      `version=${newVersion}\ntag=${newTag}\nprerelease=${prerelease}\nnpm_tag=${npmTag}\n`,
       "utf8"
     );
   }
 }
 
-main();
+if (import.meta.main) {
+  main();
+}
