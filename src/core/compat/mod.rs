@@ -8,9 +8,10 @@
 pub mod jcode;
 pub mod t3code;
 
-pub use jcode::{JCodeVersionTier, detect_jcode_cli_version};
+pub use jcode::{JCodeCompatSpec, JCodeVersionTier, detect_jcode_cli_version};
 pub use t3code::{
-    T3PatchStrategy, T3VersionTier, detect_installed_t3_version, read_t3_version_from_asar,
+    T3CompatSpec, T3PatchStrategy, T3VersionTier, detect_installed_t3_version,
+    read_t3_version_from_asar,
 };
 
 use crate::core::paths::non_empty_env;
@@ -201,6 +202,16 @@ impl CompatProfile {
         }
     }
 
+    /// Returns the declarative [`T3CompatSpec`] resolved for the detected T3 Code version.
+    pub fn t3_spec(&self) -> &'static T3CompatSpec {
+        t3code::spec_for_tier(self.t3_tier())
+    }
+
+    /// Returns the declarative [`JCodeCompatSpec`] resolved for the detected J-Code version.
+    pub fn jcode_spec(&self) -> &'static JCodeCompatSpec {
+        jcode::spec_for_tier(self.jcode_tier())
+    }
+
     /// Whether J-Code supports `JCODE_ACP_PROFILE=extended` server-event streaming (`>= 1.4.0`).
     pub fn jcode_supports_extended_acp_profile(&self) -> bool {
         jcode::supports_extended_acp_profile(self.jcode_tier())
@@ -323,5 +334,15 @@ mod tests {
         assert_eq!(p.t3_tier(), T3VersionTier::V0_1_15);
         assert_eq!(p.jcode_tier(), JCodeVersionTier::V1_5Plus);
         assert!(p.jcode_supports_oauth_account_pools());
+        assert!(p.jcode_spec().supports_v1_5_catalog_providers);
+
+        let unknown = CompatProfile::default();
+        assert_eq!(unknown.t3_spec(), &t3code::v0_1_14::SPEC);
+        assert_eq!(unknown.jcode_spec(), &jcode::v1_4::SPEC);
+        assert!(!unknown.jcode_spec().supports_v1_5_catalog_providers);
+
+        p.t3_version = Some(SemVer::new(0, 1, 16));
+        assert_eq!(p.t3_tier(), T3VersionTier::V0_1_16Plus);
+        assert_eq!(p.t3_spec(), &t3code::next::SPEC);
     }
 }

@@ -1,4 +1,8 @@
-//! T3 Code version tiers, host installation version probing, and `server.asar` patch strategy.
+//! T3 Code version tiers, per-version compatibility specs, and host installation version probing.
+
+pub mod next;
+pub mod v0_1_14;
+pub mod v0_1_15;
 
 use super::{SemVer, T3CODE_MIN_VERSION};
 use crate::core::asar::AsarArchive;
@@ -31,6 +35,27 @@ pub enum T3PatchStrategy {
     StandardV014Plus,
 }
 
+/// Declarative per-version compatibility specification for T3 Code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct T3CompatSpec {
+    /// `server.asar` / SEA patch strategy for this T3 Code version.
+    pub patch_strategy: T3PatchStrategy,
+    /// Whether this version sends placeholder `clientInfo.version = "0.0.0"`.
+    pub client_info_version_placeholder: bool,
+    /// Whether this version supports ACP form elicitation when advertised in `clientCapabilities`.
+    pub supports_form_elicitation: bool,
+    /// Default unpatched `acpRegistry` model count cap.
+    pub max_models_unpatched: usize,
+}
+
+/// Unsupported legacy spec (`< 0.1.14`).
+const LEGACY_UNSUPPORTED_SPEC: T3CompatSpec = T3CompatSpec {
+    patch_strategy: T3PatchStrategy::Unsupported,
+    client_info_version_placeholder: true,
+    supports_form_elicitation: false,
+    max_models_unpatched: 256,
+};
+
 /// Classifies an optional detected T3 Code version into a coarse [`T3VersionTier`].
 pub fn classify_t3_tier(version: Option<SemVer>) -> T3VersionTier {
     match version {
@@ -42,15 +67,19 @@ pub fn classify_t3_tier(version: Option<SemVer>) -> T3VersionTier {
     }
 }
 
+/// Resolves the [`T3CompatSpec`] for a given [`T3VersionTier`].
+pub fn spec_for_tier(tier: T3VersionTier) -> &'static T3CompatSpec {
+    match tier {
+        T3VersionTier::LegacyUnsupported => &LEGACY_UNSUPPORTED_SPEC,
+        T3VersionTier::V0_1_14 | T3VersionTier::Unknown => &v0_1_14::SPEC,
+        T3VersionTier::V0_1_15 => &v0_1_15::SPEC,
+        T3VersionTier::V0_1_16Plus => &next::SPEC,
+    }
+}
+
 /// Selects the `server.asar` / SEA patch strategy for a [`T3VersionTier`].
 pub fn patch_strategy_for_tier(tier: T3VersionTier) -> T3PatchStrategy {
-    match tier {
-        T3VersionTier::LegacyUnsupported => T3PatchStrategy::Unsupported,
-        T3VersionTier::V0_1_14
-        | T3VersionTier::V0_1_15
-        | T3VersionTier::V0_1_16Plus
-        | T3VersionTier::Unknown => T3PatchStrategy::StandardV014Plus,
-    }
+    spec_for_tier(tier).patch_strategy
 }
 
 /// Detects the installed T3 Code version from:
