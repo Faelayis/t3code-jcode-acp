@@ -49,7 +49,14 @@ jobs:
         run: cargo fmt --check
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Cache cargo-dist
+        id: cache-dist
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/dist
+          key: cargo-dist-${{ runner.os }}-${{ runner.arch }}-v0.34.0
       - name: Install cargo-dist
+        if: steps.cache-dist.outputs.cache-hit != 'true'
         run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
       - name: Verify cargo-dist generated workflow
         run: dist generate --check

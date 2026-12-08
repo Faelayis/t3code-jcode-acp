@@ -207,7 +207,14 @@ jobs:
           mv -f .release-prep/Cargo.lock ./Cargo.lock
           mv -f .release-prep/CHANGELOG.md ./CHANGELOG.md
           rmdir .release-prep
+      - name: Cache cargo-dist
+        id: cache-dist
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/dist
+          key: cargo-dist-${{ runner.os }}-${{ runner.arch }}-v0.34.0
       - name: Install dist
+        if: steps.cache-dist.outputs.cache-hit != 'true'
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
         shell: bash
@@ -343,7 +350,19 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dist-${{ join(matrix.targets, '-') }}
+      - name: Cache cargo-dist
+        id: cache-dist
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/dist
+            ~/.cargo/bin/dist.exe
+          key: cargo-dist-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dist-workspace.toml') }}
       - name: Install dist
+        if: steps.cache-dist.outputs.cache-hit != 'true'
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest
       - name: Fetch local artifacts
@@ -380,6 +399,10 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+      - name: Clean dist artifacts before caching
+        if: always()
+        shell: bash
+        run: rm -rf target/distrib
 
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
