@@ -28,7 +28,10 @@ use t3code_jcode_acp::acp::types::{
     CatalogCachePayload, JcodeModelRoute, ModelCatalog, ProviderRoute, T3_ACP_MAX_MODELS,
     T3_EXP_MAX_MODELS, UnifiedModelEntry,
 };
-use t3code_jcode_acp::commands::experiments::{disable_experiments_completely, parse_yes_no};
+use t3code_jcode_acp::commands::experiments::{
+    disable_experiments_completely, find_windows_t3_executable, macos_app_name_from_resources_dir,
+    parse_yes_no,
+};
 use t3code_jcode_acp::core::asar::{AsarArchive, write_minimal_asar};
 use t3code_jcode_acp::core::config::{
     AcpConfig, CatalogFingerprintParams, EffectiveExperiments, ExperimentsConfig,
@@ -2194,6 +2197,61 @@ fn experiments_yes_no_ask_action_and_disable_completely() {
     );
     let updated_cfg = read_acp_config(&jcode_dir);
     assert!(updated_cfg.experiments.is_default());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn experiments_t3_executable_and_macos_bundle_discovery() {
+    let tmp = make_temp_dir("exp-t3-exe-discovery");
+
+    // 1. Windows Nightly install directory with uninstaller alongside main exe.
+    let nightly_dir = tmp.join("nightly");
+    fs::create_dir_all(&nightly_dir).unwrap();
+    fs::write(nightly_dir.join("Uninstall T3 Code (Nightly).exe"), b"").unwrap();
+    fs::write(nightly_dir.join("T3 Code (Nightly).exe"), b"").unwrap();
+    assert_eq!(
+        find_windows_t3_executable(&nightly_dir)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        Some("T3 Code (Nightly).exe".to_string())
+    );
+
+    // 2. Unknown future channel (e.g. Canary) with Squirrel/Uninstall helpers.
+    let canary_dir = tmp.join("canary");
+    fs::create_dir_all(&canary_dir).unwrap();
+    fs::write(canary_dir.join("Uninstall T3 Code (Canary).exe"), b"").unwrap();
+    fs::write(canary_dir.join("Squirrel.exe"), b"").unwrap();
+    fs::write(canary_dir.join("Update.exe"), b"").unwrap();
+    fs::write(canary_dir.join("T3 Code (Canary).exe"), b"").unwrap();
+    assert_eq!(
+        find_windows_t3_executable(&canary_dir)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        Some("T3 Code (Canary).exe".to_string())
+    );
+
+    // 3. Directory containing only an uninstaller returns None.
+    let uninstall_only = tmp.join("uninstall-only");
+    fs::create_dir_all(&uninstall_only).unwrap();
+    fs::write(uninstall_only.join("Uninstall T3 Code.exe"), b"").unwrap();
+    assert_eq!(find_windows_t3_executable(&uninstall_only), None);
+
+    // 4. macOS `.app` bundle name extraction.
+    assert_eq!(
+        macos_app_name_from_resources_dir(std::path::Path::new(
+            "/Applications/T3 Code (Nightly).app/Contents/Resources"
+        )),
+        Some("T3 Code (Nightly)".to_string())
+    );
+    assert_eq!(
+        macos_app_name_from_resources_dir(std::path::Path::new(
+            "/Applications/T3 Code.app/Contents/Resources"
+        )),
+        Some("T3 Code".to_string())
+    );
+    assert_eq!(
+        macos_app_name_from_resources_dir(std::path::Path::new("/opt/t3code/resources")),
+        None
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

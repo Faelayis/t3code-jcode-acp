@@ -15,7 +15,7 @@ use crate::core::t3_patch::{
 };
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Parses a CLI `y/n` confirmation answer (defaults to `false` on empty/other input).
@@ -106,11 +106,111 @@ pub fn disable_experiments_completely(paths: &AppPaths) -> Result<String, String
     Ok(format!("Disabled experiments ({}).", parts.join(", ")))
 }
 
+/// Resolves the T3 Code executable inside a Windows installation directory (`app_dir`),
+/// checking known channel filenames first and falling back to scanning `*.exe` while
+/// skipping uninstallers/updaters/helpers (e.g. `Uninstall T3 Code (Nightly).exe`).
+pub fn find_windows_t3_executable(app_dir: &Path) -> Option<PathBuf> {
+    for name in [
+        "T3 Code.exe",
+        "t3code.exe",
+        "T3 Code (Nightly).exe",
+        "T3 Code (Beta).exe",
+        "T3 Code (Alpha).exe",
+    ] {
+        let candidate = app_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let entries = fs::read_dir(app_dir).ok()?;
+    let mut t3_candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut other_candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("exe") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = stem.to_ascii_lowercase();
+        if lower.starts_with("uninstall")
+            || lower.starts_with("update")
+            || lower.starts_with("squirrel")
+            || lower.starts_with("elevate")
+            || lower.starts_with("vc_redist")
+        {
+            continue;
+        }
+        if lower.contains("t3") {
+            t3_candidates.push((lower, path));
+        } else {
+            other_candidates.push((lower, path));
+        }
+    }
+    t3_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, path)) = t3_candidates.into_iter().next() {
+        return Some(path);
+    }
+    if other_candidates.len() == 1 {
+        return other_candidates.into_iter().next().map(|(_, p)| p);
+    }
+    None
+}
+
+/// Extracts the macOS `.app` bundle name from a `.../T3 Code (Nightly).app/Contents/Resources` path.
+pub fn macos_app_name_from_resources_dir(res_dir: &Path) -> Option<String> {
+    for ancestor in res_dir.ancestors() {
+        let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".app") {
+            let stem = name[..name.len() - 4].trim();
+            if !stem.is_empty() {
+                return Some(stem.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_windows_process_running(exe_name: &str) -> bool {
+    let filter = format!("IMAGENAME eq {exe_name}");
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    let needle = format!("\"{}\"", exe_name.to_ascii_lowercase());
+    stdout.contains(&needle)
+}
+
 /// Restarts T3 Code on the current host, optionally applying the `server.asar` patch while stopped.
 pub fn restart_t3_code(override_dir: Option<&str>, apply_patch: bool) -> Result<String, String> {
+    restart_t3_code_with_experiments(override_dir, apply_patch, None)
+}
+
+/// Restarts T3 Code on the current host, using `desired_override` when applying the patch.
+fn restart_t3_code_with_experiments(
+    override_dir: Option<&str>,
+    apply_patch: bool,
+    desired_override: Option<EffectiveExperiments>,
+) -> Result<String, String> {
     let paths = AppPaths::from_env();
     let cfg = read_acp_config(&paths.jcode_dir);
-    let mut eff = resolve_effective_experiments(&cfg, None);
+    let mut eff = desired_override.unwrap_or_else(|| resolve_effective_experiments(&cfg, None));
     if apply_patch && !eff.needs_asar_patch() {
         eff.set_all(true);
     }
@@ -159,18 +259,14 @@ pub fn restart_t3_code(override_dir: Option<&str>, apply_patch: bool) -> Result<
             clear_model_caches(&paths);
         }
         let app_name = find_t3_resources_dir(effective_dir.as_deref())
-            .and_then(|p| {
-                p.to_string_lossy()
-                    .contains("T3 Code (Beta)")
-                    .then_some("T3 Code (Beta)")
-            })
-            .unwrap_or("T3 Code");
+            .and_then(|p| macos_app_name_from_resources_dir(&p))
+            .unwrap_or_else(|| "T3 Code".to_string());
         let _ = Command::new("osascript")
             .args(["-e", &format!("quit app \"{app_name}\"")])
             .status();
         for _ in 0..20 {
             let running = Command::new("pgrep")
-                .args(["-x", app_name])
+                .args(["-x", &app_name])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -181,7 +277,7 @@ pub fn restart_t3_code(override_dir: Option<&str>, apply_patch: bool) -> Result<
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         let status = Command::new("open")
-            .args(["-a", app_name])
+            .args(["-a", &app_name])
             .status()
             .map_err(|e| format!("Failed to relaunch {app_name}: {e}"))?;
         if status.success() {
@@ -202,16 +298,12 @@ pub fn restart_t3_code(override_dir: Option<&str>, apply_patch: bool) -> Result<
             );
         };
         let app_dir = res_dir.parent().unwrap_or(res_dir.as_path());
-        let exe_path = ["T3 Code.exe", "t3code.exe", "T3 Code (Beta).exe"]
-            .into_iter()
-            .map(|name| app_dir.join(name))
-            .find(|p| p.is_file())
-            .ok_or_else(|| {
-                format!(
-                    "Could not find T3 Code executable under {}; restart T3 Code manually.",
-                    app_dir.display()
-                )
-            })?;
+        let exe_path = find_windows_t3_executable(app_dir).ok_or_else(|| {
+            format!(
+                "Could not find T3 Code executable under {}; restart T3 Code manually.",
+                app_dir.display()
+            )
+        })?;
         let exe_name = exe_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -221,17 +313,36 @@ pub fn restart_t3_code(override_dir: Option<&str>, apply_patch: bool) -> Result<
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let mut last_patch_err: Option<String> = None;
-        for _ in 0..32 {
+        for attempt in 0..32 {
+            if !is_windows_process_running(exe_name) {
+                break;
+            }
+            if attempt == 12 {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/IM", exe_name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             std::thread::sleep(std::time::Duration::from_millis(250));
-            if apply_patch {
+        }
+        let mut last_patch_err: Option<String> = None;
+        if apply_patch {
+            for attempt in 0..12 {
                 match apply_t3_patch(effective_dir.as_deref(), &eff, false) {
                     Ok(_) => {
                         clear_model_caches(&paths);
                         last_patch_err = None;
                         break;
                     }
-                    Err(e) => last_patch_err = Some(e),
+                    Err(e) => {
+                        let is_lock = e.contains("close T3 Code and retry");
+                        last_patch_err = Some(e);
+                        if !is_lock || attempt == 11 {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
                 }
             }
         }
@@ -244,6 +355,10 @@ pub fn restart_t3_code(override_dir: Option<&str>, apply_patch: bool) -> Result<
             return Err(format!("Patch failed while restarting T3 Code: {err}"));
         }
         match relaunched {
+            Ok(_) if apply_patch => Ok(format!(
+                "Patched server.asar and restarted {}.",
+                exe_path.display()
+            )),
             Ok(_) => Ok(format!("Restarted {}.", exe_path.display())),
             Err(e) => Err(format!("Failed to relaunch {}: {e}", exe_path.display())),
         }
@@ -271,32 +386,53 @@ pub fn spawn_detached_t3_restart(override_dir: Option<&str>, apply: bool) -> Res
 }
 
 /// Prompts interactively (`[y/N]`) or honors `--restart` / `--no-restart` to restart T3 Code.
+/// Returns `true` if T3 Code was restarted successfully.
 pub fn prompt_restart_t3(
     override_dir: Option<&str>,
     apply_patch: bool,
     restart_flag: Option<bool>,
-) {
+) -> bool {
+    prompt_restart_t3_with_experiments(override_dir, apply_patch, None, restart_flag)
+}
+
+fn prompt_restart_t3_with_experiments(
+    override_dir: Option<&str>,
+    apply_patch: bool,
+    desired_override: Option<EffectiveExperiments>,
+    restart_flag: Option<bool>,
+) -> bool {
     let should_restart = match restart_flag {
         Some(v) => v,
         None => {
             if !io::stdin().is_terminal() {
-                return;
+                return false;
             }
-            print!("Restart T3 Code now? [y/N]: ");
+            let prompt = if apply_patch {
+                "Close T3 Code, apply patch, and relaunch now? [y/N]: "
+            } else {
+                "Restart T3 Code now to activate? [y/N]: "
+            };
+            print!("\n{prompt}");
             let _ = io::stdout().flush();
             let mut input = String::new();
             if io::stdin().read_line(&mut input).is_err() {
-                return;
+                return false;
             }
             parse_yes_no(&input)
         }
     };
     if !should_restart {
-        return;
+        return false;
     }
-    match restart_t3_code(override_dir, apply_patch) {
-        Ok(msg) => println!("{msg}"),
-        Err(err) => eprintln!("warning: {err}"),
+    match restart_t3_code_with_experiments(override_dir, apply_patch, desired_override) {
+        Ok(msg) => {
+            println!("{msg}");
+            true
+        }
+        Err(err) => {
+            eprintln!("warning: {err}");
+            false
+        }
     }
 }
 
@@ -568,10 +704,22 @@ pub async fn run_experiments(args: &[String]) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("Failed to patch T3 server.asar: {err}");
-                    if !dry_run && err.contains("close T3 Code and retry") {
-                        prompt_restart_t3(effective_dir.as_deref(), true, restart_flag);
+                    let is_locked = !dry_run && err.contains("close T3 Code and retry");
+                    let can_prompt_or_restart = restart_flag == Some(true)
+                        || (restart_flag.is_none() && io::stdin().is_terminal());
+                    if is_locked && can_prompt_or_restart {
+                        println!("T3 Code is currently running and locking server.asar.");
+                        if prompt_restart_t3_with_experiments(
+                            effective_dir.as_deref(),
+                            true,
+                            Some(eff),
+                            restart_flag,
+                        ) {
+                            return 0;
+                        }
+                        return 1;
                     }
+                    eprintln!("Failed to patch T3 server.asar: {err}");
                     1
                 }
             }

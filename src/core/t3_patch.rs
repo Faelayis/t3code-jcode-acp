@@ -163,12 +163,24 @@ pub fn find_t3_resources_dir(override_dir: Option<&str>) -> Option<PathBuf> {
     {
         if let Some(local_app) = non_empty_env("LOCALAPPDATA") {
             let base = PathBuf::from(local_app).join("Programs");
-            for app_dir in ["t3code", "T3 Code (Beta)", "T3 Code"] {
+            for app_dir in [
+                "t3code",
+                "T3 Code (Nightly)",
+                "T3 Code (Beta)",
+                "T3 Code (Alpha)",
+                "T3 Code",
+            ] {
                 candidates.push(base.join(app_dir).join("resources"));
             }
         }
         if let Some(prog_files) = non_empty_env("ProgramFiles") {
-            for app_dir in ["T3 Code", "T3 Code (Beta)", "t3code"] {
+            for app_dir in [
+                "T3 Code",
+                "T3 Code (Nightly)",
+                "T3 Code (Beta)",
+                "T3 Code (Alpha)",
+                "t3code",
+            ] {
                 candidates.push(PathBuf::from(&prog_files).join(app_dir).join("resources"));
             }
         }
@@ -176,12 +188,18 @@ pub fn find_t3_resources_dir(override_dir: Option<&str>) -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        candidates.push(PathBuf::from(
-            "/Applications/T3 Code.app/Contents/Resources",
-        ));
-        candidates.push(PathBuf::from(
-            "/Applications/T3 Code (Beta).app/Contents/Resources",
-        ));
+        for app_bundle in [
+            "T3 Code.app",
+            "T3 Code (Nightly).app",
+            "T3 Code (Beta).app",
+            "T3 Code (Alpha).app",
+        ] {
+            candidates.push(
+                PathBuf::from("/Applications")
+                    .join(app_bundle)
+                    .join("Contents/Resources"),
+            );
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
