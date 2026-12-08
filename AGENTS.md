@@ -30,6 +30,7 @@ Guidance for AI coding agents and contributors working in this Rust repository.
    - **Keep `agy-shim` active in `jcode` account mode**: Skip `--gemini-dir`/`--app-data-dir`, but ALWAYS continue injecting `t3-code` and extra MCP servers in `session/new` / `session/load` / `session/resume` / `session/fork`; in T3 profile mode set `GEMINI_HOME`, scrub `REMOVED_ANTIGRAVITY_ENV_KEYS`, and pass `--login` without `--dangerously-skip-permissions`.
    - **Keep host identifiers intact**: Keep `providerInstances.jcode`, `servers["t3-code"]`, `JCODE_ANTIGRAVITY_CLI`, `~/.jcode/*`, `T3CODE_HOME` (with `T3_HOME` fallback), T3 MCP Gateway `/mcp/up/<name>` routing (`ExtraMcpServer::Http` without clobbering `t3_endpoint`), and fall back to legacy `JCODE_*` env vars when reading new `T3CODE_JCODE_*` env vars.
    - **Isolated per-thread daemons**: Keep temp sockets, bridge state, and account state scoped per instance (`T3CODE_JCODE_SHARED_DAEMON=1` opt-out), launch private daemons with `--temporary-server --owner-pid` (`JCODE_TEMP_SERVER=1`, `JCODE_SERVER_OWNER_PID`), and clean up process trees, sockets, and sibling debug/lock/metadata files on exit/EOF/signal.
+4. **Concise Docs & Command Copy**: Never label slash commands, UI descriptions, or docs with `zero-token` / `(0 tokens)` / `0-token`. Keep `README.md`, `docs/`, and command descriptions concise—omit redundant lists, filler, and marketing copy.
 
 ## Reference Submodules
 

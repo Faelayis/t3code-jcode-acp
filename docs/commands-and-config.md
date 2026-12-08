@@ -59,7 +59,7 @@
 
 ## In-Thread Slash Commands
 
-### Local Zero-Token Commands
+### Local Proxy Commands
 
 Answered directly by the ACP proxy without starting a model turn:
 

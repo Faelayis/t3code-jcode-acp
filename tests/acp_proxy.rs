@@ -252,7 +252,7 @@ fn acp_proxy_end_to_end_catalog_menus_commands_plan_tokens_and_cleanup() {
         "config_option_update"
     );
 
-    // 4. Local zero-token /version, /status, /skills, /tokens
+    // 4. Local /version, /status, /skills, /tokens
     for (id, cmd_txt, expect) in [
         (4, "/version", "t3code-jcode-acp v"),
         (5, "/status", "Antigravity:    bob"),

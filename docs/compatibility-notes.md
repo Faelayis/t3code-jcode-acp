@@ -66,7 +66,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | --- | :---: | --- |
 | **T3 Built-in Drivers** | ⚠️ | Slash command and skill discovery support varies by driver. |
 | **Standalone J-Code** | ✅ | Native TUI slash commands and `.jcode` / `.agents` skills. |
-| **T3 + `t3code-jcode-acp`** | ✅ | 15 zero-token proxy commands (`/usage`, `/provider`, `/tokens`, `/ag`, `/doctor`, `/experiments`, …), 6 forwarded J-Code commands (`/compact`, `/memory`, `/swarm`, …), and `$skill` discovery across 8+ workspace/global/Skillshare roots. |
+| **T3 + `t3code-jcode-acp`** | ✅ | 15 local proxy commands (`/usage`, `/provider`, `/tokens`, `/ag`, `/doctor`, `/experiments`, …), 6 forwarded J-Code commands (`/compact`, `/memory`, `/swarm`, …), and `$skill` discovery across 8+ workspace/global/Skillshare roots. |
 
 - **Literal escape**: Prefix with a leading space (`" /cmd"`, `" $skill"`) to bypass proxy handling and send text literally to the model. See [Commands, Skills & Configuration](commands-and-config.md).
 
@@ -109,6 +109,6 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | --- | :---: | --- |
 | **T3 Built-in Drivers** | ✅ | Built-in sidebar quota widget probes first-party drivers directly. |
 | **Standalone J-Code** | — | No T3 Code sidebar UI (use TUI usage commands). |
-| **T3 + `t3code-jcode-acp`** | ⚠️ | Without experiments, T3 Code's sidebar quota widget does not probe custom `acpRegistry` providers: use zero-token `/usage` (`/usage all`) and `/ag --live` inside any thread. With `experiments quota` + a patched `server.asar`, J-Code and cached Antigravity bars render directly in the sidebar `/usage` panel (proxy refreshes `~/.jcode/t3-quota.json`; never background-polls `agy`). |
+| **T3 + `t3code-jcode-acp`** | ⚠️ | Without experiments, T3 Code's sidebar quota widget does not probe custom `acpRegistry` providers: use `/usage` (`/usage all`) and `/ag --live` inside any thread. With `experiments quota` + a patched `server.asar`, J-Code and cached Antigravity bars render directly in the sidebar `/usage` panel (proxy refreshes `~/.jcode/t3-quota.json`; never background-polls `agy`). |
 
 - See [Sidebar Quota Panel](feature-compatibility.md#ui).
