@@ -7,12 +7,12 @@
 //! - `resolve_t3_visible_command_on_path` excludes Cargo-only directories unless already on `PATH`,
 //!   matching T3 Code's executable validation.
 
-// Ref: refs/t3code/apps/server/src/cli/config.ts (T3CODE_HOME)
-// Ref: refs/t3code/apps/server/src/os-jank.ts (resolveBaseDir, expandHomePath)
-// Ref: refs/t3code/packages/shared/src/shell.ts (resolveSpawnExecutableWithNode, resolveWindowsPathExtensions)
-// Ref: refs/t3code/apps/server/src/provider/AntigravityInstallation.ts (managed runtime active.json/.install-complete.json)
-// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (removedEnvironmentKeys, resolveAntigravityCaBundle)
-// Ref: refs/jcode/crates/jcode-storage/src/lib.rs (jcode_dir)
+// Ref: refs/t3code/main/apps/server/src/cli/config.ts (T3CODE_HOME)
+// Ref: refs/t3code/main/apps/server/src/os-jank.ts (resolveBaseDir, expandHomePath)
+// Ref: refs/t3code/main/packages/shared/src/shell.ts (resolveSpawnExecutableWithNode, resolveWindowsPathExtensions)
+// Ref: refs/t3code/main/apps/server/src/provider/AntigravityInstallation.ts (managed runtime active.json/.install-complete.json)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityAuthSupport.ts (removedEnvironmentKeys, resolveAntigravityCaBundle)
+// Ref: refs/jcode/master/crates/jcode-storage/src/lib.rs (jcode_dir)
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// matching T3 Code's Antigravity runtime environment so CLI auth and headless stdio behave cleanly.
 pub const ANTIGRAVITY_SSH_CONNECTION_FALLBACK: &str = "127.0.0.1 0 127.0.0.1 0";
 
-// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (removedEnvironmentKeys)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityAuthSupport.ts (removedEnvironmentKeys)
 /// Environment variable names stripped before spawning `agy` so ambient API keys, cloud project
 /// overrides, Electron flags, or conflicting `GEMINI_HOME` settings cannot override profile isolation.
 pub const REMOVED_ANTIGRAVITY_ENV_KEYS: &[&str] = &[
@@ -59,7 +59,7 @@ const ANTIGRAVITY_LINUX_CA_BUNDLES: &[&str] = &[
     "/etc/ssl/cert.pem",
 ];
 
-// Ref: refs/t3code/apps/server/src/os-jank.ts (expandHomePath)
+// Ref: refs/t3code/main/apps/server/src/os-jank.ts (expandHomePath)
 /// Trims `raw` and expands leading `"~"`, `"~/"`, or `"~\\"` prefixes against `home_dir`.
 ///
 /// Paths that do not begin with a tilde segment are returned verbatim after whitespace trimming.
@@ -105,7 +105,7 @@ struct T3InstalledRelease {
     executable: Option<T3InstalledExecutable>,
 }
 
-// Ref: refs/t3code/apps/server/src/provider/AntigravityInstallation.ts (managedDirectory, resolveManagedUnlocked)
+// Ref: refs/t3code/main/apps/server/src/provider/AntigravityInstallation.ts (managedDirectory, resolveManagedUnlocked)
 /// Resolves T3 Code's self-managed Antigravity binary under `<t3_dir>/tools/antigravity-acp/`.
 ///
 /// Reads `active.json` to find `releaseId`, verifies `<releaseId>/.install-complete.json` exists
@@ -155,7 +155,7 @@ pub fn resolve_t3_managed_agy_bin(t3_dir: &Path) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (resolveAntigravityCaBundle)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityAuthSupport.ts (resolveAntigravityCaBundle)
 /// Probes for an existing system CA bundle path on Linux when neither `SSL_CERT_FILE` nor
 /// `SSL_CERT_DIR` is already set in the environment.
 ///
@@ -247,11 +247,11 @@ impl AppPaths {
         let appdata = non_empty_env("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir.join("AppData").join("Roaming"));
-        // Ref: refs/t3code/apps/server/src/cli/config.ts (T3CODE_HOME), os-jank.ts (resolveBaseDir)
+        // Ref: refs/t3code/main/apps/server/src/cli/config.ts (T3CODE_HOME), os-jank.ts (resolveBaseDir)
         let t3_dir = env_with_fallback("T3CODE_HOME", "T3_HOME")
             .map(|raw| expand_home_path(&raw, &home_dir))
             .unwrap_or_else(|| home_dir.join(".t3"));
-        // Ref: refs/jcode/crates/jcode-storage/src/lib.rs (jcode_dir)
+        // Ref: refs/jcode/master/crates/jcode-storage/src/lib.rs (jcode_dir)
         let jcode_dir = non_empty_env("JCODE_HOME")
             .map(|raw| expand_home_path(&raw, &home_dir))
             .unwrap_or_else(|| home_dir.join(".jcode"));
@@ -267,7 +267,7 @@ impl AppPaths {
             )
         });
 
-        // Ref: refs/t3code/apps/server/src/provider/AntigravityInstallation.ts (resolve: override -> PATH -> managed)
+        // Ref: refs/t3code/main/apps/server/src/provider/AntigravityInstallation.ts (resolve: override -> PATH -> managed)
         let search_env = CommandSearchEnv::from_process();
         let agy_bin = non_empty_env("AGY_BIN").unwrap_or_else(|| {
             if let Some(found) = resolve_command_on_path("agy", &search_env, cfg!(windows)) {
@@ -333,7 +333,7 @@ pub fn env_with_fallback(primary: &str, legacy: &str) -> Option<String> {
     non_empty_env(primary).or_else(|| non_empty_env(legacy))
 }
 
-// Ref: refs/t3code/apps/server/src/provider/Drivers/AntigravitySkills.ts (resolveUserHomeDirectory)
+// Ref: refs/t3code/main/apps/server/src/provider/Drivers/AntigravitySkills.ts (resolveUserHomeDirectory)
 /// Resolves the current user's home directory across Windows and POSIX hosts.
 ///
 /// On Windows, checks `USERPROFILE`, `HOME`, and `HOMEDRIVE` + `HOMEPATH`; on Unix, checks
@@ -396,7 +396,7 @@ pub fn is_windows_batch_shim(file_path: &str, is_windows: bool) -> bool {
     lower.ends_with(".cmd") || lower.ends_with(".bat")
 }
 
-// Ref: refs/t3code/packages/shared/src/shell.ts (resolveWindowsPathExtensions)
+// Ref: refs/t3code/main/packages/shared/src/shell.ts (resolveWindowsPathExtensions)
 /// Parses Windows `PATHEXT` into deduplicated uppercase extensions with leading dots.
 ///
 /// Empty segments are ignored and missing dots are prepended; if `pathext` is `None` or yields
@@ -546,7 +546,7 @@ fn resolve_command_in_dirs(
             extra_dirs.push(h.join(".bun").join("bin"));
         }
     }
-    // Ref: refs/t3code/packages/shared/src/shell.ts (resolveKnownWindowsCliDirs, listExistingPosixCliDirs)
+    // Ref: refs/t3code/main/packages/shared/src/shell.ts (resolveKnownWindowsCliDirs, listExistingPosixCliDirs)
     if is_windows {
         if let Some(appdata) = &search_env.appdata {
             extra_dirs.push(PathBuf::from(appdata).join("npm"));
@@ -652,7 +652,7 @@ pub fn resolve_command_on_path(
     resolve_command_in_dirs(command_name, search_env, is_windows, true)
 }
 
-// Ref: refs/t3code/packages/shared/src/shell.ts (resolveKnownWindowsCliDirs, listExistingPosixCliDirs)
+// Ref: refs/t3code/main/packages/shared/src/shell.ts (resolveKnownWindowsCliDirs, listExistingPosixCliDirs)
 /// Resolves a CLI command across dirs that T3 Code searches natively, excluding Cargo/Bun-only
 /// directories unless they already appear on `PATH`.
 pub fn resolve_t3_visible_command_on_path(

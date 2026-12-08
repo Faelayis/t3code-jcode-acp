@@ -6,12 +6,12 @@
 //! - Guarantees non-empty string `description` and bounded `input.hint` on every advertised command.
 //! - Rewrites `$skill` references in user text while honoring J-Code's leading-space escape (`" $skill"`).
 
-// Ref: refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts (AvailableCommand requires description)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeAcpRegistryCommands, $ skill prefix, MAX_ID_LENGTH=128, MAX_DESCRIPTION_LENGTH=1024)
-// Ref: refs/t3code/packages/provider-core/src/server/orchestrationInstructions.ts (t3AcpPromptWithInstructions <user_request>)
-// Ref: refs/jcode/src/cli/acp.rs (resolve_acp_skill_invocation, leading-space escape)
-// Ref: refs/jcode/src/cli/acp/session_configuration.rs (BUILTIN_ACP_COMMANDS: model, models, effort)
-// Ref: refs/jcode/crates/jcode-base/src/skill.rs (parse_frontmatter_lenient)
+// Ref: refs/t3code/main/packages/effect-acp/src/_generated/schema-v1.gen.ts (AvailableCommand requires description)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/probe.ts (normalizeAcpRegistryCommands, $ skill prefix, MAX_ID_LENGTH=128, MAX_DESCRIPTION_LENGTH=1024)
+// Ref: refs/t3code/main/packages/provider-core/src/server/orchestrationInstructions.ts (t3AcpPromptWithInstructions <user_request>)
+// Ref: refs/jcode/master/src/cli/acp.rs (resolve_acp_skill_invocation, leading-space escape)
+// Ref: refs/jcode/master/src/cli/acp/session_configuration.rs (BUILTIN_ACP_COMMANDS: model, models, effort)
+// Ref: refs/jcode/master/crates/jcode-base/src/skill.rs (parse_frontmatter_lenient)
 
 use crate::acp::types::{DiscoveredSkill, T3_ACP_MAX_DESCRIPTION_LENGTH, T3_ACP_MAX_ID_LENGTH};
 use crate::core::paths::AppPaths;
@@ -323,7 +323,7 @@ fn parse_top_level_frontmatter_key(line: &str) -> Option<(&str, &str)> {
     (valid && (rest.is_empty() || rest.starts_with([' ', '\t']))).then_some((key, rest))
 }
 
-// Ref: refs/jcode/crates/jcode-base/src/skill.rs (parse_frontmatter_lenient)
+// Ref: refs/jcode/master/crates/jcode-base/src/skill.rs (parse_frontmatter_lenient)
 /// Leniently parses `SKILL.md` YAML frontmatter, supporting indented, `>`, and `|` multiline scalars.
 ///
 /// Groups continuation lines beneath their top-level `key:` header, folds non-empty lines with
@@ -755,7 +755,7 @@ pub fn rewrite_user_message_dollar_skills(
     if !segment.contains('$') {
         return segment.to_string();
     }
-    // Ref: refs/jcode/src/cli/acp.rs (leading-space escape: `" $skill"` sends literal prompt text)
+    // Ref: refs/jcode/master/src/cli/acp.rs (leading-space escape: `" $skill"` sends literal prompt text)
     if segment.starts_with(char::is_whitespace) && segment.trim_start().starts_with('$') {
         return segment.to_string();
     }

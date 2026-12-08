@@ -1,8 +1,26 @@
-[submodule "refs/t3code"]
-	path = refs/t3code
+[submodule "refs/t3code/main"]
+	path = refs/t3code/main
 	url = https://github.com/pingdotgg/t3code.git
 	update = none
-[submodule "refs/jcode"]
-	path = refs/jcode
+	branch = main
+[submodule "refs/t3code/v0.1.15"]
+	path = refs/t3code/v0.1.15
+	url = https://github.com/pingdotgg/t3code.git
+	update = none
+[submodule "refs/t3code/v0.1.14"]
+	path = refs/t3code/v0.1.14
+	url = https://github.com/pingdotgg/t3code.git
+	update = none
+[submodule "refs/jcode/master"]
+	path = refs/jcode/master
+	url = https://github.com/1jehuang/jcode.git
+	update = none
+	branch = master
+[submodule "refs/jcode/v1.5.0"]
+	path = refs/jcode/v1.5.0
+	url = https://github.com/1jehuang/jcode.git
+	update = none
+[submodule "refs/jcode/v1.4.0"]
+	path = refs/jcode/v1.4.0
 	url = https://github.com/1jehuang/jcode.git
 	update = none

@@ -14,11 +14,11 @@
 //!   `"servers"` and `"mcpServers"` (including `JCODE_DISABLE_CLAUDE_MCP`) and supports
 //!   `${VAR:-default}` string expansion via `expand_mcp_env_string`.
 
-// Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (buildAcpMcpContext, MCP gateway /mcp/up/)
-// Ref: refs/t3code/apps/server/src/mcp/AcpMcpStdioBridge.ts (T3_ACP_MCP_ENDPOINT, T3_ACP_MCP_AUTHORIZATION, 2025-06-18)
-// Ref: refs/t3code/apps/server/src/mcp/McpGateway.ts (MCP_GATEWAY_PATH_PREFIX)
-// Ref: refs/t3code/apps/server/src/mcp/McpInvocationContext.ts (t3-tool-exposure)
-// Ref: refs/jcode/crates/jcode-base/src/mcp/protocol.rs (McpConfig, McpServerConfig, load_for_dir, expand_environment_string)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/adapter.ts (buildAcpMcpContext, MCP gateway /mcp/up/)
+// Ref: refs/t3code/main/apps/server/src/mcp/AcpMcpStdioBridge.ts (T3_ACP_MCP_ENDPOINT, T3_ACP_MCP_AUTHORIZATION, 2025-06-18)
+// Ref: refs/t3code/main/apps/server/src/mcp/McpGateway.ts (MCP_GATEWAY_PATH_PREFIX)
+// Ref: refs/t3code/main/apps/server/src/mcp/McpInvocationContext.ts (t3-tool-exposure)
+// Ref: refs/jcode/master/crates/jcode-base/src/mcp/protocol.rs (McpConfig, McpServerConfig, load_for_dir, expand_environment_string)
 
 use crate::core::paths::{AppPaths, env_with_fallback, non_empty_env};
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,7 @@ fn is_valid_env_var_name(name: &str) -> bool {
         && chars.all(|ch| matches!(ch, '_' | 'A'..='Z' | 'a'..='z' | '0'..='9'))
 }
 
-// Ref: refs/jcode/crates/jcode-base/src/mcp/protocol.rs (expand_environment_string)
+// Ref: refs/jcode/master/crates/jcode-base/src/mcp/protocol.rs (expand_environment_string)
 /// Expands `${VAR}` and `${VAR:-default}` expressions in MCP server strings, headers, and URLs.
 ///
 /// Matches J-Code's environment interpolation semantics:
@@ -142,7 +142,7 @@ fn add_mcp_names_from_file(names: &mut HashSet<String>, path: &Path) {
     add_enabled_mcp_names(names, parsed.get("mcpServers"));
 }
 
-// Ref: refs/jcode/crates/jcode-base/src/mcp/protocol.rs (McpConfig::load_for_dir)
+// Ref: refs/jcode/master/crates/jcode-base/src/mcp/protocol.rs (McpConfig::load_for_dir)
 /// Discovers all enabled MCP server names (lowercased) that J-Code loads natively for `cwd`.
 ///
 /// The ACP proxy uses this set to compute `jcode_extra_mcp_servers` (excluding servers J-Code
@@ -469,7 +469,7 @@ pub fn parse_acp_mcp_servers(raw_servers: Option<&serde_json::Value>) -> ParsedA
         let env_map = normalize_key_value_list(srv.get("env"));
         let hdr_map = normalize_key_value_list(srv.get("headers"));
 
-        // Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (buildAcpMcpContext)
+        // Ref: refs/t3code/main/packages/provider-acp/src/server/adapter.ts (buildAcpMcpContext)
         // Gateway-routed user servers also carry T3_ACP_MCP_ENDPOINT (`<endpoint>/up/<name>`),
         // so only classify `t3-code`, `t3-tool-exposure` callers, or unnamed non-gateway entries as T3 primary.
         let is_t3_bridge = name.eq_ignore_ascii_case("t3-code")

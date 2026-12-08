@@ -18,11 +18,11 @@
 //! - `--help`/`-h`/`--version`/`-V`: forwarded untouched with `AGY_CLI_DISABLE_AUTO_UPDATE=true`
 //!   and inherited stdio (no runtime flags, no profile isolation, no stdio proxying).
 
-// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (antigravityEnvironment, removedEnvironmentKeys)
-// Ref: refs/t3code/apps/server/src/provider/Drivers/AntigravityDriver.ts (--login without --dangerously-skip-permissions)
-// Ref: refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts (session/new|load|resume|fork)
-// Ref: refs/jcode/crates/jcode-base/src/auth/antigravity.rs (JCODE_ANTIGRAVITY_CLI)
-// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs (AcpClient::spawn `acp`)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityAuthSupport.ts (antigravityEnvironment, removedEnvironmentKeys)
+// Ref: refs/t3code/main/apps/server/src/provider/Drivers/AntigravityDriver.ts (--login without --dangerously-skip-permissions)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/AcpSessionRuntime.ts (session/new|load|resume|fork)
+// Ref: refs/jcode/master/crates/jcode-base/src/auth/antigravity.rs (JCODE_ANTIGRAVITY_CLI)
+// Ref: refs/jcode/master/crates/jcode-provider-antigravity-runtime/src/transport.rs (AcpClient::spawn `acp`)
 
 use crate::accounts::discovery::{
     discover_t3_antigravity_accounts, find_t3_hash_by_email, find_t3_profile_dir_by_hash,
@@ -115,8 +115,8 @@ pub fn track_inbound_prompt_request(line: &str, pending_prompt_ids: &mut HashSet
     }
 }
 
-// Ref: refs/t3code/apps/server/src/provider/acp/AntigravityProtocol.ts (swarm tool titles)
-// Ref: refs/t3code/apps/server/src/provider/acp/AntigravityChildWork.ts (members.json path & roster)
+// Ref: refs/t3code/main/apps/server/src/provider/acp/AntigravityProtocol.ts (swarm tool titles)
+// Ref: refs/t3code/main/apps/server/src/provider/acp/AntigravityChildWork.ts (members.json path & roster)
 /// Normalizes Antigravity native swarm tool call titles (`swarm`, `post_message`, `read_board`,
 /// `swarm_wait`) to match T3 Code's built-in Antigravity presentation. Returns `true` when the
 /// update represents an Antigravity swarm tool call.

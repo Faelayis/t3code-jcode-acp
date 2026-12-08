@@ -178,9 +178,9 @@ pub fn provider_menu_label_builtin(id: &str) -> Option<&'static str> {
     }
 }
 
-// Ref: refs/jcode/crates/jcode-provider-metadata/src/catalog.rs (LOGIN_PROVIDERS, OPENAI_COMPAT_PROFILES)
-// Ref: refs/jcode/crates/jcode-provider-metadata/src/muse.rs (Meta Muse entries)
-// Ref: refs/jcode/src/cli/commands/report_info.rs (list_cli_providers)
+// Ref: refs/jcode/master/crates/jcode-provider-metadata/src/catalog.rs (LOGIN_PROVIDERS, OPENAI_COMPAT_PROFILES)
+// Ref: refs/jcode/master/crates/jcode-provider-metadata/src/muse.rs (Meta Muse entries)
+// Ref: refs/jcode/master/src/cli/commands/report_info.rs (list_cli_providers)
 /// Returns the built-in baseline catalog of J-Code providers, display names, auth kinds, and aliases.
 ///
 /// Used as the static seed so alias resolution (`"moonshot"` -> `"moonshotai"`, `"or"` -> `"openrouter"`,

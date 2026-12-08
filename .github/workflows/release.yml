@@ -141,6 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           git-cliff --config .github/cliff.toml --unreleased --tag "${{ steps.bump.outputs.tag }}" --prepend CHANGELOG.md
+          bun .github/scripts/bump-release.ts --inject-compat CHANGELOG.md --tag "${{ steps.bump.outputs.tag }}"
       - name: Preview dry-run plan
         if: ${{ inputs.dry_run == true }}
         shell: bash
@@ -624,6 +625,24 @@ jobs:
           set -euo pipefail
           # Write and read notes from a file to avoid quoting breaking things
           printf '%s\n' "$ANNOUNCEMENT_BODY" > "$RUNNER_TEMP/notes.txt"
+          if ! grep -q '^### Compatibility' "$RUNNER_TEMP/notes.txt"; then
+            python3 - "$RUNNER_TEMP/notes.txt" <<'PY'
+          import pathlib, re, sys
+          notes_path = pathlib.Path(sys.argv[1])
+          cargo = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"\[package\.metadata\.compatibility\]([\s\S]*?)(?:\n\[|\Z)", cargo)
+          if m:
+              vals = dict(re.findall(r'^([a-z0-9_]+)\s*=\s*"([^"]+)"', m.group(1), re.M))
+              if all(k in vals for k in ("t3code_min", "t3code_tested", "jcode_min", "jcode_tested", "agy_min", "agy_tested")):
+                  compat = (
+                      "### Compatibility\n\n"
+                      f"- **T3 Code**: `>= {vals['t3code_min']}` (tested `v{vals['t3code_tested']}`)\n"
+                      f"- **J-Code**: `>= {vals['jcode_min']}` (tested `v{vals['jcode_tested']}`)\n"
+                      f"- **Antigravity (`agy`)**: `>= {vals['agy_min']}` *(optional, tested `{vals['agy_tested']}`)*\n\n"
+                  )
+                  notes_path.write_text(compat + notes_path.read_text(encoding="utf-8"), encoding="utf-8")
+          PY
+          fi
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "draft_started_at=$(date -u -d '2 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"

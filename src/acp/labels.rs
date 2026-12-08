@@ -4,10 +4,10 @@
 //! `"check agy authentication and configuration"` and ignores generic `"token"` words so context-limit
 //! failures are not misclassified as expired OAuth credentials.
 
-// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs ("Check agy authentication and configuration", "ACP subprocess closed stdout", "Restore Antigravity ACP conversation with session/load")
-// Ref: refs/jcode/crates/jcode-base/src/provider/mod.rs (reasoning effort unsupported messages)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (auth regex, learnedModelOptions)
-// Ref: refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts (isAcpAuthenticationRequired)
+// Ref: refs/jcode/master/crates/jcode-provider-antigravity-runtime/src/transport.rs ("Check agy authentication and configuration", "ACP subprocess closed stdout", "Restore Antigravity ACP conversation with session/load")
+// Ref: refs/jcode/master/crates/jcode-base/src/provider/mod.rs (reasoning effort unsupported messages)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/probe.ts (auth regex, learnedModelOptions)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/AcpSessionRuntime.ts (isAcpAuthenticationRequired)
 
 use crate::accounts::discovery::natural_cmp;
 use crate::acp::types::{ReasoningOptionInfo, T3ReasoningSpec};

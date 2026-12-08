@@ -22,6 +22,10 @@ use t3code_jcode_acp::bridge::mcp_state::{
     build_t3_headers_map, expand_mcp_env_string, find_header_ignore_case, is_mcp_server_enabled,
     is_remote_mcp_type, parse_acp_mcp_servers,
 };
+use t3code_jcode_acp::core::compat::{
+    AGY_MIN_VERSION, AGY_TESTED_VERSION, JCODE_MIN_VERSION, JCODE_TESTED_VERSION, SemVer,
+    T3CODE_MIN_VERSION, T3CODE_TESTED_VERSION,
+};
 use t3code_jcode_acp::core::config::EffectiveExperiments;
 use t3code_jcode_acp::core::paths::{
     AppPaths, REMOVED_ANTIGRAVITY_ENV_KEYS, expand_home_path, is_windows_batch_shim,
@@ -29,6 +33,20 @@ use t3code_jcode_acp::core::paths::{
 };
 use t3code_jcode_acp::core::providers::{build_provider_registry, resolve_provider_id};
 use t3code_jcode_acp::core::t3_patch::{T3PatchState, apply_t3_patch, find_t3_resources_dir};
+
+// Note: `pingdotgg/t3code` bumps `apps/server/package.json` after tagging (release builds stamp
+// the tag version in CI), so source checkouts of `v0.1.14` / `v0.1.15` carry `0.1.13` / `0.1.14`.
+const T3CODE_REF_ROOTS: &[(&str, SemVer)] = &[
+    ("refs/t3code/v0.1.14", SemVer::new(0, 1, 13)),
+    ("refs/t3code/v0.1.15", SemVer::new(0, 1, 14)),
+    ("refs/t3code/main", SemVer::new(0, 1, 15)),
+];
+
+const JCODE_REF_ROOTS: &[(&str, SemVer)] = &[
+    ("refs/jcode/v1.4.0", SemVer::new(1, 4, 0)),
+    ("refs/jcode/v1.5.0", SemVer::new(1, 5, 0)),
+    ("refs/jcode/master", SemVer::new(1, 5, 0)),
+];
 
 fn read_ref_optional(rel_path: &str) -> Option<String> {
     let full = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
@@ -92,18 +110,20 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn t3code_windows_local_executable_validation_contract() {
-    if let Some(support_ts) = read_ref_optional(
-        "refs/t3code/packages/provider-acp-registry/src/server/AcpRegistrySupport.ts",
-    ) {
-        assert!(support_ts.contains("validateLocalExecutable"));
-        assert!(support_ts.contains("cmd|bat"));
-    }
-    if let Some(shell_ts) = read_ref_optional("refs/t3code/packages/shared/src/shell.ts") {
-        assert!(shell_ts.contains("resolveWindowsPathExtensions"));
-        assert!(shell_ts.contains("PATHEXT"));
-    }
-    if let Some(cfg_ts) = read_ref_optional("refs/t3code/apps/server/src/cli/config.ts") {
-        assert!(cfg_ts.contains("T3CODE_HOME"));
+    for (root, _) in T3CODE_REF_ROOTS {
+        if let Some(support_ts) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp-registry/src/server/AcpRegistrySupport.ts"
+        )) {
+            assert!(support_ts.contains("validateLocalExecutable"));
+            assert!(support_ts.contains("cmd|bat"));
+        }
+        if let Some(shell_ts) = read_ref_optional(&format!("{root}/packages/shared/src/shell.ts")) {
+            assert!(shell_ts.contains("resolveWindowsPathExtensions"));
+            assert!(shell_ts.contains("PATHEXT"));
+        }
+        if let Some(cfg_ts) = read_ref_optional(&format!("{root}/apps/server/src/cli/config.ts")) {
+            assert!(cfg_ts.contains("T3CODE_HOME"));
+        }
     }
 
     assert!(is_windows_batch_shim("C:\\bin\\wrapper.cmd", true));
@@ -125,26 +145,29 @@ fn t3code_windows_local_executable_validation_contract() {
 
 #[test]
 fn t3code_mcp_bridge_headers_and_env_contract() {
-    if let Some(bridge_ts) =
-        read_ref_optional("refs/t3code/apps/server/src/mcp/AcpMcpStdioBridge.ts")
-    {
-        assert!(bridge_ts.contains("T3_ACP_MCP_ENDPOINT"));
-        assert!(bridge_ts.contains("T3_ACP_MCP_AUTHORIZATION"));
-        assert!(bridge_ts.contains("2025-06-18"));
-        assert!(bridge_ts.contains("DELETE"));
-    }
-    if let Some(ctx_ts) =
-        read_ref_optional("refs/t3code/apps/server/src/mcp/McpInvocationContext.ts")
-    {
-        assert!(ctx_ts.contains("t3-tool-exposure"));
-    }
-    if let Some(gw_ts) = read_ref_optional("refs/t3code/apps/server/src/mcp/McpGateway.ts") {
-        assert!(gw_ts.contains("/mcp/up"));
-    }
-    if let Some(adapter_ts) =
-        read_ref_optional("refs/t3code/packages/provider-acp/src/server/adapter.ts")
-    {
-        assert!(adapter_ts.contains("T3_ACP_MCP_ENDPOINT"));
+    for (root, _) in T3CODE_REF_ROOTS {
+        if let Some(bridge_ts) =
+            read_ref_optional(&format!("{root}/apps/server/src/mcp/AcpMcpStdioBridge.ts"))
+        {
+            assert!(bridge_ts.contains("T3_ACP_MCP_ENDPOINT"));
+            assert!(bridge_ts.contains("T3_ACP_MCP_AUTHORIZATION"));
+            assert!(bridge_ts.contains("2025-06-18"));
+            assert!(bridge_ts.contains("DELETE"));
+        }
+        if let Some(ctx_ts) = read_ref_optional(&format!(
+            "{root}/apps/server/src/mcp/McpInvocationContext.ts"
+        )) {
+            assert!(ctx_ts.contains("t3-tool-exposure"));
+        }
+        if let Some(gw_ts) = read_ref_optional(&format!("{root}/apps/server/src/mcp/McpGateway.ts"))
+        {
+            assert!(gw_ts.contains("/mcp/up"));
+        }
+        if let Some(adapter_ts) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp/src/server/adapter.ts"
+        )) {
+            assert!(adapter_ts.contains("T3_ACP_MCP_ENDPOINT"));
+        }
     }
 
     assert_eq!(MCP_PROTOCOL_VERSION_DEFAULT, "2025-06-18");
@@ -244,33 +267,35 @@ fn t3code_mcp_bridge_headers_and_env_contract() {
 
 #[test]
 fn t3code_probe_catalog_and_command_contract() {
-    if let Some(probe_ts) =
-        read_ref_optional("refs/t3code/packages/provider-acp-registry/src/server/probe.ts")
-    {
-        assert!(probe_ts.contains("MAX_MODELS"));
-        assert!(probe_ts.contains("supportsReasoningEffort"));
-        assert!(probe_ts.contains("reasoningEfforts"));
-    }
-    if let Some(testing_ts) =
-        read_ref_optional("refs/t3code/packages/provider-acp-registry/src/testing.ts")
-    {
-        assert!(testing_ts.contains("normalizeAcpRegistryCommands"));
-    }
-    if let Some(schema_v1) =
-        read_ref_optional("refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts")
-    {
-        assert!(schema_v1.contains("PlanEntry"));
-        assert!(schema_v1.contains("priority"));
-    }
-    if let Some(schema_cur) =
-        read_ref_optional("refs/t3code/packages/effect-acp/src/_generated/schema.gen.ts")
-    {
-        assert!(schema_cur.contains("AvailableCommand"));
-    }
-    if let Some(auth_state) = read_ref_optional(
-        "refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts",
-    ) {
-        assert!(auth_state.contains("acp-auth-"));
+    for (root, _) in T3CODE_REF_ROOTS {
+        if let Some(probe_ts) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp-registry/src/server/probe.ts"
+        )) {
+            assert!(probe_ts.contains("MAX_MODELS"));
+            assert!(probe_ts.contains("supportsReasoningEffort"));
+            assert!(probe_ts.contains("reasoningEfforts"));
+        }
+        if let Some(testing_ts) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp-registry/src/testing.ts"
+        )) {
+            assert!(testing_ts.contains("normalizeAcpRegistryCommands"));
+        }
+        if let Some(schema_v1) = read_ref_optional(&format!(
+            "{root}/packages/effect-acp/src/_generated/schema-v1.gen.ts"
+        )) {
+            assert!(schema_v1.contains("PlanEntry"));
+            assert!(schema_v1.contains("priority"));
+        }
+        if let Some(schema_cur) = read_ref_optional(&format!(
+            "{root}/packages/effect-acp/src/_generated/schema.gen.ts"
+        )) {
+            assert!(schema_cur.contains("AvailableCommand"));
+        }
+        if let Some(auth_state) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp-registry/src/server/authenticationState.ts"
+        )) {
+            assert!(auth_state.contains("acp-auth-"));
+        }
     }
 
     assert_eq!(T3_ACP_MAX_MODELS, 256);
@@ -373,22 +398,24 @@ fn t3code_probe_catalog_and_command_contract() {
 
 #[test]
 fn t3code_antigravity_profile_layout_and_usage_contract() {
-    if let Some(usage_ts) =
-        read_ref_optional("refs/t3code/apps/server/src/provider/antigravityUsageLimits.ts")
-    {
-        assert!(usage_ts.contains("antigravity-acp"));
-        assert!(usage_ts.contains("antigravity-oauth-token"));
-        assert!(usage_ts.contains("usage-home"));
-    }
-    if let Some(install_ts) =
-        read_ref_optional("refs/t3code/apps/server/src/provider/AntigravityInstallation.ts")
-    {
-        assert!(install_ts.contains(".install-complete.json"));
-    }
-    if let Some(auth_sup_ts) =
-        read_ref_optional("refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts")
-    {
-        assert!(auth_sup_ts.contains("GEMINI_API_KEY"));
+    for (root, _) in T3CODE_REF_ROOTS {
+        if let Some(usage_ts) = read_ref_optional(&format!(
+            "{root}/apps/server/src/provider/antigravityUsageLimits.ts"
+        )) {
+            assert!(usage_ts.contains("antigravity-acp"));
+            assert!(usage_ts.contains("antigravity-oauth-token"));
+            assert!(usage_ts.contains("usage-home"));
+        }
+        if let Some(install_ts) = read_ref_optional(&format!(
+            "{root}/apps/server/src/provider/AntigravityInstallation.ts"
+        )) {
+            assert!(install_ts.contains(".install-complete.json"));
+        }
+        if let Some(auth_sup_ts) = read_ref_optional(&format!(
+            "{root}/apps/server/src/provider/antigravityAuthSupport.ts"
+        )) {
+            assert!(auth_sup_ts.contains("GEMINI_API_KEY"));
+        }
     }
 
     assert!(REMOVED_ANTIGRAVITY_ENV_KEYS.contains(&"GEMINI_API_KEY"));
@@ -455,50 +482,60 @@ fn t3code_antigravity_profile_layout_and_usage_contract() {
 
 #[test]
 fn jcode_acp_protocol_and_mcp_validation_contract() {
-    if let Some(acp_rs) = read_ref_optional("refs/jcode/src/cli/acp.rs") {
-        assert!(acp_rs.contains("\"session/set_config_option\""));
-        assert!(acp_rs.contains("\"session/set_model\""));
-        assert!(acp_rs.contains("\"session/set_reasoning_effort\""));
-        assert!(acp_rs.contains("\"session/fork\""));
-        assert!(acp_rs.contains("\"session/close\""));
-        assert!(acp_rs.contains("\"available_commands_update\""));
-        assert!(acp_rs.contains("\"usage_update\""));
-        assert!(acp_rs.contains("\"todo\" => \"Updating plan\""));
+    for (root, _) in JCODE_REF_ROOTS {
+        if let Some(acp_rs) = read_ref_optional(&format!("{root}/src/cli/acp.rs")) {
+            assert!(acp_rs.contains("\"session/set_config_option\""));
+            assert!(acp_rs.contains("\"session/set_model\""));
+            assert!(acp_rs.contains("\"session/set_reasoning_effort\""));
+            assert!(acp_rs.contains("\"session/fork\""));
+            assert!(acp_rs.contains("\"session/close\""));
+            assert!(acp_rs.contains("\"available_commands_update\""));
+            assert!(acp_rs.contains("\"usage_update\""));
+            assert!(acp_rs.contains("\"todo\" => \"Updating plan\""));
+        }
+        if let Some(validation_rs) =
+            read_ref_optional(&format!("{root}/src/cli/acp_parameter_validation.rs"))
+        {
+            assert!(validation_rs.contains("ACP session-scoped MCP servers are not supported"));
+        }
+        if let Some(skill_rs) = read_ref_optional(&format!("{root}/crates/jcode-base/src/skill.rs"))
+        {
+            assert!(skill_rs.contains("parse_frontmatter_lenient"));
+        }
+        if let Some(mcp_proto_rs) =
+            read_ref_optional(&format!("{root}/crates/jcode-base/src/mcp/protocol.rs"))
+        {
+            assert!(mcp_proto_rs.contains("JCODE_DISABLE_CLAUDE_MCP"));
+        }
+        if let Some(lifecycle_rs) = read_ref_optional(&format!(
+            "{root}/crates/jcode-app-core/src/server/lifecycle.rs"
+        )) {
+            assert!(lifecycle_rs.contains("JCODE_TEMP_SERVER"));
+            assert!(lifecycle_rs.contains("JCODE_SERVER_OWNER_PID"));
+        }
+        if let Some(socket_rs) = read_ref_optional(&format!(
+            "{root}/crates/jcode-app-core/src/server/socket.rs"
+        )) {
+            assert!(socket_rs.contains("debug.sock"));
+        }
     }
-    if let Some(session_rt) =
-        read_ref_optional("refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts")
-    {
-        assert!(session_rt.contains("session/fork"));
+    for (root, _) in T3CODE_REF_ROOTS {
+        if let Some(session_rt) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp/src/server/AcpSessionRuntime.ts"
+        )) {
+            assert!(session_rt.contains("session/fork"));
+        }
     }
-    if let Some(validation_rs) = read_ref_optional("refs/jcode/src/cli/acp_parameter_validation.rs")
-    {
-        assert!(validation_rs.contains("ACP session-scoped MCP servers are not supported"));
-    }
-    if let Some(skill_rs) = read_ref_optional("refs/jcode/crates/jcode-base/src/skill.rs") {
-        assert!(skill_rs.contains("parse_frontmatter_lenient"));
-    }
-    if let Some(mcp_proto_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-base/src/mcp/protocol.rs")
-    {
-        assert!(mcp_proto_rs.contains("JCODE_DISABLE_CLAUDE_MCP"));
-    }
-    if let Some(catalog_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-provider-metadata/src/catalog.rs")
-    {
-        assert!(catalog_rs.contains("moonshotai"));
-        assert!(catalog_rs.contains("302ai"));
-        assert!(catalog_rs.contains("celeris"));
-    }
-    if let Some(lifecycle_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-app-core/src/server/lifecycle.rs")
-    {
-        assert!(lifecycle_rs.contains("JCODE_TEMP_SERVER"));
-        assert!(lifecycle_rs.contains("JCODE_SERVER_OWNER_PID"));
-    }
-    if let Some(socket_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-app-core/src/server/socket.rs")
-    {
-        assert!(socket_rs.contains("debug.sock"));
+    for (root, min_ver) in JCODE_REF_ROOTS {
+        if *min_ver >= SemVer::new(1, 5, 0)
+            && let Some(catalog_rs) = read_ref_optional(&format!(
+                "{root}/crates/jcode-provider-metadata/src/catalog.rs"
+            ))
+        {
+            assert!(catalog_rs.contains("moonshotai"));
+            assert!(catalog_rs.contains("302ai"));
+            assert!(catalog_rs.contains("celeris"));
+        }
     }
 
     let reg = build_provider_registry(&[]);
@@ -563,40 +600,43 @@ fn jcode_acp_protocol_and_mcp_validation_contract() {
         Some(&json!("medium"))
     );
 
-    if let Some(provider_mod_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-base/src/provider/mod.rs")
-    {
-        assert!(provider_mod_rs.contains("\"claude-oauth\""));
-        assert!(provider_mod_rs.contains("\"openai-oauth\""));
-        assert!(provider_mod_rs.contains("set_model_on_saved_account"));
-    }
-    if let Some(acct_sel_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-base/src/provider/account_selection.rs")
-    {
-        assert!(acct_sel_rs.contains("fn set_model_on_saved_account"));
-    }
-    if let Some(claude_auth_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-base/src/auth/claude.rs")
-    {
-        assert!(claude_auth_rs.contains("anthropic_accounts"));
-        assert!(claude_auth_rs.contains("active_anthropic_account"));
-    }
-    if let Some(codex_auth_rs) = read_ref_optional("refs/jcode/crates/jcode-base/src/auth/codex.rs")
-    {
-        assert!(codex_auth_rs.contains("openai_accounts"));
-        assert!(codex_auth_rs.contains("active_openai_account"));
-    }
-    if let Some(env_overrides_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-base/src/config/env_overrides.rs")
-    {
-        assert!(env_overrides_rs.contains("JCODE_CROSS_PROVIDER_FAILOVER"));
-        assert!(env_overrides_rs.contains("JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER"));
-    }
-    if let Some(account_pool_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-base/src/auth/account_pool.rs")
-    {
-        assert!(account_pool_rs.contains("account-pool.json"));
-        assert!(account_pool_rs.contains("excluded"));
+    for (root, _) in JCODE_REF_ROOTS {
+        if let Some(provider_mod_rs) =
+            read_ref_optional(&format!("{root}/crates/jcode-base/src/provider/mod.rs"))
+        {
+            assert!(provider_mod_rs.contains("\"claude-oauth\""));
+            assert!(provider_mod_rs.contains("\"openai-oauth\""));
+            assert!(provider_mod_rs.contains("set_model_on_saved_account"));
+        }
+        if let Some(acct_sel_rs) = read_ref_optional(&format!(
+            "{root}/crates/jcode-base/src/provider/account_selection.rs"
+        )) {
+            assert!(acct_sel_rs.contains("fn set_model_on_saved_account"));
+        }
+        if let Some(claude_auth_rs) =
+            read_ref_optional(&format!("{root}/crates/jcode-base/src/auth/claude.rs"))
+        {
+            assert!(claude_auth_rs.contains("anthropic_accounts"));
+            assert!(claude_auth_rs.contains("active_anthropic_account"));
+        }
+        if let Some(codex_auth_rs) =
+            read_ref_optional(&format!("{root}/crates/jcode-base/src/auth/codex.rs"))
+        {
+            assert!(codex_auth_rs.contains("openai_accounts"));
+            assert!(codex_auth_rs.contains("active_openai_account"));
+        }
+        if let Some(env_overrides_rs) = read_ref_optional(&format!(
+            "{root}/crates/jcode-base/src/config/env_overrides.rs"
+        )) {
+            assert!(env_overrides_rs.contains("JCODE_CROSS_PROVIDER_FAILOVER"));
+            assert!(env_overrides_rs.contains("JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER"));
+        }
+        if let Some(account_pool_rs) = read_ref_optional(&format!(
+            "{root}/crates/jcode-base/src/auth/account_pool.rs"
+        )) {
+            assert!(account_pool_rs.contains("account-pool.json"));
+            assert!(account_pool_rs.contains("excluded"));
+        }
     }
 
     let oauth_tmp = make_temp_dir("t3j-refs-oauth");
@@ -628,79 +668,88 @@ fn jcode_antigravity_cli_shim_and_version_contract() {
     assert_eq!(parse_semver_triplet("v0.1.14"), (0, 1, 14));
     assert_eq!(parse_semver_triplet("1.4.9-beta.1"), (1, 4, 9));
 
-    if let Some(auth_rs) = read_ref_optional("refs/jcode/crates/jcode-base/src/auth/antigravity.rs")
-    {
-        assert!(auth_rs.contains("JCODE_ANTIGRAVITY_CLI"));
-    }
-    if let Some(transport_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs")
-    {
-        assert!(transport_rs.contains(".arg(\"acp\")"));
-    }
-    if let Some(t3_pkg_json) = read_ref_optional("refs/t3code/apps/server/package.json") {
-        let t3_pkg: Value =
-            serde_json::from_str(&t3_pkg_json).expect("parse refs/t3code/apps/server/package.json");
-        let t3_ver_str = t3_pkg
-            .get("version")
-            .and_then(Value::as_str)
-            .expect("t3code version string");
-        let t3_ver = parse_semver_triplet(t3_ver_str);
-        assert!(
-            t3_ver >= (0, 1, 14),
-            "expected refs/t3code >= 0.1.14, got {t3_ver_str}"
-        );
-    }
-    if let Some(jcode_cargo) = read_ref_optional("refs/jcode/Cargo.toml") {
-        let mut in_package = false;
-        let mut jcode_ver_str = None;
-        for line in jcode_cargo.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                in_package = trimmed == "[package]";
-                continue;
-            }
-            if in_package
-                && trimmed.starts_with("version")
-                && let Some((_, rhs)) = trimmed.split_once('=')
-            {
-                jcode_ver_str = Some(rhs.trim().trim_matches('"').to_string());
-                break;
-            }
+    for (root, min_ver) in JCODE_REF_ROOTS {
+        if let Some(auth_rs) =
+            read_ref_optional(&format!("{root}/crates/jcode-base/src/auth/antigravity.rs"))
+        {
+            assert!(auth_rs.contains("JCODE_ANTIGRAVITY_CLI"));
         }
-        let jcode_ver_str = jcode_ver_str.expect("jcode Cargo.toml [package] version");
-        let jcode_ver = parse_semver_triplet(&jcode_ver_str);
-        assert!(
-            jcode_ver >= (1, 4, 0),
-            "expected refs/jcode >= 1.4.0, got {jcode_ver_str}"
-        );
+        if let Some(transport_rs) = read_ref_optional(&format!(
+            "{root}/crates/jcode-provider-antigravity-runtime/src/transport.rs"
+        )) {
+            assert!(transport_rs.contains(".arg(\"acp\")"));
+        }
+        if let Some(jcode_cargo) = read_ref_optional(&format!("{root}/Cargo.toml")) {
+            let mut in_package = false;
+            let mut jcode_ver_str = None;
+            for line in jcode_cargo.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    in_package = trimmed == "[package]";
+                    continue;
+                }
+                if in_package
+                    && trimmed.starts_with("version")
+                    && let Some((_, rhs)) = trimmed.split_once('=')
+                {
+                    jcode_ver_str = Some(rhs.trim().trim_matches('"').to_string());
+                    break;
+                }
+            }
+            let jcode_ver_str = jcode_ver_str.expect("jcode Cargo.toml [package] version");
+            let jcode_ver = SemVer::parse(&jcode_ver_str).expect("parse jcode semver");
+            assert!(
+                jcode_ver >= *min_ver,
+                "expected {root} >= {min_ver}, got {jcode_ver_str}"
+            );
+        }
+    }
+    for (root, min_ver) in T3CODE_REF_ROOTS {
+        if let Some(t3_pkg_json) = read_ref_optional(&format!("{root}/apps/server/package.json")) {
+            let t3_pkg: Value = serde_json::from_str(&t3_pkg_json)
+                .unwrap_or_else(|e| panic!("parse {root}/apps/server/package.json: {e}"));
+            let t3_ver_str = t3_pkg
+                .get("version")
+                .and_then(Value::as_str)
+                .expect("t3code version string");
+            let t3_ver = SemVer::parse(t3_ver_str).expect("parse t3code semver");
+            assert!(
+                t3_ver >= *min_ver,
+                "expected {root} >= {min_ver}, got {t3_ver_str}"
+            );
+        }
     }
 }
 
 #[test]
 fn t3code_elicitation_form_and_antigravity_contract() {
-    if let Some(adapter_ts) =
-        read_ref_optional("refs/t3code/packages/provider-acp/src/server/adapter.ts")
-    {
-        assert!(adapter_ts.contains("handleElicitation"));
-        assert!(adapter_ts.contains("cognition.ai/allowOther"));
-        assert!(adapter_ts.contains("elicitation: { form: {}"));
+    for (root, _) in T3CODE_REF_ROOTS {
+        if let Some(adapter_ts) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp/src/server/adapter.ts"
+        )) {
+            assert!(adapter_ts.contains("handleElicitation"));
+            assert!(adapter_ts.contains("cognition.ai/allowOther"));
+            assert!(adapter_ts.contains("elicitation: { form: {}"));
+        }
+        if let Some(form_ts) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp/src/server/elicitationForm.ts"
+        )) {
+            assert!(form_ts.contains("export function parseElicitationForm"));
+            assert!(form_ts.contains("multiChoice"));
+        }
+        if let Some(ag_proto_ts) = read_ref_optional(&format!(
+            "{root}/apps/server/src/provider/acp/AntigravityProtocol.ts"
+        )) {
+            assert!(ag_proto_ts.contains("extractAntigravityElicitationForm"));
+        }
     }
-    if let Some(form_ts) =
-        read_ref_optional("refs/t3code/packages/provider-acp/src/server/elicitationForm.ts")
-    {
-        assert!(form_ts.contains("export function parseElicitationForm"));
-        assert!(form_ts.contains("multiChoice"));
-    }
-    if let Some(ag_proto_ts) =
-        read_ref_optional("refs/t3code/apps/server/src/provider/acp/AntigravityProtocol.ts")
-    {
-        assert!(ag_proto_ts.contains("extractAntigravityElicitationForm"));
-    }
-    if let Some(transport_rs) =
-        read_ref_optional("refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs")
-    {
-        assert!(transport_rs.contains("clientCapabilities"));
-        assert!(transport_rs.contains("session/request_permission"));
+    for (root, _) in JCODE_REF_ROOTS {
+        if let Some(transport_rs) = read_ref_optional(&format!(
+            "{root}/crates/jcode-provider-antigravity-runtime/src/transport.rs"
+        )) {
+            assert!(transport_rs.contains("clientCapabilities"));
+            assert!(transport_rs.contains("session/request_permission"));
+        }
     }
 
     assert!(client_supports_form_elicitation(&json!({
@@ -753,9 +802,12 @@ fn src_ref_comments_point_to_valid_upstream_paths() {
                 for token in tail.split_whitespace() {
                     let cleaned = token.trim_matches(|c| matches!(c, '(' | ')' | ',' | ';'));
                     if cleaned.starts_with("refs/") {
+                        let valid_prefix = T3CODE_REF_ROOTS
+                            .iter()
+                            .chain(JCODE_REF_ROOTS.iter())
+                            .any(|(root, _)| cleaned.starts_with(&format!("{root}/")));
                         assert!(
-                            cleaned.starts_with("refs/t3code/")
-                                || cleaned.starts_with("refs/jcode/"),
+                            valid_prefix,
                             "unexpected Ref target {cleaned} in {}",
                             file.display()
                         );
@@ -770,8 +822,8 @@ fn src_ref_comments_point_to_valid_upstream_paths() {
         "expected // Ref: comments under src/"
     );
 
-    let refs_populated = read_ref_optional("refs/t3code/apps/server/package.json").is_some()
-        && read_ref_optional("refs/jcode/Cargo.toml").is_some();
+    let refs_populated = read_ref_optional("refs/t3code/main/apps/server/package.json").is_some()
+        && read_ref_optional("refs/jcode/master/Cargo.toml").is_some();
     if refs_populated {
         for (src_file, rel_ref) in ref_paths {
             let target = manifest_dir.join(&rel_ref);
@@ -783,6 +835,48 @@ fn src_ref_comments_point_to_valid_upstream_paths() {
             );
         }
     }
+}
+
+#[test]
+fn cargo_toml_compatibility_metadata_matches_runtime_constants() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
+    let mut in_compat = false;
+    let mut map = BTreeMap::new();
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_compat = trimmed == "[package.metadata.compatibility]";
+            continue;
+        }
+        if in_compat && let Some((k, v)) = trimmed.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+        }
+    }
+    assert_eq!(
+        map.get("t3code_min").map(String::as_str),
+        Some(T3CODE_MIN_VERSION.to_string().as_str())
+    );
+    assert_eq!(
+        map.get("t3code_tested").map(String::as_str),
+        Some(T3CODE_TESTED_VERSION.to_string().as_str())
+    );
+    assert_eq!(
+        map.get("jcode_min").map(String::as_str),
+        Some(JCODE_MIN_VERSION.to_string().as_str())
+    );
+    assert_eq!(
+        map.get("jcode_tested").map(String::as_str),
+        Some(JCODE_TESTED_VERSION.to_string().as_str())
+    );
+    assert_eq!(
+        map.get("agy_min").map(String::as_str),
+        Some(AGY_MIN_VERSION.to_string().as_str())
+    );
+    assert_eq!(
+        map.get("agy_tested").map(String::as_str),
+        Some(AGY_TESTED_VERSION.to_string().as_str())
+    );
 }
 
 #[test]

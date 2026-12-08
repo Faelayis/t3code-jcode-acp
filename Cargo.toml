@@ -30,3 +30,11 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[package.metadata.compatibility]
+t3code_min = "0.1.14"
+t3code_tested = "0.1.15"
+jcode_min = "1.4.0"
+jcode_tested = "1.5.0"
+agy_min = "1.5.22"
+agy_tested = "1.5.25"

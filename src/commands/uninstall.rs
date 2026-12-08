@@ -2,9 +2,9 @@
 //! (global and `projectSettingsOverrides`), `servers["t3-code"]`, `agy-shim` + `.old.*` backups,
 //! and model caches, optionally purging config/state while keeping user OAuth credentials.
 
-// Ref: refs/t3code/apps/server/src/serverSettings.ts (fromLenientJson, projectSettingsOverrides)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
+// Ref: refs/t3code/main/apps/server/src/serverSettings.ts (fromLenientJson, projectSettingsOverrides)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
 
 use crate::commands::setup::{clear_model_caches, model_cache_paths, parse_json_lenient};
 use crate::core::config::{get_acp_config_path, read_acp_config};

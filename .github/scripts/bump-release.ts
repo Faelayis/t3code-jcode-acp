@@ -166,21 +166,124 @@ function updateCargoLock(rootDir: string, newVersion: string): void {
   }
 }
 
+interface CompatibilityMetadata {
+  t3codeMin: string;
+  t3codeTested: string;
+  jcodeMin: string;
+  jcodeTested: string;
+  agyMin: string;
+  agyTested: string;
+}
+
+export function readCompatibilityMetadata(cargoTomlPath: string): CompatibilityMetadata {
+  const content = fs.readFileSync(cargoTomlPath, "utf8");
+  let inSection = false;
+  const values: Record<string, string> = {};
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      inSection = trimmed === "[package.metadata.compatibility]";
+      continue;
+    }
+    if (inSection) {
+      const m = trimmed.match(/^([a-z0-9_]+)\s*=\s*"([^"]+)"\s*(?:#.*)?$/);
+      if (m) values[m[1]] = m[2];
+    }
+  }
+  const required = [
+    "t3code_min",
+    "t3code_tested",
+    "jcode_min",
+    "jcode_tested",
+    "agy_min",
+    "agy_tested",
+  ] as const;
+  for (const key of required) {
+    if (!values[key]) {
+      throw new Error(`Missing [package.metadata.compatibility].${key} in ${cargoTomlPath}`);
+    }
+  }
+  return {
+    t3codeMin: values.t3code_min,
+    t3codeTested: values.t3code_tested,
+    jcodeMin: values.jcode_min,
+    jcodeTested: values.jcode_tested,
+    agyMin: values.agy_min,
+    agyTested: values.agy_tested,
+  };
+}
+
+export function formatCompatibilitySection(meta: CompatibilityMetadata): string {
+  return [
+    "### Compatibility",
+    "",
+    `- **T3 Code**: \`>= ${meta.t3codeMin}\` (tested \`v${meta.t3codeTested}\`)`,
+    `- **J-Code**: \`>= ${meta.jcodeMin}\` (tested \`v${meta.jcodeTested}\`)`,
+    `- **Antigravity (\`agy\`)**: \`>= ${meta.agyMin}\` *(optional, tested \`${meta.agyTested}\`)*`,
+  ].join("\n");
+}
+
+export function injectCompatibilityIntoChangelog(
+  changelogPath: string,
+  tag: string,
+  meta: CompatibilityMetadata
+): void {
+  const content = fs.readFileSync(changelogPath, "utf8");
+  const normalizedTag = tag.startsWith("v") ? tag : `v${tag}`;
+  const headingPrefix = `## [${normalizedTag}]`;
+  const lines = content.split(/\r?\n/);
+  const headingIdx = lines.findIndex((line) => line.startsWith(headingPrefix));
+  if (headingIdx === -1) {
+    throw new Error(`Could not find heading '${headingPrefix}' in ${changelogPath}`);
+  }
+  const nextHeadingIdx = lines.findIndex(
+    (line, idx) => idx > headingIdx && line.startsWith("## [")
+  );
+  const sectionEnd = nextHeadingIdx === -1 ? lines.length : nextHeadingIdx;
+  if (lines.slice(headingIdx, sectionEnd).some((l) => l.trim() === "### Compatibility")) {
+    return;
+  }
+  const compatLines = ["", ...formatCompatibilitySection(meta).split("\n")];
+  const updated = [
+    ...lines.slice(0, headingIdx + 1),
+    ...compatLines,
+    ...lines.slice(headingIdx + 1),
+  ];
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  fs.writeFileSync(changelogPath, updated.join(eol), "utf8");
+}
+
 interface ParsedArgs {
-  bump: BumpKind;
+  bump?: BumpKind;
   channel: ReleaseChannel;
   dryRun: boolean;
+  injectCompat?: string;
+  printCompat: boolean;
+  tag?: string;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
   let bumpRaw: string | undefined;
   let channelRaw = "stable";
   let dryRun = false;
+  let injectCompat: string | undefined;
+  let printCompat = false;
+  let tag: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--print-compat") {
+      printCompat = true;
+    } else if (arg === "--inject-compat" && argv[i + 1]) {
+      injectCompat = argv[++i];
+    } else if (arg.startsWith("--inject-compat=")) {
+      injectCompat = arg.slice("--inject-compat=".length);
+    } else if (arg === "--tag" && argv[i + 1]) {
+      tag = argv[++i];
+    } else if (arg.startsWith("--tag=")) {
+      tag = arg.slice("--tag=".length);
     } else if (arg === "--bump" && argv[i + 1]) {
       bumpRaw = argv[++i];
     } else if (arg.startsWith("--bump=")) {
@@ -191,12 +294,22 @@ function parseArgs(argv: string[]): ParsedArgs {
       channelRaw = arg.slice("--channel=".length);
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun .github/scripts/bump-release.ts --bump <patch|minor|major> [--channel <stable|beta>] [--dry-run]"
+        "Usage: bun .github/scripts/bump-release.ts --bump <patch|minor|major> [--channel <stable|beta>] [--dry-run] | --inject-compat <CHANGELOG.md> --tag <vX.Y.Z> | --print-compat"
       );
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+
+  if (printCompat) {
+    return { channel: "stable", dryRun, printCompat };
+  }
+  if (injectCompat) {
+    if (!tag) {
+      throw new Error("--inject-compat requires --tag <vX.Y.Z>");
+    }
+    return { channel: "stable", dryRun, injectCompat, printCompat, tag };
   }
 
   if (bumpRaw !== "patch" && bumpRaw !== "minor" && bumpRaw !== "major") {
@@ -206,7 +319,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     throw new Error(`--channel must be stable | beta (got: ${channelRaw})`);
   }
 
-  return { bump: bumpRaw, channel: channelRaw, dryRun };
+  return { bump: bumpRaw, channel: channelRaw, dryRun, printCompat };
 }
 
 function main(): void {
@@ -215,8 +328,19 @@ function main(): void {
   const rootDir = path.resolve(scriptDir, "..", "..");
   const cargoToml = path.join(rootDir, "Cargo.toml");
 
+  if (args.printCompat) {
+    const meta = readCompatibilityMetadata(cargoToml);
+    console.log(formatCompatibilitySection(meta));
+    return;
+  }
+  if (args.injectCompat && args.tag) {
+    const meta = readCompatibilityMetadata(cargoToml);
+    injectCompatibilityIntoChangelog(path.resolve(rootDir, args.injectCompat), args.tag, meta);
+    return;
+  }
+
   const oldVersion = readCargoVersion(cargoToml);
-  const newVersion = bumpSemver(oldVersion, args.bump, args.channel);
+  const newVersion = bumpSemver(oldVersion, args.bump!, args.channel);
   const newTag = `v${newVersion}`;
   const prerelease = newVersion.includes("-");
   const npmTag = prerelease ? args.channel : "latest";

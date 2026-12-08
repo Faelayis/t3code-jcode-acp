@@ -7,12 +7,12 @@
 //! 3. Omit static `_meta.reasoningEfforts` when a model exposes multiple providers so T3 probes `Provider`/`Account`.
 //! 4. Bound exposed model lists to `T3_ACP_MAX_MODELS` (`256`) while retaining the active model ID.
 
-// Ref: refs/jcode/src/cli/commands/model_routes.rs (OpenRouter/<Subprovider>)
-// Ref: refs/jcode/src/cli/commands.rs (ModelListReport, ModelListRouteReport)
-// Ref: refs/jcode/crates/jcode-provider-core/src/reasoning.rs (split_antigravity_model_effort, gpt-oss-* exclusion)
-// Ref: refs/jcode/crates/jcode-base/src/provider/mod.rs (MultiProvider::set_model, <model>@<pin>)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acpRegistryModelsToDiscover)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeModels, MAX_MODELS=256)
+// Ref: refs/jcode/master/src/cli/commands/model_routes.rs (OpenRouter/<Subprovider>)
+// Ref: refs/jcode/master/src/cli/commands.rs (ModelListReport, ModelListRouteReport)
+// Ref: refs/jcode/master/crates/jcode-provider-core/src/reasoning.rs (split_antigravity_model_effort, gpt-oss-* exclusion)
+// Ref: refs/jcode/master/crates/jcode-base/src/provider/mod.rs (MultiProvider::set_model, <model>@<pin>)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acpRegistryModelsToDiscover)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/probe.ts (normalizeModels, MAX_MODELS=256)
 
 use crate::accounts::discovery::natural_cmp;
 use crate::acp::labels::{
@@ -577,7 +577,7 @@ pub fn bounded_opaque_id(value: &str, max_len: usize) -> Option<&str> {
     }
 }
 
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeModels)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/probe.ts (normalizeModels)
 /// Caps serialized ACP model lists to `T3_ACP_MAX_MODELS` (`256`) and drops invalid IDs exceeding
 /// `T3_ACP_MAX_ID_LENGTH` (`128`), guaranteeing `current_model_id` survives truncation.
 pub fn bound_models_for_t3(

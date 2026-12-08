@@ -1,8 +1,8 @@
 //! Host diagnostics (`t3code-jcode-acp doctor`): install method, T3-visible `PATH`,
 //! T3 Code / J-Code wiring, discovered Antigravity accounts, and cache freshness.
 
-// Ref: refs/t3code/packages/provider-acp-registry/src/settings.ts (AcpRegistrySettings source="local")
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/AcpRegistrySupport.ts (validateLocalExecutable .cmd/.bat rejection)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/settings.ts (AcpRegistrySettings source="local")
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/AcpRegistrySupport.ts (validateLocalExecutable .cmd/.bat rejection)
 
 use crate::accounts::discovery::{
     list_selectable_antigravity_accounts, resolve_active_antigravity_account,
@@ -10,13 +10,14 @@ use crate::accounts::discovery::{
 use crate::commands::experiments::format_patch_state;
 use crate::commands::setup::parse_json_lenient;
 use crate::commands::update::{InstallMethod, detect_current_install_method};
+use crate::core::compat::{CompatProfile, detect_jcode_cli_version};
 use crate::core::config::{read_acp_config, resolve_effective_experiments};
 use crate::core::model_names::load_models_dev_cache;
 use crate::core::paths::{
     AppPaths, CommandSearchEnv, command_exists_or_on_path, is_windows_batch_shim, package_version,
     resolve_t3_visible_command_on_path, unix_millis_now,
 };
-use crate::core::t3_patch::inspect_t3_patch;
+use crate::core::t3_patch::{find_t3_resources_dir, inspect_t3_patch};
 use std::fs;
 use std::path::Path;
 
@@ -102,6 +103,14 @@ pub fn run_doctor(paths: &AppPaths) {
     let acp_config = read_acp_config(&paths.jcode_dir);
     let eff_exp = resolve_effective_experiments(&acp_config, None);
     let patch_report = inspect_t3_patch(eff_exp.t3_resources_dir.as_deref(), &eff_exp);
+    let resources_dir = find_t3_resources_dir(eff_exp.t3_resources_dir.as_deref());
+    let mut compat = CompatProfile::detect(resources_dir.as_deref(), &paths.t3_dir);
+    if compat.jcode_version.is_none()
+        && let Some((ver, raw)) = detect_jcode_cli_version(&paths.jcode_bin)
+    {
+        compat.jcode_version = Some(ver);
+        compat.jcode_version_raw = Some(raw);
+    }
     let exp_text = if eff_exp.any_enabled() {
         let tags = eff_exp.active_feature_tags();
         if tags.is_empty() {
@@ -225,6 +234,8 @@ pub fn run_doctor(paths: &AppPaths) {
         ),
         ("Provider Filter", filter_text),
         ("Experiments", exp_text),
+        ("T3 Code Ver", compat.format_t3_label()),
+        ("J-Code Ver", compat.format_jcode_label()),
         ("T3 server.asar", format_patch_state(&patch_report.state)),
         ("models.dev Cache", mdev_text),
         (

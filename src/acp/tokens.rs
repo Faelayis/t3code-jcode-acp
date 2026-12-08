@@ -6,10 +6,10 @@
 //! - Emits synthetic `compaction_update` events when `usage_update.used` drops by `>= 35%` from `>= 30k`.
 //! - Appends optional zero-cost turn usage footers controlled via `/tokens on|off`.
 
-// Ref: refs/t3code/packages/provider-acp/src/server/runtimeModel.ts (compaction_update, usage_update)
-// Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (compaction_update item, generic ACP omits PromptResponse.usage)
-// Ref: refs/jcode/src/cli/acp.rs (build_prompt_usage, usage_update)
-// Ref: refs/jcode/src/cli/acp/event_mapper.rs (Standard profile relies on usage_update drop heuristic for compaction)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/runtimeModel.ts (compaction_update, usage_update)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/adapter.ts (compaction_update item, generic ACP omits PromptResponse.usage)
+// Ref: refs/jcode/master/src/cli/acp.rs (build_prompt_usage, usage_update)
+// Ref: refs/jcode/master/src/cli/acp/event_mapper.rs (Standard profile relies on usage_update drop heuristic for compaction)
 
 use crate::acp::types::TurnTokenMeta;
 use crate::core::paths::atomic_write_json_pretty;

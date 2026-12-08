@@ -24,15 +24,15 @@
 //! - **Shared-daemon opt-out**: setting `T3CODE_JCODE_SHARED_DAEMON=1` (`JCODE_SHARED_DAEMON=1`),
 //!   `JCODE_SOCKET`, or passing `--socket` disables per-thread isolation and reuses shared state.
 
-// Ref: refs/t3code/packages/provider-acp/src/server/AcpSessionRuntime.ts (session/new|load|resume|fork, -32000 auth error)
-// Ref: refs/t3code/packages/provider-acp/src/server/runtimeModel.ts (findModelConfigOption category="model")
-// Ref: refs/t3code/packages/provider-acp/src/server/sessionConfig.ts (isAcpThoughtLevelOption, MAX_OPTION_CHOICES=64)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (MAX_MODELS=256, category="model_config")
-// Ref: refs/jcode/src/cli/acp.rs (handle_request, session/set_model, session/set_reasoning_effort, session/close, leading-space escape)
-// Ref: refs/jcode/crates/jcode-base/src/provider/mod.rs (MultiProvider::set_model claude-oauth@<label>:<model>, openai-oauth@<label>:<model>)
-// Ref: refs/jcode/crates/jcode-base/src/provider/account_selection.rs (set_model_on_saved_account)
-// Ref: refs/jcode/crates/jcode-app-core/src/server/lifecycle.rs (JCODE_TEMP_SERVER, JCODE_SERVER_OWNER_PID, metadata_path)
-// Ref: refs/jcode/crates/jcode-app-core/src/server/socket.rs (sibling debug socket cleanup)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/AcpSessionRuntime.ts (session/new|load|resume|fork, -32000 auth error)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/runtimeModel.ts (findModelConfigOption category="model")
+// Ref: refs/t3code/main/packages/provider-acp/src/server/sessionConfig.ts (isAcpThoughtLevelOption, MAX_OPTION_CHOICES=64)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/probe.ts (MAX_MODELS=256, category="model_config")
+// Ref: refs/jcode/master/src/cli/acp.rs (handle_request, session/set_model, session/set_reasoning_effort, session/close, leading-space escape)
+// Ref: refs/jcode/master/crates/jcode-base/src/provider/mod.rs (MultiProvider::set_model claude-oauth@<label>:<model>, openai-oauth@<label>:<model>)
+// Ref: refs/jcode/master/crates/jcode-base/src/provider/account_selection.rs (set_model_on_saved_account)
+// Ref: refs/jcode/master/crates/jcode-app-core/src/server/lifecycle.rs (JCODE_TEMP_SERVER, JCODE_SERVER_OWNER_PID, metadata_path)
+// Ref: refs/jcode/master/crates/jcode-app-core/src/server/socket.rs (sibling debug socket cleanup)
 
 use crate::accounts::discovery::{
     ActiveAccountState, delete_antigravity_session_mappings, discover_jcode_oauth_accounts,
@@ -80,6 +80,7 @@ use crate::commands::experiments::{
     disable_experiments_completely, format_patch_state, spawn_detached_t3_restart,
 };
 use crate::commands::setup::clear_model_caches;
+use crate::core::compat::CompatProfile;
 use crate::core::config::{
     AcpConfigPatch, EffectiveExperiments, normalize_provider_id_list, parse_experiment_args,
     read_acp_config, resolve_effective_experiments, update_acp_config,
@@ -94,7 +95,8 @@ use crate::core::providers::{
     resolve_usage_target_provider,
 };
 use crate::core::t3_patch::{
-    T3PatchState, apply_t3_patch, inspect_t3_patch, read_live_patched_caps_from_env,
+    T3PatchState, apply_t3_patch, find_t3_resources_dir, inspect_t3_patch,
+    read_live_patched_caps_from_env,
 };
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
@@ -608,6 +610,8 @@ struct ProxyState {
     held_experiment_prompt: Option<(Value, String, Value)>,
     /// Last time `<jcode_dir>/t3-quota.json` was refreshed for T3's sidebar `/usage` panel.
     last_quota_refresh: Option<std::time::Instant>,
+    /// Detected T3 Code & J-Code versions and version-gated compatibility profile.
+    compat: CompatProfile,
     /// Unbounded channel sender feeding serialized JSON-RPC lines to the stdout writer task.
     out_tx: tokio::sync::mpsc::UnboundedSender<String>,
 }
@@ -1450,6 +1454,9 @@ impl ProxyState {
         }
 
         if provider_lower != "claude" && provider_lower != "openai" {
+            return None;
+        }
+        if !self.compat.jcode_supports_oauth_account_pools() {
             return None;
         }
         let list = discover_jcode_oauth_accounts(&provider_lower, &self.paths.jcode_dir);
@@ -2677,6 +2684,7 @@ impl ProxyState {
         };
 
         if method == "initialize" {
+            self.compat.update_t3_from_client_info(params);
             self.client_supports_form_elicitation =
                 client_supports_form_elicitation(&Value::Object(params.clone()));
             self.sync_t3_mcp_bridge_state();
@@ -3086,6 +3094,9 @@ impl ProxyState {
             if let Some(info) = res_obj.get("agentInfo").and_then(|v| v.as_object()) {
                 let mut next_info = info.clone();
                 let ver = info.get("version").and_then(|v| v.as_str());
+                if let Some(v) = ver {
+                    self.compat.update_jcode_from_agent_info(v);
+                }
                 next_info.insert(
                     "version".to_string(),
                     Value::String(Self::format_combined_agent_version(ver)),
@@ -3874,7 +3885,7 @@ impl ProxyState {
                     .join("\n")
             })
             .unwrap_or_default();
-        // Ref: refs/jcode/src/cli/acp.rs (leading-space escape: `" /cmd"` sends literal prompt text)
+        // Ref: refs/jcode/master/src/cli/acp.rs (leading-space escape: `" /cmd"` sends literal prompt text)
         if raw_text.starts_with(char::is_whitespace) && raw_text.trim_start().starts_with('/') {
             return None;
         }
@@ -4449,7 +4460,12 @@ impl ProxyState {
             };
             let res = self.run_jcode_cli_sync(cli_args).unwrap_or_else(|e| e);
             output = if is_version {
-                format!("t3code-jcode-acp v{}\n{res}", package_version())
+                format!(
+                    "t3code-jcode-acp v{}\n{res}\nT3 Code: {}\nJ-Code compat: {}",
+                    package_version(),
+                    self.compat.format_t3_label(),
+                    self.compat.format_jcode_label()
+                )
             } else {
                 res
             };
@@ -5041,6 +5057,9 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
             None => (None, None, None),
         };
 
+    let detected_resources_dir = find_t3_resources_dir(experiments.t3_resources_dir.as_deref());
+    let compat = CompatProfile::detect(detected_resources_dir.as_deref(), &paths.t3_dir);
+
     let mut state = ProxyState {
         paths,
         jcode_cli_env,
@@ -5092,6 +5111,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         experiment_elicit_id: None,
         held_experiment_prompt: None,
         last_quota_refresh: None,
+        compat,
         out_tx,
     };
 

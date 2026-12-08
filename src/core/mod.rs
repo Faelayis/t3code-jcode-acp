@@ -12,6 +12,8 @@
 
 /// Pure-Rust Electron ASAR archive reader and streaming rewriter.
 pub mod asar;
+/// Upstream T3 Code & J-Code version detection and version-gated compatibility profiles.
+pub mod compat;
 /// Persistent ACP proxy configuration, account-source modes, and catalog cache fingerprinting.
 pub mod config;
 /// Three-layer model display-name resolution, `models.dev` cache refresh, and token casing.

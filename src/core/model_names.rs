@@ -260,8 +260,8 @@ fn index_slug_name(map: &mut HashMap<String, String>, raw_slug: &str, clean_name
     }
 }
 
-// Ref: refs/t3code/apps/server/src/provider/ModelManifest.ts (ModelManifestEntrySchema, ModelManifestEnvelopeSchema)
-// Ref: refs/t3code/apps/server/src/provider/providerStatusCache.ts (caches/<instanceId>.json)
+// Ref: refs/t3code/main/apps/server/src/provider/ModelManifest.ts (ModelManifestEntrySchema, ModelManifestEnvelopeSchema)
+// Ref: refs/t3code/main/apps/server/src/provider/providerStatusCache.ts (caches/<instanceId>.json)
 /// Lenient raw model entry deserialized from T3 provider caches, `model-manifest.json`, and J-Code caches.
 #[derive(Deserialize)]
 struct ModelEntryRaw {

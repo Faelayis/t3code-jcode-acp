@@ -5,13 +5,13 @@
 //!   because T3's `effect-acp` schema drops notifications missing required fields.
 //! - Parses leading JSON payloads after `\nPlan:\n` even when followed by `Goals:` or `Plan change:` sections.
 
-// Ref: refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts (PlanEntry requires priority)
-// Ref: refs/t3code/packages/effect-acp/src/_generated/schema.gen.ts (PlanUpdateContent, PlanEntry)
-// Ref: refs/t3code/packages/provider-acp/src/server/runtimeModel.ts (plan_update/plan_removed)
-// Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (plans keyed by nativePlanId)
-// Ref: refs/jcode/src/cli/acp.rs (tool_title("todo") == "Updating plan")
-// Ref: refs/jcode/crates/jcode-app-core/src/tool/todo.rs (TodoTool output with Plan:/Goals:/Plan change:)
-// Ref: refs/jcode/crates/jcode-protocol/src/wire/events.rs (SwarmStatus, SwarmPlan, Todos)
+// Ref: refs/t3code/main/packages/effect-acp/src/_generated/schema-v1.gen.ts (PlanEntry requires priority)
+// Ref: refs/t3code/main/packages/effect-acp/src/_generated/schema.gen.ts (PlanUpdateContent, PlanEntry)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/runtimeModel.ts (plan_update/plan_removed)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/adapter.ts (plans keyed by nativePlanId)
+// Ref: refs/jcode/master/src/cli/acp.rs (tool_title("todo") == "Updating plan")
+// Ref: refs/jcode/master/crates/jcode-app-core/src/tool/todo.rs (TodoTool output with Plan:/Goals:/Plan change:)
+// Ref: refs/jcode/master/crates/jcode-protocol/src/wire/events.rs (SwarmStatus, SwarmPlan, Todos)
 
 use crate::acp::types::{PlanEntry, PlanItemStatus};
 use serde_json::{Value, json};
@@ -64,7 +64,7 @@ pub fn extract_plan_title(update: &serde_json::Map<String, Value>) -> Option<Str
     None
 }
 
-// Ref: refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts (PlanEntryPriority: high | medium | low)
+// Ref: refs/t3code/main/packages/effect-acp/src/_generated/schema-v1.gen.ts (PlanEntryPriority: high | medium | low)
 /// Normalizes an arbitrary priority label onto T3 Code's required `"high"`, `"medium"`, or `"low"` set.
 ///
 /// Maps `"p0"`/`"p1"`/`"urgent"` to `"high"`, `"p3"`/`"low"` to `"low"`, and defaults everything

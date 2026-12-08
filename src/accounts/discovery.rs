@@ -10,18 +10,18 @@
 //! - Active account resolution checks env overrides, per-thread state files, global
 //!   `~/.jcode/ag-active.json`, and OAuth email matching in descending order.
 
-// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (resolveAntigravityInstanceDirectories)
-// Ref: refs/t3code/apps/server/src/provider/providerStatusCache.ts (caches/<instanceId>.json)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
-// Ref: refs/t3code/packages/contracts/src/providerUsageLimits.ts (ServerProviderUsageLimits, ServerProviderUsageWindow)
-// Ref: refs/jcode/crates/jcode-base/src/auth/antigravity.rs (AntigravityTokens)
-// Ref: refs/jcode/crates/jcode-base/src/auth/claude.rs (JcodeAuthFile, AnthropicAccount, LegacyAnthropicAuth)
-// Ref: refs/jcode/crates/jcode-base/src/auth/codex.rs (JcodeOpenAiAuthFile, OpenAiAccount, extract_email)
-// Ref: refs/jcode/crates/jcode-base/src/auth/account_store.rs (canonical_account_label)
-// Ref: refs/jcode/crates/jcode-base/src/config/env_overrides.rs (JCODE_CROSS_PROVIDER_FAILOVER, JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER)
-// Ref: refs/jcode/crates/jcode-base/src/auth/account_pool.rs (account-pool.json, excluded)
-// Ref: refs/jcode/crates/jcode-config-types/src/update_policy.rs (CrossProviderFailoverMode)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityAuthSupport.ts (resolveAntigravityInstanceDirectories)
+// Ref: refs/t3code/main/apps/server/src/provider/providerStatusCache.ts (caches/<instanceId>.json)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
+// Ref: refs/t3code/main/packages/contracts/src/providerUsageLimits.ts (ServerProviderUsageLimits, ServerProviderUsageWindow)
+// Ref: refs/jcode/master/crates/jcode-base/src/auth/antigravity.rs (AntigravityTokens)
+// Ref: refs/jcode/master/crates/jcode-base/src/auth/claude.rs (JcodeAuthFile, AnthropicAccount, LegacyAnthropicAuth)
+// Ref: refs/jcode/master/crates/jcode-base/src/auth/codex.rs (JcodeOpenAiAuthFile, OpenAiAccount, extract_email)
+// Ref: refs/jcode/master/crates/jcode-base/src/auth/account_store.rs (canonical_account_label)
+// Ref: refs/jcode/master/crates/jcode-base/src/config/env_overrides.rs (JCODE_CROSS_PROVIDER_FAILOVER, JCODE_SAME_PROVIDER_ACCOUNT_FAILOVER)
+// Ref: refs/jcode/master/crates/jcode-base/src/auth/account_pool.rs (account-pool.json, excluded)
+// Ref: refs/jcode/master/crates/jcode-config-types/src/update_policy.rs (CrossProviderFailoverMode)
 
 use crate::core::paths::{
     AppPaths, atomic_write_json_pretty, env_with_fallback, sha256_hex, unix_millis_now,
@@ -209,7 +209,7 @@ pub struct T3AntigravityCacheMeta {
     pub usage_limits: Option<AntigravityUsageLimits>,
 }
 
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (learnedModelOptionsCachePath)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/learnedModelOptions.ts (learnedModelOptionsCachePath)
 /// Computes T3 Code's learned model-options cache file path for `instance_id`.
 ///
 /// Matches T3 Code's `learnedModelOptionsCachePath` by hashing the JSON-serialized
@@ -224,7 +224,7 @@ pub fn get_t3_acp_model_options_cache_path(t3_dir: &Path, instance_id: &str) -> 
         .join(format!("acp-model-options-{hash}.json"))
 }
 
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (authCachePath)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/authenticationState.ts (authCachePath)
 /// Computes T3 Code's ACP authentication cache file path for `instance_id`.
 ///
 /// Mirrors `authCachePath` by hashing the JSON-serialized `instance_id` under
@@ -326,7 +326,7 @@ struct T3AgCacheFile {
 pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3AntigravityCacheMeta> {
     let mut by_hash: HashMap<String, T3AntigravityCacheMeta> = HashMap::new();
 
-    // Ref: refs/t3code/packages/contracts/src/providerInstance.ts + ProviderInstanceRegistryHydration.ts
+    // Ref: refs/t3code/main/packages/contracts/src/providerInstance.ts + ProviderInstanceRegistryHydration.ts
     // Built-in default "antigravity" instance exists even before settings.json or caches/antigravity.json is written.
     by_hash.insert(
         sha256_hex(b"antigravity"),
@@ -985,7 +985,7 @@ pub fn antigravity_profile_has_conversation(profile_dir: &Path, agy_session_id: 
             .exists()
 }
 
-// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs (SessionMapping)
+// Ref: refs/jcode/master/crates/jcode-provider-antigravity-runtime/src/transport.rs (SessionMapping)
 /// Finds all J-Code `antigravity-acp-sessions/*.json` mapping files bound to `app_session_id`.
 ///
 /// Returns `(mapping_file_path, agy_session_id)` pairs where `scope.appSessionId == app_session_id`.

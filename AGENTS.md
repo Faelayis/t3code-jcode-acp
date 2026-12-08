@@ -13,7 +13,7 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 
 | Module | Responsibility |
 | --- | --- |
-| `src/core/` | Host paths & PATH probing (`paths.rs`), config & fingerprint (`config.rs`), provider registry (`providers.rs`), 3-layer `models.dev` model naming (`model_names.rs`), pure-Rust ASAR engine (`asar.rs`), opt-in `server.asar` patcher (`t3_patch.rs`), quota cache (`quota.rs`) |
+| `src/core/` | Host paths & PATH probing (`paths.rs`), upstream version detection & compatibility profiles (`compat/{mod,t3code,jcode}.rs`), config & fingerprint (`config.rs`), provider registry (`providers.rs`), 3-layer `models.dev` model naming (`model_names.rs`), pure-Rust ASAR engine (`asar.rs`), opt-in `server.asar` patcher (`t3_patch.rs`), quota cache (`quota.rs`) |
 | `src/accounts/` | T3 & native Antigravity profile discovery (`discovery.rs`), manual-only account switcher & parallel `agy usage --json` probe (`switch_ag.rs`) |
 | `src/bridge/` | T3/extra MCP state parsing (`mcp_state.rs`), async Streamable HTTP/SSE + stdio MCP multiplexer (`mcp_bridge.rs`), elicitation forwarding (`elicitation.rs`), multi-call `agy-shim` (`agy_shim.rs`) |
 | `src/acp/` | Unified catalog & effort variant grouping (`catalog.rs`), sorting/error classifiers (`labels.rs`), `$skill` discovery & rewrite (`skills.rs`), `plan_update` (`plan.rs`), inline/turn tokens + compaction (`tokens.rs`), isolated ACP proxy (`proxy.rs`) |
@@ -29,15 +29,19 @@ Guidance for AI coding agents and contributors working in this Rust repository.
    - **Manual-only Antigravity switching (ToS-safe)**: Never re-introduce automatic quota polling, pre-flight account switching, or 429 switch-and-retry loops. `switch-ag best` must return exit code `1`.
    - **Keep `agy-shim` active in `jcode` account mode**: Skip `--gemini-dir`/`--app-data-dir`, but ALWAYS continue injecting `t3-code` and extra MCP servers in `session/new` / `session/load` / `session/resume` / `session/fork`; in T3 profile mode set `GEMINI_HOME`, scrub `REMOVED_ANTIGRAVITY_ENV_KEYS`, and pass `--login` without `--dangerously-skip-permissions`.
    - **Keep host identifiers intact**: Keep `providerInstances.jcode`, `servers["t3-code"]`, `JCODE_ANTIGRAVITY_CLI`, `~/.jcode/*`, `T3CODE_HOME` (with `T3_HOME` fallback), T3 MCP Gateway `/mcp/up/<name>` routing (`ExtraMcpServer::Http` without clobbering `t3_endpoint`), and fall back to legacy `JCODE_*` env vars when reading new `T3CODE_JCODE_*` env vars.
+   - **Version-gated upstream compatibility**: Keep minimum/tested upstream bounds in `Cargo.toml` `[package.metadata.compatibility]` synced with `src/core/compat/mod.rs` (`T3CODE_MIN_VERSION`/`T3CODE_TESTED_VERSION`, `JCODE_MIN_VERSION`/`JCODE_TESTED_VERSION`). Gate every version-specific T3 Code or J-Code behavior through `CompatProfile` (`src/core/compat/{t3code,jcode}.rs`), never hardcode `main`/`master`-only assumptions that break supported release tags (`t3code >= 0.1.14`, `jcode >= 1.4.0`), and fall back safely when the host version is `Unknown` (note: T3 Code sends placeholder `clientInfo.version = "0.0.0"`, so T3 version detection reads `T3CODE_JCODE_T3_VERSION`, `service-state.json`, or `server.asar`).
    - **Isolated per-thread daemons**: Keep temp sockets, bridge state, and account state scoped per instance (`T3CODE_JCODE_SHARED_DAEMON=1` opt-out), launch private daemons with `--temporary-server --owner-pid` (`JCODE_TEMP_SERVER=1`, `JCODE_SERVER_OWNER_PID`), and clean up process trees, sockets, and sibling debug/lock/metadata files on exit/EOF/signal.
 4. **Concise Docs & Command Copy**: Never label slash commands, UI descriptions, or docs with `zero-token` / `(0 tokens)` / `0-token`. Keep `README.md`, `docs/`, and command descriptions concise—omit redundant lists, filler, and marketing copy.
 
 ## Reference Submodules
 
-- `refs/t3code` (`pingdotgg/t3code`) and `refs/jcode` (`1jehuang/jcode`) are read-only upstream reference submodules configured with `update = none` in `.gitmodules` so CI (`actions/checkout` `submodules: recursive`) and routine clones skip them (0 bytes).
-- To populate them locally on a dev machine: `git submodule update --init --checkout --depth=1` (see [refs/README.md](refs/README.md) for update and deinit commands).
+- Read-only upstream reference submodules live under versioned paths in `refs/` with `update = none` in `.gitmodules` so CI (`actions/checkout` `submodules: recursive`) and routine clones skip them (0 bytes):
+  - **T3 Code** (`pingdotgg/t3code`): `refs/t3code/v0.1.14` (min), `refs/t3code/v0.1.15` (latest tag), `refs/t3code/main` (head).
+  - **J-Code** (`1jehuang/jcode`): `refs/jcode/v1.4.0` (min), `refs/jcode/v1.5.0` (latest tag), `refs/jcode/master` (head).
+- To populate them locally on a dev machine: `git submodule update --init --checkout --depth=1` (see [refs/README.md](refs/README.md) for selective init, update, and deinit commands).
 - Never edit files inside `refs/` or add compile/CI dependencies on them.
-- Source compatibility contracts carry inline `// Ref: refs/...` comments validated by `tests/refs_compatibility.rs` (unconditional behavioral assertions on PRs without `refs/`; strict drift and path verification when `T3CODE_JCODE_REQUIRE_REFS=1`).
+- Source compatibility contracts carry inline `// Ref: refs/t3code/<ref>/...` or `// Ref: refs/jcode/<ref>/...` comments validated by `tests/refs_compatibility.rs` (unconditional behavioral assertions + `Cargo.toml` compatibility sync on PRs without `refs/`; strict multi-version drift and path verification when `T3CODE_JCODE_REQUIRE_REFS=1`).
+- Whenever bumping pinned tag submodules, also update `Cargo.toml` `[package.metadata.compatibility]` and `src/core/compat/mod.rs` so `CHANGELOG.md` and GitHub Release notes stay accurate.
 
 ## Verification
 

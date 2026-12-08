@@ -14,10 +14,10 @@
 //!    them with `-32601`, normalizes `title`/`description` for T3's generic form parser, and
 //!    relays the user's answer back to `agy acp`.
 
-// Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (handleElicitation, cognition.ai/allowOther)
-// Ref: refs/t3code/packages/provider-acp/src/server/elicitationForm.ts (parseElicitationForm)
-// Ref: refs/t3code/apps/server/src/provider/acp/AntigravityProtocol.ts (extractAntigravityElicitationForm)
-// Ref: refs/jcode/crates/jcode-provider-antigravity-runtime/src/transport.rs (clientCapabilities, session/request_permission)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/adapter.ts (handleElicitation, cognition.ai/allowOther)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/elicitationForm.ts (parseElicitationForm)
+// Ref: refs/t3code/main/apps/server/src/provider/acp/AntigravityProtocol.ts (extractAntigravityElicitationForm)
+// Ref: refs/jcode/master/crates/jcode-provider-antigravity-runtime/src/transport.rs (clientCapabilities, session/request_permission)
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

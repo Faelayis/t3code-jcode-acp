@@ -6,13 +6,13 @@
 //!   and `~/.jcode/mcp.json` (`servers["t3-code"]` with `timeout_secs: 600`), aborting cleanly on corrupt JSON.
 //! - Install/refresh the `~/.jcode/bin/agy-shim` multi-call copy and prime caches.
 
-// Ref: refs/t3code/apps/server/src/serverSettings.ts (fromLenientJson, projectSettingsOverrides)
-// Ref: refs/t3code/packages/contracts/src/providerInstance.ts (ProviderInstanceConfig)
-// Ref: refs/t3code/packages/provider-acp-registry/src/settings.ts (AcpRegistrySettings source="local")
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/AcpRegistrySupport.ts (validateLocalExecutable .cmd/.bat rejection)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
-// Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (DEFAULT_MCP_REQUEST_TIMEOUT = 30s -> timeout_secs: 600)
+// Ref: refs/t3code/main/apps/server/src/serverSettings.ts (fromLenientJson, projectSettingsOverrides)
+// Ref: refs/t3code/main/packages/contracts/src/providerInstance.ts (ProviderInstanceConfig)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/settings.ts (AcpRegistrySettings source="local")
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/AcpRegistrySupport.ts (validateLocalExecutable .cmd/.bat rejection)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/learnedModelOptions.ts (acp-model-options-<hash>.json)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
+// Ref: refs/jcode/master/crates/jcode-base/src/mcp/client.rs (DEFAULT_MCP_REQUEST_TIMEOUT = 30s -> timeout_secs: 600)
 
 use crate::accounts::discovery::{get_t3_acp_auth_cache_path, get_t3_acp_model_options_cache_path};
 use crate::commands::experiments::prompt_restart_t3;
@@ -61,7 +61,7 @@ pub fn clear_model_caches(paths: &AppPaths) -> Vec<PathBuf> {
     cleared
 }
 
-// Ref: refs/t3code/apps/server/src/serverSettings.ts (fromLenientJson)
+// Ref: refs/t3code/main/apps/server/src/serverSettings.ts (fromLenientJson)
 /// Parses strict JSON or JSONC (line/block comments and trailing commas) into a `serde_json::Value`.
 ///
 /// Strips any leading UTF-8 BOM (`\u{feff}`), attempts strict parsing first as a fast path, and

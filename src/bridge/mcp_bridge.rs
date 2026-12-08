@@ -15,10 +15,10 @@
 //!   Parse error) locally, honors `MCP_BRIDGE_META_TIMEOUT_MS` / `MCP_BRIDGE_CALL_TIMEOUT_MS` timeouts,
 //!   and tears down the primary T3 HTTP session with `DELETE` on stdin EOF, `Ctrl+C`, or endpoint change.
 
-// Ref: refs/t3code/apps/server/src/mcp/AcpMcpStdioBridge.ts (protocolVersion 2025-06-18, -32700 parse error, HTTP DELETE)
-// Ref: refs/t3code/apps/server/src/mcp/McpHttpServer.ts (mcp-session-id, mcp-protocol-version, allowSessionTermination)
-// Ref: refs/t3code/packages/shared/src/mcpResponsePayloads.ts (SSE delimiter regex, HTTP 202/204 handling)
-// Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (McpClient::shutdown notification, numeric id preservation)
+// Ref: refs/t3code/main/apps/server/src/mcp/AcpMcpStdioBridge.ts (protocolVersion 2025-06-18, -32700 parse error, HTTP DELETE)
+// Ref: refs/t3code/main/apps/server/src/mcp/McpHttpServer.ts (mcp-session-id, mcp-protocol-version, allowSessionTermination)
+// Ref: refs/t3code/main/packages/shared/src/mcpResponsePayloads.ts (SSE delimiter regex, HTTP 202/204 handling)
+// Ref: refs/jcode/master/crates/jcode-base/src/mcp/client.rs (McpClient::shutdown notification, numeric id preservation)
 
 use crate::bridge::elicitation::{
     ASK_QUESTION_TOOL_NAME, ask_question_tool_definition, build_ask_question_elicitation_params,
@@ -61,7 +61,7 @@ struct SseEvent {
     data: String,
 }
 
-// Ref: refs/t3code/packages/shared/src/mcpResponsePayloads.ts (SSE_EVENT_SEPARATOR: \r\n\r\n | \n\n | \r\r)
+// Ref: refs/t3code/main/packages/shared/src/mcpResponsePayloads.ts (SSE_EVENT_SEPARATOR: \r\n\r\n | \n\n | \r\r)
 /// Scans `buf` for the earliest SSE frame boundary, returning `(byte_index, separator_len)`.
 ///
 /// Recognizes `\r\n\r\n` (4 bytes), `\r\n\r` (3 bytes for mixed CRLF + bare CR blank line),
@@ -554,7 +554,7 @@ impl BridgeRuntime {
         guard.sse_task = Some((key, handle));
     }
 
-    // Ref: refs/t3code/apps/server/src/mcp/AcpMcpStdioBridge.ts (terminate HTTP DELETE)
+    // Ref: refs/t3code/main/apps/server/src/mcp/AcpMcpStdioBridge.ts (terminate HTTP DELETE)
     /// Terminates the active primary T3 Code Streamable HTTP session cleanly via HTTP `DELETE`.
     ///
     /// Aborts any running `GET` SSE listener, clears cached session credentials under `primary`,
@@ -1074,7 +1074,7 @@ impl BridgeRuntime {
             return;
         }
 
-        // Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (McpClient::shutdown sends `shutdown` notification)
+        // Ref: refs/jcode/master/crates/jcode-base/src/mcp/client.rs (McpClient::shutdown sends `shutdown` notification)
         // Handle `notifications/initialized`, `ping`, and `shutdown` locally without HTTP forwarding;
         // notifications without an id stay silent while requests with a non-null id receive `{}`.
         if method == "notifications/initialized" || method == "ping" || method == "shutdown" {

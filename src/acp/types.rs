@@ -1,10 +1,10 @@
 //! Shared ACP protocol bounds (`T3_ACP_MAX_*`), JSON-RPC error codes, and model/plan/token structs.
 
-// Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (MAX_MODELS, MAX_ID_LENGTH, MAX_NAME_LENGTH, MAX_DESCRIPTION_LENGTH)
-// Ref: refs/t3code/packages/provider-acp/src/server/sessionConfig.ts (MAX_OPTION_DESCRIPTORS, MAX_OPTION_CHOICES, MAX_OPTION_ID_LENGTH)
-// Ref: refs/t3code/packages/effect-acp/src/_generated/schema-v1.gen.ts (PlanEntry requires priority)
-// Ref: refs/jcode/src/cli/acp.rs (JSONRPC_* error codes)
-// Ref: refs/jcode/src/cli/commands.rs (ModelListRouteReport)
+// Ref: refs/t3code/main/packages/provider-acp-registry/src/server/probe.ts (MAX_MODELS, MAX_ID_LENGTH, MAX_NAME_LENGTH, MAX_DESCRIPTION_LENGTH)
+// Ref: refs/t3code/main/packages/provider-acp/src/server/sessionConfig.ts (MAX_OPTION_DESCRIPTORS, MAX_OPTION_CHOICES, MAX_OPTION_ID_LENGTH)
+// Ref: refs/t3code/main/packages/effect-acp/src/_generated/schema-v1.gen.ts (PlanEntry requires priority)
+// Ref: refs/jcode/master/src/cli/acp.rs (JSONRPC_* error codes)
+// Ref: refs/jcode/master/src/cli/commands.rs (ModelListRouteReport)
 
 use crate::core::providers::JcodeProviderInfo;
 use serde::{Deserialize, Serialize};

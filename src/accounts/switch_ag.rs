@@ -9,10 +9,10 @@
 //! - Live quota checks isolate `agy usage --json` in a temporary `usage-home` with scrubbed env vars,
 //!   and sort returned windows `Gemini` before `Claude/GPT`, `5h` before `weekly`.
 
-// Ref: refs/t3code/apps/server/src/provider/antigravityUsageLimits.ts (antigravityUsageOutputToLimits, makeAntigravityUsageProbe)
-// Ref: refs/t3code/packages/shared/src/usageLimits.ts (sortUsageWindows)
-// Ref: refs/t3code/apps/server/src/provider/antigravityAuthSupport.ts (antigravityUsageEnvironment)
-// Ref: refs/jcode/crates/jcode-base/src/auth/antigravity.rs (AntigravityTokens)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityUsageLimits.ts (antigravityUsageOutputToLimits, makeAntigravityUsageProbe)
+// Ref: refs/t3code/main/packages/shared/src/usageLimits.ts (sortUsageWindows)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityAuthSupport.ts (antigravityUsageEnvironment)
+// Ref: refs/jcode/master/crates/jcode-base/src/auth/antigravity.rs (AntigravityTokens)
 
 use crate::accounts::discovery::{
     AccountMode, ActiveAccountState, AntigravityAccountOption, AntigravityUsageLimits,
@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-// Ref: refs/t3code/apps/server/src/provider/antigravityUsageLimits.ts (30 seconds timeout)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityUsageLimits.ts (30 seconds timeout)
 /// Maximum duration (in seconds) allowed for a single `agy usage --json` subprocess probe.
 const ANTIGRAVITY_USAGE_TIMEOUT_SECS: u64 = 30;
 
@@ -152,7 +152,7 @@ fn make_bar(left_percent: f64, width: usize) -> String {
     format!("{}{}", "■".repeat(filled), "□".repeat(width - filled))
 }
 
-// Ref: refs/t3code/packages/shared/src/usageLimits.ts (antigravityWindowGroup, sortUsageWindows)
+// Ref: refs/t3code/main/packages/shared/src/usageLimits.ts (antigravityWindowGroup, sortUsageWindows)
 /// Computes a deterministic 4-tuple sort key `(group_rank, group_key, kind_rank, id)` for `w`.
 ///
 /// Assigns `group_rank` `0` to Gemini windows, `1` to third-party (`3p`, Claude, GPT) windows,
@@ -327,7 +327,7 @@ fn map_agy_window_spec(window: Option<&str>) -> (&'static str, Option<(&'static 
     }
 }
 
-// Ref: refs/t3code/apps/server/src/provider/antigravityUsageLimits.ts (antigravityUsageOutputToLimits)
+// Ref: refs/t3code/main/apps/server/src/provider/antigravityUsageLimits.ts (antigravityUsageOutputToLimits)
 /// Parses `agy usage --json` output into normalized quota windows with duration metadata.
 ///
 /// Validates `status == "SUCCESS"` and `command.name == "usage"` (when provided), converts

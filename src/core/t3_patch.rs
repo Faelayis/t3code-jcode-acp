@@ -14,6 +14,9 @@
 //!   to matching `acpRegistry` provider snapshots for T3's sidebar `/usage` panel.
 
 use crate::core::asar::AsarArchive;
+use crate::core::compat::{
+    CompatProfile, T3CODE_MIN_VERSION, T3PatchStrategy, read_t3_version_from_asar,
+};
 use crate::core::config::{EffectiveExperiments, read_acp_config};
 use crate::core::paths::{AppPaths, expand_home_path, non_empty_env};
 use crate::core::sea::{SeaArchive, SeaAssetSpan, fit_exact_byte_len};
@@ -1112,6 +1115,18 @@ pub fn apply_t3_patch(
     let Some(asar_path) = inspection.asar_path.clone() else {
         return Err("T3 Code server.asar was not found".to_string());
     };
+    if let Some((t3_ver, raw_ver)) = read_t3_version_from_asar(&asar_path) {
+        let compat = CompatProfile {
+            t3_version: Some(t3_ver),
+            t3_version_raw: Some(raw_ver),
+            ..CompatProfile::default()
+        };
+        if compat.t3_patch_strategy() == T3PatchStrategy::Unsupported {
+            return Err(format!(
+                "T3 Code v{t3_ver} is below minimum supported version {T3CODE_MIN_VERSION}; refusing to patch server.asar"
+            ));
+        }
+    }
     let bak_path = inspection
         .backup_path
         .clone()
