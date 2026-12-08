@@ -265,6 +265,9 @@ pub async fn run_experiments(args: &[String]) -> i32 {
                             format_patch_state(&report.state)
                         );
                     }
+                    for warning in &report.warnings {
+                        eprintln!("warning: {warning}");
+                    }
                     0
                 }
                 Err(err) => {

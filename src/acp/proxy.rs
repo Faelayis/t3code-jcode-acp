@@ -533,6 +533,9 @@ struct ProxyState {
     session_cwd_by_session_id: HashMap<String, String>,
     /// Pending `session/new` / `load` / `resume` / `fork` request IDs mapped to their `cwd` until `sessionId` returns.
     pending_session_new_cwd_by_req_id: HashMap<String, String>,
+    /// Pending `session/load` / `session/resume` request IDs mapped to their known `sessionId`
+    /// (since ACP `session/load` replies omit `sessionId` in `result`).
+    pending_session_setup_sid_by_req_id: HashMap<String, String>,
     /// Request IDs for `session/load` / `session/resume` / `session/fork` so the proxy auto-syncs
     /// `available_commands_update` after reply (since `jcode acp` may not emit one on load/resume).
     pending_commands_sync_req_ids: HashSet<String>,
@@ -2496,7 +2499,24 @@ impl ProxyState {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
             {
+                self.active_session_id = sid.to_string();
                 self.restore_and_reconcile_antigravity_session(sid);
+                if let Some(cwd) = params
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        (!self.current_session_cwd.is_empty())
+                            .then_some(self.current_session_cwd.as_str())
+                    })
+                {
+                    self.session_cwd_by_session_id
+                        .insert(sid.to_string(), cwd.to_string());
+                }
+                if let Some(id_key) = msg.get("id").and_then(json_id_key) {
+                    self.pending_session_setup_sid_by_req_id
+                        .insert(id_key, sid.to_string());
+                }
             }
             // Remember the requested `cwd` by request ID until J-Code assigns `sessionId` in the reply,
             // and flag `load`/`resume`/`fork` replies for automatic `available_commands_update` sync.
@@ -2818,21 +2838,26 @@ impl ProxyState {
 
         // Rewrite `result` payloads (`initialize`, `session/new|load|resume|fork`, `session/set_*`).
         if let Some(res_obj) = msg.get("result").and_then(|v| v.as_object()).cloned() {
-            if let Some(sid) = res_obj
+            let id_key = msg.get("id").and_then(json_id_key);
+            let setup_sid = res_obj
                 .get("sessionId")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-            {
+                .map(str::to_string)
+                .or_else(|| {
+                    id_key
+                        .as_ref()
+                        .and_then(|k| self.pending_session_setup_sid_by_req_id.remove(k))
+                });
+            if let Some(sid) = setup_sid.as_deref() {
                 self.active_session_id = sid.to_string();
                 let mut should_sync_commands = false;
-                if let Some(id_key) = msg.get("id").and_then(json_id_key) {
-                    if let Some(pending_cwd) =
-                        self.pending_session_new_cwd_by_req_id.remove(&id_key)
-                    {
+                if let Some(ref key) = id_key {
+                    if let Some(pending_cwd) = self.pending_session_new_cwd_by_req_id.remove(key) {
                         self.session_cwd_by_session_id
                             .insert(sid.to_string(), pending_cwd);
                     }
-                    should_sync_commands = self.pending_commands_sync_req_ids.remove(&id_key);
+                    should_sync_commands = self.pending_commands_sync_req_ids.remove(key);
                 }
                 self.persist_session_antigravity_account(sid);
                 if should_sync_commands {
@@ -4799,6 +4824,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         current_session_cwd: String::new(),
         session_cwd_by_session_id: HashMap::new(),
         pending_session_new_cwd_by_req_id: HashMap::new(),
+        pending_session_setup_sid_by_req_id: HashMap::new(),
         pending_commands_sync_req_ids: HashSet::new(),
         session_ag_account,
         in_flight_prompts: HashMap::new(),

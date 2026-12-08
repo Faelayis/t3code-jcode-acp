@@ -14,7 +14,7 @@
 //!   to matching `acpRegistry` provider snapshots for T3's sidebar `/usage` panel.
 
 use crate::core::asar::AsarArchive;
-use crate::core::config::EffectiveExperiments;
+use crate::core::config::{EffectiveExperiments, read_acp_config};
 use crate::core::paths::{AppPaths, expand_home_path, non_empty_env};
 use regex::{Captures, Regex};
 use std::collections::HashMap;
@@ -27,22 +27,30 @@ use std::path::{Path, PathBuf};
 pub struct QuotaPatchContext {
     /// Absolute path of the `<jcode_dir>/t3-quota.json` snapshot the proxy refreshes.
     pub cache_path: PathBuf,
-    /// T3 `providerInstances` ids that launch `t3code-jcode-acp` (empty = any `acpRegistry`).
+    /// T3 `providerInstances` ids that launch `t3code-jcode-acp` with experiments enabled.
     pub instance_ids: Vec<String>,
+    /// Whether global `acp-config.json` enables experiments (fallback when no explicit instance matched).
+    pub global_enabled: bool,
 }
 
 impl QuotaPatchContext {
     /// Builds the patch context from resolved host paths and T3 `userdata/settings.json`.
     pub fn from_paths(paths: &AppPaths) -> Self {
+        let cfg = read_acp_config(&paths.jcode_dir);
+        let global_enabled = cfg.experiments.enabled && cfg.experiments.quota;
         Self {
             cache_path: crate::core::quota::quota_cache_path(&paths.jcode_dir),
-            instance_ids: read_quota_instance_ids(&paths.t3_dir),
+            instance_ids: read_quota_instance_ids(&paths.t3_dir, global_enabled),
+            global_enabled,
         }
     }
 }
 
-/// Reads T3 Code `providerInstances` ids whose `config.commandPath` points at this binary.
-fn read_quota_instance_ids(t3_dir: &Path) -> Vec<String> {
+/// Reads T3 Code `providerInstances` ids that launch this binary with experiments enabled.
+///
+/// Non-experiment instances (no `--experiment` in `commandArgs` when global experiments are off,
+/// or explicitly passing `--no-experiment`) are excluded so they stay untouched by the patch.
+fn read_quota_instance_ids(t3_dir: &Path, global_quota_enabled: bool) -> Vec<String> {
     let settings_path = t3_dir.join("userdata").join("settings.json");
     let Ok(raw) = fs::read_to_string(&settings_path) else {
         return Vec::new();
@@ -71,18 +79,26 @@ fn read_quota_instance_ids(t3_dir: &Path) -> Vec<String> {
             .unwrap_or_default();
         let launches_this_binary =
             command_stem == "t3code-jcode-acp" || command_stem == "jcode-t3-acp";
-        let passes_experiment_flag = config
-            .get("commandArgs")
-            .and_then(|v| v.as_array())
-            .is_some_and(|args| {
-                args.iter().any(|a| {
-                    a.as_str().is_some_and(|s| {
-                        let t = s.trim();
-                        t == "--experiment" || t.starts_with("--experiment=")
-                    })
+        if !launches_this_binary {
+            continue;
+        }
+        let args = config.get("commandArgs").and_then(|v| v.as_array());
+        let passes_no_experiment = args.is_some_and(|list| {
+            list.iter()
+                .any(|a| a.as_str().is_some_and(|s| s.trim() == "--no-experiment"))
+        });
+        if passes_no_experiment {
+            continue;
+        }
+        let passes_experiment_flag = args.is_some_and(|list| {
+            list.iter().any(|a| {
+                a.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t == "--experiment" || t.starts_with("--experiment=")
                 })
-            });
-        if launches_this_binary || passes_experiment_flag {
+            })
+        });
+        if passes_experiment_flag || global_quota_enabled {
             ids.push(id.clone());
         }
     }
@@ -128,6 +144,8 @@ pub struct T3PatchReport {
     pub changed: bool,
     /// Whether an existing `.t3jcode-bak` backup is present.
     pub has_backup: bool,
+    /// Non-fatal notes (e.g. client-bundle model-icon patch skipped on an unexpected T3 build).
+    pub warnings: Vec<String>,
 }
 
 /// Locates T3 Code's `resources/` directory containing `server.asar` (or `app.asar`).
@@ -258,6 +276,7 @@ pub fn inspect_t3_patch(
             state: T3PatchState::NotFound,
             changed: false,
             has_backup: false,
+            warnings: Vec::new(),
         };
     };
     let asar_path = res_dir.join("server.asar");
@@ -272,6 +291,7 @@ pub fn inspect_t3_patch(
             state: T3PatchState::NotFound,
             changed: false,
             has_backup,
+            warnings: Vec::new(),
         };
     };
 
@@ -288,6 +308,7 @@ pub fn inspect_t3_patch(
             state: T3PatchState::Unpatched,
             changed: false,
             has_backup,
+            warnings: Vec::new(),
         };
     };
 
@@ -307,6 +328,7 @@ pub fn inspect_t3_patch(
         state,
         changed: false,
         has_backup,
+        warnings: Vec::new(),
     }
 }
 
@@ -363,7 +385,17 @@ pub fn patch_runtime_layer_js(
     })?;
 
     // 2. Patch `makeAcpRegistryAdapterV2` flavor for `t3code-jcode-acp` (`subagents` + `mcpExposure`).
+    //    Gated by `__t3jcodeHasExp(commandArgs)` so non-experiment instances remain untouched.
+    let mut exp_gate_helper: Option<String> = None;
     if desired.subagents || desired.mcp_exposure {
+        let global_default = if quota.is_some_and(|q| q.global_enabled) {
+            "!0"
+        } else {
+            "!1"
+        };
+        exp_gate_helper = Some(format!(
+            "const __t3jcodeHasExp=(__a)=>{{const __l=Array.isArray(__a)?__a:[];if(__l.some(__x=>typeof __x===`string`&&__x.trim()===`--no-experiment`))return !1;if(__l.some(__x=>typeof __x===`string`&&(__x.trim()===`--experiment`||__x.trim().startsWith(`--experiment=`))))return !0;return {global_default};}};"
+        ));
         let adapter_re = Regex::new(
             r"return yield\*([A-Za-z0-9_$]+)\(\{instanceId:([A-Za-z0-9_$]+)\.instanceId,flavor:([A-Za-z0-9_$]+),selfInvocation:([A-Za-z0-9_$]+)\.selfInvocation",
         )
@@ -389,7 +421,7 @@ pub fn patch_runtime_layer_js(
             let flavor_var = &caps[3];
             let body = body_template.replace("$3", flavor_var);
             format!(
-                "if({opt_var}.settings.source===\"local\"&&/^(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({opt_var}.settings.commandPath.split(/[\\\\/]/).pop()??\"\")){{{body}}}{}",
+                "if({opt_var}.settings.source===\"local\"&&/^(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({opt_var}.settings.commandPath.split(/[\\\\/]/).pop()??\"\")&&__t3jcodeHasExp({opt_var}.settings.commandArgs)){{{body}}}{}",
                 &caps[0]
             )
         })?;
@@ -484,6 +516,10 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
 
     // Preserve any leading `#!` shebang on line 1 so ESM/Node parsers never choke on a shifted shebang.
     let mut preamble = format!("{PATCH_MARKER_PREFIX}{caps_csv}{PATCH_MARKER_SUFFIX}\n");
+    if let Some(helper) = exp_gate_helper {
+        preamble.push_str(&helper);
+        preamble.push('\n');
+    }
     if let Some(helper) = subprovider_helper {
         preamble.push_str(helper);
         preamble.push('\n');
@@ -512,7 +548,7 @@ fn quota_helper_js(ctx: &QuotaPatchContext) -> String {
         .map(|id| serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()))
         .collect::<Vec<_>>()
         .join(",");
-    let any_acp = if ctx.instance_ids.is_empty() {
+    let any_acp = if ctx.instance_ids.is_empty() && ctx.global_enabled {
         "!0"
     } else {
         "!1"
@@ -605,11 +641,109 @@ fn patch_scoped_limits(source: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Locates the web-client `ProviderModelPicker-*.js` chunk inside `server.asar` by content.
+fn find_model_picker_chunk(archive: &AsarArchive) -> Option<(String, String)> {
+    let dir = "apps/server/dist/client/assets";
+    let mut files: Vec<String> = archive
+        .list_dir(dir)
+        .into_iter()
+        .filter(|name| name.ends_with(".js"))
+        .collect();
+    files.sort_by_key(|name| (!name.starts_with("ProviderModelPicker"), name.clone()));
+    for name in files {
+        let rel = format!("{dir}/{name}");
+        let Ok(Some(bytes)) = archive.read_file(&rel) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if text.contains("displayName:")
+            && text.contains(".providerDisplayName")
+            && text.contains("data-chat-provider-model-picker-icon")
+        {
+            return Some((rel, text));
+        }
+    }
+    None
+}
+
+/// Top-level helper injected into `ProviderModelPicker-*.js` to map `subProvider` to built-in
+/// T3 brand icons for `acpRegistry` models while leaving models without `subProvider` unchanged.
+const MODEL_ICON_HELPER_JS: &str = "const __t3jcodeIconDriver=(__d,__sp)=>{if(__d!==`acpRegistry`)return __d;const __s=String(__sp??``).toLowerCase();return !__s?__d:__s.includes(`claude`)||__s.includes(`anthropic`)?`claudeAgent`:__s.includes(`openai`)||__s.includes(`gpt`)||__s.includes(`codex`)?`codex`:__s.includes(`gemini`)||__s.includes(`google`)||__s.includes(`antigravity`)?`antigravity`:__s.includes(`openrouter`)?`openrouter`:__s.includes(`ollama`)?`ollama`:__d};\n";
+
+/// Patches `ProviderModelPicker-*.js` so both `ModelListRow` (with React Compiler memo coherence)
+/// and the active-model composer trigger display brand icons derived from `model.subProvider`.
+pub fn patch_model_picker_model_icons(source: &str) -> Result<String, String> {
+    if source.contains("__t3jcodeIconDriver") {
+        return Ok(source.to_string());
+    }
+
+    // 1. Patch `ModelListRow` icon and its React Compiler memo slot together so recycled virtualized
+    //    rows re-render when `subProvider` changes across models of the same `acpRegistry` instance.
+    let row_re = Regex::new(
+        r"([A-Za-z0-9_$]+)\[(\d+)\]!==([A-Za-z0-9_$]+)\.driverKind([^\n]{0,220}?driverKind:)([A-Za-z0-9_$]+)\.driverKind(,displayName:[A-Za-z0-9_$]+\.providerDisplayName[^\n]{0,450}?)([A-Za-z0-9_$]+)\[(\d+)\]=([A-Za-z0-9_$]+)\.driverKind",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut matched_row: Option<(usize, usize, String)> = None;
+    for caps in row_re.captures_iter(source) {
+        if caps[1] == caps[7] && caps[2] == caps[8] && caps[3] == caps[5] && caps[3] == caps[9] {
+            if matched_row.is_some() {
+                return Err("Expected 1 ModelListRow icon block, found multiple".to_string());
+            }
+            let full = caps.get(0).unwrap();
+            let cache = &caps[1];
+            let slot = &caps[2];
+            let props = &caps[3];
+            let mid = &caps[4];
+            let tail = &caps[6];
+            let expr = format!("__t3jcodeIconDriver({props}.driverKind,{props}.subProvider)");
+            let repl = format!("{cache}[{slot}]!=={expr}{mid}{expr}{tail}{cache}[{slot}]={expr}");
+            matched_row = Some((full.start(), full.end(), repl));
+        }
+    }
+    let Some((start, end, repl)) = matched_row else {
+        return Err(
+            "Could not locate ModelListRow icon block in ProviderModelPicker chunk".to_string(),
+        );
+    };
+    let mut out = String::with_capacity(source.len() + MODEL_ICON_HELPER_JS.len() + 256);
+    out.push_str(source);
+    out.replace_range(start..end, &repl);
+
+    // 2. Patch the composer trigger button icon (best-effort; row icons still work if trigger shape shifts).
+    let sel_re = Regex::new(
+        r"([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\(\{driverKind:([A-Za-z0-9_$]+)\?\.driverKind,model:[A-Za-z0-9_$]+\.model,options:[A-Za-z0-9_$]+\}\)\?\?",
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(sel_caps) = sel_re.captures(&out) {
+        let sel_var = sel_caps[1].to_string();
+        let entry_var = sel_caps[2].to_string();
+        let trigger_pattern = format!(
+            r#"("data-chat-provider-model-picker-icon":!0,className:`contents`,children:\(0,[A-Za-z0-9_$]+\.jsx\)\([A-Za-z0-9_$]+,\{{driverKind:){}\.driverKind(,displayName:{}\.displayName)"#,
+            regex::escape(&entry_var),
+            regex::escape(&entry_var),
+        );
+        if let Ok(trigger_re) = Regex::new(&trigger_pattern)
+            && let Ok(updated) = replace_unique(&out, "picker_trigger_icon", &trigger_re, |caps| {
+                format!(
+                    "{}__t3jcodeIconDriver({entry_var}.driverKind,{sel_var}?.subProvider){}",
+                    &caps[1], &caps[2]
+                )
+            })
+        {
+            out = updated;
+        }
+    }
+
+    Ok(format!("{MODEL_ICON_HELPER_JS}{out}"))
+}
+
 /// Applies the requested T3 `server.asar` experiment patches atomically with clean upstream backup.
 ///
 /// Always sources the clean JS from `server.asar` when unpatched (refreshing `.t3jcode-bak` whenever
-/// T3 updates replaced `server.asar`), or from `.t3jcode-bak` when changing experiment flags on an
-/// already-patched `server.asar`.
+/// T3 updates replaced `server.asar`), or from `.t3jcode-bak` when changing experiment flags or
+/// upgrading an older patch format on an already-patched `server.asar`.
 pub fn apply_t3_patch(
     override_dir: Option<&str>,
     desired: &EffectiveExperiments,
@@ -627,10 +761,6 @@ pub fn apply_t3_patch(
         .clone()
         .unwrap_or_else(|| backup_path_for(&asar_path));
 
-    if matches!(inspection.state, T3PatchState::Patched(_)) {
-        return Ok(inspection);
-    }
-
     // Decide clean source archive: if current `server.asar` is unpatched (including after a T3 update),
     // treat it as the fresh upstream baseline and refresh `.t3jcode-bak`.
     let current_archive = AsarArchive::open(&asar_path)
@@ -639,39 +769,71 @@ pub fn apply_t3_patch(
         return Err("Could not locate runtimeLayer chunk in T3 server.asar".to_string());
     };
 
-    let (source_archive, source_text, need_backup_write) =
-        if parse_patch_marker(&current_text).is_none() {
-            (current_archive, current_text, true)
-        } else {
-            if !bak_path.is_file() {
-                return Err(format!(
-                    "{} is patched with different capabilities and backup {} is missing",
-                    asar_path.display(),
-                    bak_path.display()
-                ));
-            }
-            let bak_archive = AsarArchive::open(&bak_path)
-                .map_err(|e| format!("Failed to open backup {}: {e}", bak_path.display()))?;
-            let Some((_, bak_text)) = find_runtime_layer_chunk(&bak_archive)? else {
-                return Err("Backup server.asar is missing runtimeLayer chunk".to_string());
-            };
-            if parse_patch_marker(&bak_text).is_some() {
-                return Err("Backup server.asar is unexpectedly already patched".to_string());
-            }
-            (bak_archive, bak_text, false)
-        };
+    // Even if marker capabilities match, re-apply from backup when an older patch lacks the
+    // non-experiment isolation guard (`__t3jcodeHasExp`) or memo-safe model icon helper (`__t3jcodeIconDriver`).
+    if matches!(inspection.state, T3PatchState::Patched(_)) {
+        let needs_exp_gate = (desired.subagents || desired.mcp_exposure)
+            && !current_text.contains("__t3jcodeHasExp");
+        let needs_icon_upgrade = desired.sub_providers
+            && find_model_picker_chunk(&current_archive)
+                .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
+        if !needs_exp_gate && !needs_icon_upgrade {
+            return Ok(inspection);
+        }
+    }
 
-    let quota_ctx = if desired.quota {
-        Some(QuotaPatchContext::from_paths(&AppPaths::from_env()))
+    let (source_archive, source_text, need_backup_write) = if parse_patch_marker(&current_text)
+        .is_none()
+    {
+        (current_archive, current_text, true)
     } else {
-        None
+        if !bak_path.is_file() {
+            return Err(format!(
+                "{} is patched with an older or different capability set and backup {} is missing",
+                asar_path.display(),
+                bak_path.display()
+            ));
+        }
+        let bak_archive = AsarArchive::open(&bak_path)
+            .map_err(|e| format!("Failed to open backup {}: {e}", bak_path.display()))?;
+        let Some((_, bak_text)) = find_runtime_layer_chunk(&bak_archive)? else {
+            return Err("Backup server.asar is missing runtimeLayer chunk".to_string());
+        };
+        if parse_patch_marker(&bak_text).is_some() {
+            return Err("Backup server.asar is unexpectedly already patched".to_string());
+        }
+        (bak_archive, bak_text, false)
     };
-    let patched_text = patch_runtime_layer_js(&source_text, desired, quota_ctx.as_ref())?;
+
+    let quota_ctx = QuotaPatchContext::from_paths(&AppPaths::from_env());
+    let patched_text = patch_runtime_layer_js(&source_text, desired, Some(&quota_ctx))?;
     let desired_caps: Vec<String> = desired
         .active_feature_tags()
         .into_iter()
         .map(str::to_string)
         .collect();
+
+    // Best-effort client-bundle patch for per-model brand icons when `subProviders` is enabled.
+    let mut warnings: Vec<String> = Vec::new();
+    let client_icon_patch = if desired.sub_providers {
+        match find_model_picker_chunk(&source_archive) {
+            Some((path, text)) => match patch_model_picker_model_icons(&text) {
+                Ok(patched) => Some((path, patched)),
+                Err(err) => {
+                    warnings.push(format!("model icons not applied: {err}"));
+                    None
+                }
+            },
+            None => {
+                warnings.push(
+                    "model icons not applied: T3 model picker chunk was not found".to_string(),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     if dry_run {
         let has_backup = bak_path.is_file() || need_backup_write;
@@ -682,6 +844,7 @@ pub fn apply_t3_patch(
             state: T3PatchState::Patched(desired_caps),
             changed: true,
             has_backup,
+            warnings,
         });
     }
 
@@ -697,6 +860,9 @@ pub fn apply_t3_patch(
 
     let mut replacements = HashMap::new();
     replacements.insert(chunk_path.clone(), patched_text.into_bytes());
+    if let Some((client_path, client_text)) = client_icon_patch {
+        replacements.insert(client_path, client_text.into_bytes());
+    }
     let tmp_asar = asar_path.with_extension("asar.t3jcode-tmp");
     if let Err(err) = source_archive.rewrite_with_replacements(&replacements, &tmp_asar) {
         let _ = fs::remove_file(&tmp_asar);
@@ -718,6 +884,7 @@ pub fn apply_t3_patch(
         state: T3PatchState::Patched(desired_caps),
         changed: true,
         has_backup: true,
+        warnings,
     })
 }
 
@@ -739,6 +906,7 @@ pub fn revert_t3_patch(override_dir: Option<&str>, dry_run: bool) -> Result<T3Pa
             state: inspection.state,
             changed: false,
             has_backup: false,
+            warnings: Vec::new(),
         });
     }
 
@@ -750,6 +918,7 @@ pub fn revert_t3_patch(override_dir: Option<&str>, dry_run: bool) -> Result<T3Pa
             state: T3PatchState::Unpatched,
             changed: true,
             has_backup: true,
+            warnings: Vec::new(),
         });
     }
 
@@ -772,6 +941,7 @@ pub fn revert_t3_patch(override_dir: Option<&str>, dry_run: bool) -> Result<T3Pa
         state: T3PatchState::Unpatched,
         changed: true,
         has_backup: false,
+        warnings: Vec::new(),
     })
 }
 

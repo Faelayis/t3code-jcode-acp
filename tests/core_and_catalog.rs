@@ -44,7 +44,8 @@ use t3code_jcode_acp::core::providers::{
     resolve_provider_id, resolve_usage_target_provider,
 };
 use t3code_jcode_acp::core::t3_patch::{
-    T3PatchState, apply_t3_patch, inspect_t3_patch, parse_patch_marker, revert_t3_patch,
+    T3PatchState, apply_t3_patch, inspect_t3_patch, parse_patch_marker,
+    patch_model_picker_model_icons, revert_t3_patch,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -1671,6 +1672,7 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     assert!(patched_js.starts_with("#!/usr/bin/env node\n"));
     assert!(parse_patch_marker(&patched_js).is_some());
     assert!(patched_js.contains("T3CODE_JCODE_PATCHED_CAPS"));
+    assert!(patched_js.contains("__t3jcodeHasExp"));
     assert!(patched_js.contains("t3code.jcode/subagent"));
     assert!(patched_js.contains("__t3jcodeAttachSubProviders"));
     assert!(patched_js.contains("===1024"));
@@ -1694,6 +1696,24 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     )
     .unwrap();
     assert_eq!(restored_js, synthetic_runtime);
+
+    // Verify model-picker icon patch updates both React Compiler memo slots and trigger icon.
+    let synthetic_picker = concat!(
+        r#"function Row(e){let n=[];let s;n[29]!==e.acpRegistryAgentId||n[30]!==e.acpRegistryIconUrl||n[31]!==e.driverKind||n[32]!==e.providerAccentColor?(s=(0,Z.jsx)(Ee,{driverKind:e.driverKind,displayName:e.providerDisplayName,className:`size-4`}),n[29]=e.acpRegistryAgentId,n[30]=e.acpRegistryIconUrl,n[31]=e.driverKind,n[32]=e.providerAccentColor,n[35]=s):s=n[35];return s}"#,
+        r#"function Picker(e){let E=e.entry;let k=Vt({driverKind:E?.driverKind,model:e.model,options:t})??null;return (0,Z.jsx)(`span`,{"data-chat-provider-model-picker-icon":!0,className:`contents`,children:(0,Z.jsx)(Ee,{driverKind:E.driverKind,displayName:E.displayName})})}"#,
+    );
+    let patched_picker = patch_model_picker_model_icons(synthetic_picker).unwrap();
+    assert!(patched_picker.contains("const __t3jcodeIconDriver="));
+    assert!(patched_picker.contains("n[31]!==__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
+    assert!(patched_picker.contains("driverKind:__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
+    assert!(patched_picker.contains("n[31]=__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
+    assert!(patched_picker.contains("driverKind:__t3jcodeIconDriver(E.driverKind,k?.subProvider)"));
+    // Idempotent when called twice.
+    assert_eq!(
+        patch_model_picker_model_icons(&patched_picker).unwrap(),
+        patched_picker
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
