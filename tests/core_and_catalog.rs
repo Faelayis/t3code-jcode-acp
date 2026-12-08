@@ -284,6 +284,7 @@ fn skills_discovery_and_dollar_rewrites() {
         &ws.to_string_lossy(),
         &paths,
         false,
+        true,
     );
     assert!(cmds.iter().any(|c| c["name"] == "$brainstorming"));
     assert!(cmds.iter().any(|c| c["name"] == "ag"));
@@ -826,6 +827,7 @@ fn plan_skills_and_labels_protocol_edges() {
         &ws.to_string_lossy(),
         &paths,
         false,
+        true,
     );
     for cmd in &cmds {
         assert!(
@@ -1605,18 +1607,44 @@ fn experiments_config_and_arg_parsing() {
     paths.appdata = tmp.join("appdata");
     paths.jcode_dir = tmp.join("jcode");
     let mut known = HashSet::new();
-    let off_cmds = build_normalized_available_commands(None, &mut known, "", &paths, false);
+    let off_cmds = build_normalized_available_commands(None, &mut known, "", &paths, false, true);
     assert!(
         !off_cmds
             .iter()
             .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("experiments"))
     );
-    let on_cmds = build_normalized_available_commands(None, &mut known, "", &paths, true);
+    let on_cmds = build_normalized_available_commands(None, &mut known, "", &paths, true, true);
     assert!(
         on_cmds
             .iter()
             .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("experiments"))
     );
+
+    // When `include_project_skills` is false (experiments workspaceSnapshots active), project-only
+    // skills are excluded from global `available_commands_update` while still recorded in `known_commands`.
+    let proj_ws = tmp.join("proj-a");
+    let proj_skill_dir = proj_ws.join(".agents").join("skills").join("new-day");
+    fs::create_dir_all(&proj_skill_dir).unwrap();
+    fs::write(
+        proj_skill_dir.join("SKILL.md"),
+        "---\nname: new-day\ndescription: Daily check-in\n---\nBody\n",
+    )
+    .unwrap();
+    let mut known_scoped = HashSet::new();
+    let scoped_cmds = build_normalized_available_commands(
+        Some(&[json!({ "name": "$new-day", "description": "Daily check-in" })]),
+        &mut known_scoped,
+        &proj_ws.to_string_lossy(),
+        &paths,
+        true,
+        false,
+    );
+    assert!(
+        !scoped_cmds
+            .iter()
+            .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("$new-day"))
+    );
+    assert!(known_scoped.contains("new-day"));
     let _ = fs::remove_dir_all(&tmp);
 }
 

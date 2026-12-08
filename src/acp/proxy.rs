@@ -7,7 +7,7 @@
 //!    `reasoning_effort`, `account`) and bounds T3 payloads (`256` models, `64` option choices).
 //! 3. **Inbound request adaptation**: strips/bridges MCP servers on `session/new|load|resume|fork`,
 //!    maps `session/set_model` / `session/set_reasoning_effort` / `session/set_config_option`, and clears state on `session/close`.
-//! 4. **Zero-token local slash commands**: handles `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`,
+//! 4. **Local slash commands**: handles `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`,
 //!    `/status`, etc., while honoring J-Code's leading-space escape (`" /cmd"`).
 //! 5. **Local `account` & `provider` switching**: updates state without a round-trip and emits
 //!    `config_option_update` notifications.
@@ -609,6 +609,12 @@ impl ProxyState {
     /// Returns `true` when `subagents` is enabled and loaded in the live T3 server process.
     fn live_subagents_enabled(&self) -> bool {
         self.experiments.subagents && self.live_has_cap("subagents")
+    }
+
+    /// True when T3 Code's patched `snapshotForCwd` handles per-workspace project skills, so the
+    /// proxy should keep project-only skills out of the global `available_commands_update` list.
+    fn live_workspace_skills_enabled(&self) -> bool {
+        self.experiments.any_enabled() && !self.live_patched_caps.is_empty()
     }
 
     /// Refreshes `<jcode_dir>/t3-quota.json` for T3's sidebar `/usage` when the `quota` experiment is on.
@@ -2721,12 +2727,14 @@ impl ProxyState {
         if session_id.is_empty() {
             return Vec::new();
         }
+        let include_project_skills = !self.live_workspace_skills_enabled();
         let available = build_normalized_available_commands(
             Some(&self.last_raw_available_commands),
             &mut self.known_commands,
             session_cwd,
             &self.paths,
             self.experiments.any_enabled(),
+            include_project_skills,
         );
         let sig = serde_json::to_string(&available).unwrap_or_default();
         self.last_emitted_commands_sig_by_session
@@ -2751,12 +2759,14 @@ impl ProxyState {
         if session_id.is_empty() {
             return;
         }
+        let include_project_skills = !self.live_workspace_skills_enabled();
         let available = build_normalized_available_commands(
             Some(&self.last_raw_available_commands),
             &mut self.known_commands,
             session_cwd,
             &self.paths,
             self.experiments.any_enabled(),
+            include_project_skills,
         );
         let sig = serde_json::to_string(&available).unwrap_or_default();
         if self.last_emitted_commands_sig_by_session.get(session_id) == Some(&sig) {
@@ -2952,12 +2962,14 @@ impl ProxyState {
                         .cloned()
                         .unwrap_or_else(|| self.current_session_cwd.clone());
                     self.last_raw_available_commands = raw_cmds.clone();
+                    let include_project_skills = !self.live_workspace_skills_enabled();
                     let available = build_normalized_available_commands(
                         Some(&self.last_raw_available_commands),
                         &mut self.known_commands,
                         &session_cwd,
                         &self.paths,
                         self.experiments.any_enabled(),
+                        include_project_skills,
                     );
                     if !sid_str.is_empty() && !session_cwd.is_empty() {
                         let sig = serde_json::to_string(&available).unwrap_or_default();
@@ -3629,10 +3641,10 @@ impl ProxyState {
     }
 
     // -----------------------------------------------------------------------
-    // Part 4: Zero-token local slash commands & leading-space escape
+    // Part 4: Local slash commands & leading-space escape
     // -----------------------------------------------------------------------
 
-    /// Intercepts zero-token local slash commands inside `session/prompt` without calling J-Code's LLM.
+    /// Intercepts local slash commands inside `session/prompt` without calling J-Code's LLM.
     ///
     /// Handles `/ag`, `/usage`, `/auth`, `/doctor`, `/mcp`, `/version`, `/tokens`, `/close`,
     /// `/status`, `/help`, `/reload`, `/clear`, `/skills`, and `/provider`. Messages starting with
@@ -4463,7 +4475,7 @@ impl ProxyState {
 ///   launches `jcode serve --temporary-server --owner-pid <pid>` (`JCODE_TEMP_SERVER=1`,
 ///   `JCODE_SERVER_OWNER_PID`), polls briefly for socket readiness, and connects `jcode acp`.
 /// - **Duplex JSON-RPC loop**: runs a `tokio::select!` pump between T3 Code stdin and `jcode acp`
-///   stdout handling `$skill` rewrites, zero-token slash commands, local `account`/`provider`
+///   stdout handling `$skill` rewrites, local slash commands, local `account`/`provider`
 ///   switching, MCP stripping/bridging, unsupported `reasoning_effort` suppression, a single
 ///   broken-pipe retry after an explicit Antigravity account switch (with no automatic 429
 ///   account switching), plan updates, and inline/turn token counters.

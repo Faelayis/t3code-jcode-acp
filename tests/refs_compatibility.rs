@@ -347,6 +347,7 @@ fn t3code_probe_catalog_and_command_contract() {
         project.to_string_lossy().as_ref(),
         &paths,
         false,
+        true,
     );
 
     let names: Vec<String> = normalized

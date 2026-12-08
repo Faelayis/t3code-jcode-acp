@@ -99,9 +99,7 @@ pub struct AvailableCommand {
 pub fn ag_command() -> AvailableCommand {
     AvailableCommand {
         name: "ag".to_string(),
-        description:
-            "List or switch Google Antigravity account (<alias|email|number|jcode>, sync, --live)"
-                .to_string(),
+        description: "List or switch Google Antigravity accounts".to_string(),
         input: Some(CommandInputHint {
             hint: "list | --live | <alias|email|number|jcode> | sync".to_string(),
         }),
@@ -112,9 +110,7 @@ pub fn ag_command() -> AvailableCommand {
 pub fn usage_command() -> AvailableCommand {
     AvailableCommand {
         name: "usage".to_string(),
-        description:
-            "Show live usage limits for the active model's provider (or /usage all for every provider)"
-                .to_string(),
+        description: "Show live usage limits for the active provider or all providers".to_string(),
         input: Some(CommandInputHint {
             hint: "[all | <provider>]".to_string(),
         }),
@@ -125,7 +121,7 @@ pub fn usage_command() -> AvailableCommand {
 pub fn experiments_command() -> AvailableCommand {
     AvailableCommand {
         name: "experiments".to_string(),
-        description: "Inspect or toggle experimental T3 integrations (0 tokens)".to_string(),
+        description: "Inspect or toggle experimental T3 integrations".to_string(),
         input: Some(CommandInputHint {
             hint: "[status | enable <flag> | disable <flag>]".to_string(),
         }),
@@ -134,43 +130,43 @@ pub fn experiments_command() -> AvailableCommand {
 
 /// Builds the remaining local and J-Code-assisted slash command descriptors advertised to T3 Code.
 ///
-/// Commands labeled `(0 tokens)` are answered locally by the proxy without starting a model turn,
-/// while `/swarm`, `/compact`, and `/memory` are translated into J-Code interactions.
+/// Local commands are answered directly by the proxy without starting a model turn,
+/// while `/swarm`, `/compact`, and `/memory` are forwarded to J-Code.
 pub fn extra_slash_commands() -> Vec<AvailableCommand> {
     let specs: &[(&str, &str, Option<&str>)] = &[
         (
             "status",
-            "Show active J-Code session status, model, effort, account, and skills count (0 tokens)",
+            "Show active session status, model, effort, account, and skills count",
             None,
         ),
         (
             "help",
-            "Show available J-Code slash commands and $skill usage (0 tokens)",
+            "Show available J-Code slash commands and $skill usage",
             None,
         ),
         (
             "reload",
-            "Rescan project and global skills and refresh commands in T3 Code (0 tokens)",
+            "Rescan project and global skills and refresh T3 Code commands",
             None,
         ),
         (
             "clear",
-            "Clear J-Code & T3 model caches and reload available models (0 tokens)",
+            "Clear J-Code and T3 model caches and reload models",
             Some("[models | cache]"),
         ),
         (
             "skills",
-            "List discovered project and global skills for the active workspace (0 tokens)",
+            "List discovered skills for the active workspace",
             Some("[project | all | <filter>]"),
         ),
         (
             "provider",
-            "Inspect or configure J-Code providers (0 tokens)",
+            "Inspect or configure exposed J-Code providers",
             Some("[list | enable <id> | disable <id> | only <ids> | reset]"),
         ),
         (
             "swarm",
-            "Check jcode swarm status or parallelize work across swarm workers",
+            "Check jcode swarm status or parallelize a task",
             Some("status | <task to parallelize>"),
         ),
         (
@@ -185,28 +181,28 @@ pub fn extra_slash_commands() -> Vec<AvailableCommand> {
         ),
         (
             "auth",
-            "Show jcode authentication status for all providers (0 tokens)",
+            "Show jcode authentication status across providers",
             None,
         ),
         (
             "doctor",
-            "Run jcode auth & provider health diagnostics (0 tokens)",
+            "Run jcode auth and provider health diagnostics",
             None,
         ),
-        ("mcp", "List configured jcode MCP servers (0 tokens)", None),
+        ("mcp", "List configured jcode MCP servers", None),
         (
             "version",
-            "Show t3code-jcode-acp and jcode CLI versions (0 tokens)",
+            "Show t3code-jcode-acp and jcode CLI versions",
             None,
         ),
         (
             "tokens",
-            "Toggle per-turn token summary footer (on | off | status)",
+            "Toggle per-turn token summary footer",
             Some("on | off | status"),
         ),
         (
             "close",
-            "Close this J-Code ACP process tree now to free RAM (send any message later to resume)",
+            "Close this J-Code process tree to free RAM (next message resumes)",
             None,
         ),
     ];
@@ -548,9 +544,38 @@ pub fn build_normalized_available_commands(
     session_cwd: &str,
     paths: &AppPaths,
     include_experiments: bool,
+    include_project_skills: bool,
 ) -> Vec<Value> {
     let existing = raw_commands.unwrap_or(&[]);
     let mut normalized: Vec<Value> = Vec::with_capacity(existing.len());
+
+    // When T3 handles per-workspace skills via `snapshotForCwd` (experiments mode), keep
+    // project-only skills out of the global `available_commands_update` list so they cannot
+    // leak across projects, while still recording them in `known_commands` for prompt rewrites.
+    let project_only_names: HashSet<String> = if !include_project_skills && !session_cwd.is_empty()
+    {
+        let global_names: HashSet<String> =
+            discover_skills_in_roots(&get_skill_search_roots("", paths))
+                .into_iter()
+                .map(|s| s.name.trim().to_ascii_lowercase())
+                .collect();
+        let mut proj_only = HashSet::new();
+        for s in discover_skills_in_roots(&get_project_skill_roots(session_cwd)) {
+            let trimmed = s.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            known_commands.insert(trimmed.to_string());
+            let lower = trimmed.to_ascii_lowercase();
+            known_commands.insert(lower.clone());
+            if !global_names.contains(&lower) {
+                proj_only.insert(lower);
+            }
+        }
+        proj_only
+    } else {
+        HashSet::new()
+    };
 
     for c in existing {
         let Some(obj) = c.as_object() else {
@@ -578,6 +603,11 @@ pub fn build_normalized_available_commands(
         }
         known_commands.insert(bare.to_string());
         known_commands.insert(bare.to_ascii_lowercase());
+        if !is_builtin_slash_command(bare)
+            && project_only_names.contains(&bare.to_ascii_lowercase())
+        {
+            continue;
+        }
 
         let mut next = obj.clone();
         let base_desc = obj
@@ -628,8 +658,13 @@ pub fn build_normalized_available_commands(
         })
         .collect();
 
-    // Record all discovered local skills not already advertised by the J-Code subprocess.
-    for discovered in discover_skills_in_roots(&get_skill_search_roots(session_cwd, paths)) {
+    // Record all discovered skills not already advertised by the J-Code subprocess.
+    let discovery_cwd = if include_project_skills {
+        session_cwd
+    } else {
+        ""
+    };
+    for discovered in discover_skills_in_roots(&get_skill_search_roots(discovery_cwd, paths)) {
         let dollar_name = format!("${}", discovered.name.trim());
         if dollar_name.len() > T3_ACP_MAX_ID_LENGTH
             || existing_names.contains(&dollar_name.to_ascii_lowercase())

@@ -5,7 +5,7 @@ Detailed breakdown of how `t3code-jcode-acp` maps **T3 Code** features, tools, U
 For minimum supported versions and upstream breaking changes, see the [Version Compatibility Matrix](accounts-and-compatibility.md#compatibility) and [Compatibility Notes](compatibility-notes.md).
 
 - **✅ Full** — Supported end-to-end with verified protocol translation or passthrough.
-- **⚠️ Workaround** — Upstream host UI limitation with a zero-token or CLI alternative.
+- **⚠️ Workaround** — Upstream host UI limitation with a local or CLI alternative.
 - **❌ Not yet** — Waiting on upstream protocol/runtime support.
 
 ---
@@ -81,7 +81,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
   - `T3_ACP_MAX_OPTION_CHOICES = 64` (`256` with `--experiment` `limits`)
   - `T3_ACP_MAX_OPTION_DESCRIPTORS = 16` (`32` with `--experiment` `limits`)
   - `T3_ACP_MAX_ID_LENGTH = 128`, `T3_ACP_MAX_NAME_LENGTH = 160`, `T3_ACP_MAX_OPTION_ID_LENGTH = 256`, `T3_ACP_MAX_DESCRIPTION_LENGTH = 1024`
-- **Structured `subProviders` (`--experiment` `subproviders`)**: Emits `_meta.subProvider` on models and passes `subProvider` / `subProviders` cleanly into T3 Code's model picker when patched `server.asar` advertises `subproviders` via `T3CODE_JCODE_PATCHED_CAPS`.
+- **Structured `subProviders` & Model Brand Icons (`--experiment` `subproviders`)**: Emits `_meta.subProvider` on models, groups them under `subProviders`, and renders matching brand icons in both `ModelListRow` and the composer trigger when patched `server.asar` advertises `subproviders` via `T3CODE_JCODE_PATCHED_CAPS`.
 
 ### Tasks, Inline Tokens & Compaction — ✅ Full
 
@@ -92,7 +92,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 ### Command & Skill Palette — ✅ Full
 
-- Emits normalized `available_commands_update` lists so T3 Code's slash-command and skill autocomplete stays in sync with proxy commands, forwarded J-Code commands, and discovered workspace/global `$skill` entries (refreshable via `/reload`).
+- Emits normalized `available_commands_update` lists so T3 Code's slash-command and skill autocomplete stays in sync with proxy commands, forwarded J-Code commands, and discovered `$skill` entries (auto-syncs on session setup and prompt changes; `/reload` forces a manual rescan). With `--experiment` and patched `server.asar`, `snapshotForCwd` scopes project-local skills per workspace `cwd` (immediate on project open, zero cross-project leakage).
 
 ### Interactive Question Cards (`elicitation/create`) — ✅ Full
 
@@ -109,7 +109,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 ### Sidebar Quota Panel — ⚠️ Workaround (✅ with `experiments quota`)
 
 - T3 Code's built-in sidebar quota widget only probes first-party built-in drivers (`Claude Code`, `Codex`, `Antigravity`, etc.), not custom `acpRegistry` providers. Enable the `quota` experiment (`t3code-jcode-acp experiments enable quota` then `apply`, or `--experiment` in T3 Arguments) and patch `server.asar` once to render J-Code and cached Antigravity bars directly in the sidebar `/usage` panel from `~/.jcode/t3-quota.json` (the proxy refreshes it at startup, on `/usage`, and at most every 2 minutes during prompts using `jcode usage --no-update` only, never `agy`; bars update on the next provider refresh or the panel's Refresh action, and a missing/empty cache never clears them).
-- **Workarounds** (zero tokens):
+- **Workarounds**:
   - Run `/usage` or `/usage all` in any thread for live provider quota limits.
   - Run `/ag --live` in-thread or `t3code-jcode-acp switch-ag limits` in a terminal for parallel live `agy usage --json` quota probes.
 
@@ -131,7 +131,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 ### Slash Commands & `$skill` — ✅ Full
 
-- **15 zero-token proxy commands**: `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/experiments`, `/close`.
+- **14 local proxy commands** (+ `/experiments` when experiments are enabled): `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/close`.
 - **6 forwarded J-Code commands**: `/compact`, `/memory`, `/swarm`, `/model`, `/models`, `/effort`.
 - **Leading-space escape**: Prefix with a space (`" /status"`, `" $brainstorming"`) to pass the text literally to the model.
 - **`$skill` discovery**: Scans 8 workspace roots (`.jcode/skills`, `.agents/skills`, `.claude/skills`, `.claude/commands`, `.codex/skills`, `.gemini/skills`, `.cursor/skills`, `.opencode/skills`), 4 global roots, and Skillshare directories, with lenient multiline YAML frontmatter parsing. See [Commands, Skills & Configuration](commands-and-config.md).

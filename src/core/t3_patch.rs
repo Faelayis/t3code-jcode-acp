@@ -384,18 +384,19 @@ pub fn patch_runtime_layer_js(
         full.replacen(&needle, &replacement, 1)
     })?;
 
+    // Always emit `__t3jcodeHasExp(commandArgs)` so server-side hooks only affect experiment instances.
+    let global_default = if quota.is_some_and(|q| q.global_enabled) {
+        "!0"
+    } else {
+        "!1"
+    };
+    let exp_gate_helper = format!(
+        "const __t3jcodeHasExp=(__a)=>{{const __l=Array.isArray(__a)?__a:[];if(__l.some(__x=>typeof __x===`string`&&__x.trim()===`--no-experiment`))return !1;if(__l.some(__x=>typeof __x===`string`&&(__x.trim()===`--experiment`||__x.trim().startsWith(`--experiment=`))))return !0;return {global_default};}};"
+    );
+
     // 2. Patch `makeAcpRegistryAdapterV2` flavor for `t3code-jcode-acp` (`subagents` + `mcpExposure`).
     //    Gated by `__t3jcodeHasExp(commandArgs)` so non-experiment instances remain untouched.
-    let mut exp_gate_helper: Option<String> = None;
     if desired.subagents || desired.mcp_exposure {
-        let global_default = if quota.is_some_and(|q| q.global_enabled) {
-            "!0"
-        } else {
-            "!1"
-        };
-        exp_gate_helper = Some(format!(
-            "const __t3jcodeHasExp=(__a)=>{{const __l=Array.isArray(__a)?__a:[];if(__l.some(__x=>typeof __x===`string`&&__x.trim()===`--no-experiment`))return !1;if(__l.some(__x=>typeof __x===`string`&&(__x.trim()===`--experiment`||__x.trim().startsWith(`--experiment=`))))return !0;return {global_default};}};"
-        ));
         let adapter_re = Regex::new(
             r"return yield\*([A-Za-z0-9_$]+)\(\{instanceId:([A-Za-z0-9_$]+)\.instanceId,flavor:([A-Za-z0-9_$]+),selfInvocation:([A-Za-z0-9_$]+)\.selfInvocation",
         )
@@ -514,10 +515,22 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         None
     };
 
+    // 6. Patch `AcpRegistryDriver` with `snapshotForCwd` (best-effort) so experiment instances
+    //    scope project skills to each workspace `cwd` without leaking across projects or needing `/reload`.
+    let workspace_skills_helper = match patch_workspace_skills_snapshot(&out) {
+        Some(updated) => {
+            out = updated;
+            Some(WORKSPACE_SKILLS_HELPER_JS)
+        }
+        None => None,
+    };
+
     // Preserve any leading `#!` shebang on line 1 so ESM/Node parsers never choke on a shifted shebang.
     let mut preamble = format!("{PATCH_MARKER_PREFIX}{caps_csv}{PATCH_MARKER_SUFFIX}\n");
-    if let Some(helper) = exp_gate_helper {
-        preamble.push_str(&helper);
+    preamble.push_str(&exp_gate_helper);
+    preamble.push('\n');
+    if let Some(helper) = workspace_skills_helper {
+        preamble.push_str(helper);
         preamble.push('\n');
     }
     if let Some(helper) = subprovider_helper {
@@ -732,6 +745,34 @@ pub fn patch_model_picker_model_icons(source: &str) -> Result<String, String> {
     Ok(format!("{MODEL_ICON_HELPER_JS}{out}"))
 }
 
+/// Scans workspace-local skill folders for `cwd` and merges them ahead of global skills.
+const WORKSPACE_SKILLS_HELPER_JS: &str = r#"const __t3jcodeMergeWorkspaceSkills=(__global,__cwd)=>{try{const __g=Array.isArray(__global)?__global:[];if(typeof __cwd!==`string`||!__cwd.trim())return __g;const __fs=process.getBuiltinModule?.(`node:fs`),__path=process.getBuiltinModule?.(`node:path`);if(!__fs||!__path)return __g;const __dirs=[[`.jcode`,`skills`],[`.agents`,`skills`],[`.claude`,`skills`],[`.claude`,`commands`],[`.codex`,`skills`],[`.gemini`,`skills`],[`.cursor`,`skills`],[`.opencode`,`skills`]];const __seen=new Set(),__out=[];const __fm=(__txt)=>{const __m=/^---\r?\n([\s\S]*?)\r?\n---/.exec(__txt);if(!__m)return{};let __n=``,__d=``;for(const __ln of __m[1].split(/\r?\n/)){const __i=__ln.indexOf(`:`);if(__i<=0)continue;const __k=__ln.slice(0,__i).trim().toLowerCase(),__v=__ln.slice(__i+1).trim().replace(/^["']|["']$/g,``);if(__k===`name`&&__v)__n=__v;else if(__k===`description`&&__v)__d=__v;}return{name:__n,description:__d}};for(const __parts of __dirs){const __root=__path.join(__cwd,...__parts);let __ents;try{__ents=__fs.readdirSync(__root,{withFileTypes:!0})}catch{continue}for(const __ent of __ents){let __file=``,__fallback=``;if(__ent.isDirectory()||__ent.isSymbolicLink()){const __cand=__path.join(__root,__ent.name,`SKILL.md`);try{if(__fs.statSync(__cand).isFile()){__file=__cand;__fallback=__ent.name}}catch{}}else if(__ent.isFile()&&/\.md$/i.test(__ent.name)&&!/^(?:readme|skill)\.md$/i.test(__ent.name)){__file=__path.join(__root,__ent.name);__fallback=__ent.name.replace(/\.md$/i,``)}if(!__file)continue;let __raw=``;try{__raw=__fs.readFileSync(__file,`utf8`)}catch{continue}const __meta=__fm(__raw),__name=(__meta.name||__fallback).trim();if(!__name)continue;const __key=__name.toLowerCase();if(__seen.has(__key))continue;__seen.add(__key);__out.push({name:__name,...__meta.description?{description:__meta.description}:{},path:__file,scope:`project`,enabled:!0})}}for(const __s of __g){const __key=String(__s?.name??``).trim().toLowerCase();if(!__key||__seen.has(__key))continue;__seen.add(__key);__out.push(__s)}return __out}catch{return Array.isArray(__global)?__global:[]}};"#;
+
+/// Attaches `snapshotForCwd` to `AcpRegistryDriver`'s returned `ProviderInstance` (gated by
+/// `__t3jcodeHasExp(commandArgs)`) so experiment instances get per-project workspace skills.
+fn patch_workspace_skills_snapshot(source: &str) -> Option<String> {
+    let map_re = Regex::new(
+        r"snapshotForCwd:[A-Za-z0-9_$]+=>[A-Za-z0-9_$]+\([A-Za-z0-9_$]+\)\.pipe\(([A-Za-z0-9_$]+)\(restamp\)\)",
+    )
+    .ok()?;
+    let map_fn = map_re.captures(source)?.get(1)?.as_str().to_string();
+
+    let driver_ret_re = Regex::new(
+        r"(return\{instanceId:[A-Za-z0-9_$]+,driverKind:[A-Za-z0-9_$]+,continuationIdentity:[A-Za-z0-9_$]+,displayName:[A-Za-z0-9_$]+,accentColor:[A-Za-z0-9_$]+,enabled:[A-Za-z0-9_$]+,auth:[A-Za-z0-9_$]+,snapshot:\{\.\.\.([A-Za-z0-9_$]+),refresh:[^\n]{0,200}?\},)(invalidateCaches:[^\n]{0,400}?textGeneration:yield\*[A-Za-z0-9_$]+\(\{instanceId:[A-Za-z0-9_$]+,settings:([A-Za-z0-9_$]+),)",
+    )
+    .ok()?;
+    replace_unique(source, "acp_snapshot_for_cwd", &driver_ret_re, |caps| {
+        let before = &caps[1];
+        let snap_var = &caps[2];
+        let after = &caps[3];
+        let settings_var = &caps[4];
+        format!(
+            "{before}...({settings_var}.source===`local`&&/^(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({settings_var}.commandPath.split(/[\\\\/]/).pop()??``)&&__t3jcodeHasExp({settings_var}.commandArgs)?{{snapshotForCwd:__cwd=>{snap_var}.getSnapshot.pipe({map_fn}(__s=>({{...__s,skills:__t3jcodeMergeWorkspaceSkills(__s.skills,__cwd)}})))}}:{{}}),{after}"
+        )
+    })
+    .ok()
+}
+
 /// Applies the requested T3 `server.asar` experiment patches atomically with clean upstream backup.
 ///
 /// Always sources the clean JS from `server.asar` when unpatched (refreshing `.t3jcode-bak` whenever
@@ -763,14 +804,17 @@ pub fn apply_t3_patch(
     };
 
     // Even if marker capabilities match, re-apply from backup when an older patch lacks the
-    // non-experiment isolation guard (`__t3jcodeHasExp`) or memo-safe model icon helper (`__t3jcodeIconDriver`).
+    // non-experiment isolation guard (`__t3jcodeHasExp`), workspace-scoped skills (`__t3jcodeMergeWorkspaceSkills`),
+    // or memo-safe model icon helper (`__t3jcodeIconDriver`).
     if matches!(inspection.state, T3PatchState::Patched(_)) {
         let needs_exp_gate = (desired.subagents || desired.mcp_exposure)
             && !current_text.contains("__t3jcodeHasExp");
+        let needs_ws_skills = current_text.contains("restamp")
+            && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
         let needs_icon_upgrade = desired.sub_providers
             && find_model_picker_chunk(&current_archive)
                 .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
-        if !needs_exp_gate && !needs_icon_upgrade {
+        if !needs_exp_gate && !needs_ws_skills && !needs_icon_upgrade {
             return Ok(inspection);
         }
     }
