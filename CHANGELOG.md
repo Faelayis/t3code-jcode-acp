@@ -2,6 +2,17 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.3.1] - 2026-12-08
+
+### Features
+
+- [`7735935`](https://github.com/Faelayis/t3code-jcode-acp/commit/773593515c59f87e712c26da1436ef241def724b) Add Antigravity swarm roster labels and live daemon todos sync (@Faelayis)
+
+### Documentation
+
+- [`61edb2d`](https://github.com/Faelayis/t3code-jcode-acp/commit/61edb2d2d52cea7efc1c00ffefbe350ee38cdeaf) Update README and compatibility docs for swarm and extended telemetry (@Faelayis)
+
+**Full Changelog**: [`v0.3.0...v0.3.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.3.0...v0.3.1)
 ## [v0.3.0] - 2026-12-07
 
 ### Features
