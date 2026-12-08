@@ -2,6 +2,34 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.0-beta.2] - 2026-12-08
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Features
+
+- [`d1b36f5`](https://github.com/Faelayis/t3code-jcode-acp/commit/d1b36f5d886ee028ca544f90e4ce31168e73ad9b) Add versioned upstream refs, release compatibility notes, and compat profiles (@Faelayis)
+
+### Fixes
+
+- [`95e40fc`](https://github.com/Faelayis/t3code-jcode-acp/commit/95e40fc336e61c29cbf2885adede26be0075cc57) Handle MCP initialize inline before dispatching follow-up RPCs (@Faelayis)
+- [`3fa4097`](https://github.com/Faelayis/t3code-jcode-acp/commit/3fa40972b14feac56c570d73e50bb22e2b910bcf) Fix Windows clippy warning, CI matrix/paths, and IPC/SEA docs (@Faelayis)
+
+### Maintenance
+
+- [`4acd076`](https://github.com/Faelayis/t3code-jcode-acp/commit/4acd076eff3b2d9b68982827bc58c53b5660ed7e) Wait for initialize response in ask_question bridge test (@Faelayis)
+- [`70bdef0`](https://github.com/Faelayis/t3code-jcode-acp/commit/70bdef0c29ada423d8d07ea985d584cb6451648a) Use Unix sockets for internal proxy IPC (@Faelayis)
+- [`7447730`](https://github.com/Faelayis/t3code-jcode-acp/commit/7447730f58c86aa805eb2b0d995826e81ce1bda8) Reject unsupported T3 versions when patching standalone binaries (@Faelayis)
+- [`e120093`](https://github.com/Faelayis/t3code-jcode-acp/commit/e120093d6bfc18aeba00cf79320f2f9e8e70fda4) Organize compat specs into per-version modules (@Faelayis)
+- [`cdf4ea3`](https://github.com/Faelayis/t3code-jcode-acp/commit/cdf4ea35312e8667a07cdc4cf57ac78458066d4a) Patch standalone T3 SEA runtimes for experiments (@Faelayis)
+- [`ceab837`](https://github.com/Faelayis/t3code-jcode-acp/commit/ceab837de28549fd8fda476169b00f1775fb272f) Restart T3 Code before patching and support all channels (@Faelayis)
+- [`090fd9d`](https://github.com/Faelayis/t3code-jcode-acp/commit/090fd9d353d04b2ca611059864a62720f6995fbc) Avoid artifact download race in release host job (@Faelayis)
+
+**Full Changelog**: [`v0.4.0-beta.1...v0.4.0-beta.2`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.0-beta.1...v0.4.0-beta.2)
 ## [v0.4.0-beta.1] - 2026-12-08
 
 ### Features
