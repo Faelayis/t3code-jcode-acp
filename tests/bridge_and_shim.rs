@@ -1577,18 +1577,22 @@ fn mcp_bridge_exposes_and_relays_ask_question_tool() {
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-06-18\"}}}}"
         )
         .unwrap();
+        stdin.flush().unwrap();
+        let mut l1 = String::new();
+        reader.read_line(&mut l1).unwrap();
+        let init_resp: Value = serde_json::from_str(&l1).unwrap();
+        assert_eq!(init_resp["id"], 1);
+
         writeln!(
             stdin,
             "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{{}}}}"
         )
         .unwrap();
         stdin.flush().unwrap();
-
-        let mut l1 = String::new();
-        reader.read_line(&mut l1).unwrap();
         let mut l2 = String::new();
         reader.read_line(&mut l2).unwrap();
         let list_resp: Value = serde_json::from_str(&l2).unwrap();
+        assert_eq!(list_resp["id"], 2);
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert!(
             tools
