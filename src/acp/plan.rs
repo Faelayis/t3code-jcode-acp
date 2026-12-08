@@ -11,7 +11,7 @@
 // Ref: refs/t3code/packages/provider-acp/src/server/adapter.ts (plans keyed by nativePlanId)
 // Ref: refs/jcode/src/cli/acp.rs (tool_title("todo") == "Updating plan")
 // Ref: refs/jcode/crates/jcode-app-core/src/tool/todo.rs (TodoTool output with Plan:/Goals:/Plan change:)
-// Ref: refs/jcode/crates/jcode-protocol/src/wire/events.rs (SwarmStatus, SwarmPlan)
+// Ref: refs/jcode/crates/jcode-protocol/src/wire/events.rs (SwarmStatus, SwarmPlan, Todos)
 
 use crate::acp::types::{PlanEntry, PlanItemStatus};
 use serde_json::{Value, json};
@@ -344,6 +344,80 @@ impl PlanTracker {
         self.emit_slot_update(session_id, "todo", plan_id, entries)
     }
 
+    /// Translates a J-Code `todos` daemon push event (`ServerEvent::Todos`) into ACP
+    /// `plan_update` / `plan_removed` notifications on the `"todo"` slot.
+    ///
+    /// Keeps the session's todo checklist in sync even when swarm workers update or complete
+    /// items directly in the daemon without the coordinator issuing another `todo` tool call.
+    pub fn emit_todos_snapshot(
+        &mut self,
+        session_id: &str,
+        event: &serde_json::Map<String, Value>,
+    ) -> Vec<Value> {
+        let Some(raw_payload) = event.get("payload") else {
+            return Vec::new();
+        };
+        let parsed_owned;
+        let payload = match raw_payload {
+            Value::String(text) => {
+                let Ok(v) = serde_json::from_str::<Value>(text) else {
+                    return Vec::new();
+                };
+                parsed_owned = v;
+                &parsed_owned
+            }
+            other => other,
+        };
+
+        let entries = match payload {
+            Value::Object(obj) => {
+                if let Some(title) = obj
+                    .get("plan")
+                    .and_then(|v| v.get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.plan_title_by_session
+                        .insert(session_id.to_string(), title.to_string());
+                }
+                let Some(arr) = obj
+                    .get("todos")
+                    .or_else(|| obj.get("items"))
+                    .and_then(Value::as_array)
+                else {
+                    return Vec::new();
+                };
+                if arr.is_empty() {
+                    None
+                } else {
+                    let Some(entries) = to_plan_entries(arr) else {
+                        return Vec::new();
+                    };
+                    Some(entries)
+                }
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    None
+                } else {
+                    let Some(entries) = to_plan_entries(arr) else {
+                        return Vec::new();
+                    };
+                    Some(entries)
+                }
+            }
+            _ => return Vec::new(),
+        };
+
+        let plan_id = self
+            .plan_title_by_session
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| "jcode-plan".to_string());
+        self.emit_slot_update(session_id, "todo", plan_id, entries)
+    }
+
     /// Translates a J-Code `swarm_plan` server event into ACP `plan_update` / `plan_removed`
     /// notifications on an isolated `"swarm_plan"` slot (`planId = "swarm:<swarm_id>"`).
     pub fn emit_swarm_plan(
@@ -478,6 +552,59 @@ impl PlanTracker {
             return Vec::new();
         }
         self.emit_slot_update(session_id, "swarm_status", plan_id, Some(entries))
+    }
+
+    /// Translates an Antigravity on-disk `swarm/members.json` roster into ACP `plan_update` /
+    /// `plan_removed` notifications on an isolated `"agy_swarm"` slot (`planId = "agy-swarm"`).
+    ///
+    /// Skips the `"coordinator"` member and sorts workers deterministically by handle.
+    pub fn emit_agy_swarm_members(
+        &mut self,
+        session_id: &str,
+        roster: &serde_json::Map<String, Value>,
+    ) -> Vec<Value> {
+        let Some(members) = roster.get("members").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let plan_id = "agy-swarm".to_string();
+        let mut names: Vec<&String> = members.keys().collect();
+        names.sort();
+        let entries: Vec<PlanEntry> = names
+            .into_iter()
+            .filter_map(|name| {
+                let obj = members.get(name)?.as_object()?;
+                if obj.get("role").and_then(Value::as_str) == Some("coordinator") {
+                    return None;
+                }
+                let killed = obj.get("killed").and_then(Value::as_bool).unwrap_or(false)
+                    || obj.get("desired_state").and_then(Value::as_str) == Some("KILLED")
+                    || obj.get("phase").and_then(Value::as_str) == Some("KILLED");
+                let stopped = obj.get("desired_state").and_then(Value::as_str) == Some("STOPPED")
+                    || obj.get("phase").and_then(Value::as_str) == Some("STOPPED");
+                let parked = matches!(
+                    obj.get("wake_mode").and_then(Value::as_str),
+                    Some("mentions" | "anything")
+                );
+                let (state_label, status) = if killed {
+                    ("killed", PlanItemStatus::Cancelled)
+                } else if stopped {
+                    ("stopped", PlanItemStatus::Completed)
+                } else if parked {
+                    ("waiting", PlanItemStatus::Pending)
+                } else {
+                    ("working", PlanItemStatus::InProgress)
+                };
+                Some(PlanEntry {
+                    content: format!("@{name} ({state_label})"),
+                    status,
+                    priority: "medium".to_string(),
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return self.emit_slot_update(session_id, "agy_swarm", plan_id, None);
+        }
+        self.emit_slot_update(session_id, "agy_swarm", plan_id, Some(entries))
     }
 
     /// Emits `plan_removed` / `plan_update` for a single `(session_id, slot)` with deduplication.

@@ -623,6 +623,11 @@ impl ProxyState {
                     .unwrap_or("unknown");
                 self.token_tracker.record_kv_cache_miss(session_id, reason);
             }
+            Some("todos") => {
+                for msg in self.plan_tracker.emit_todos_snapshot(session_id, event) {
+                    self.emit_json(&msg);
+                }
+            }
             Some("swarm_plan") => {
                 for msg in self.plan_tracker.emit_swarm_plan(session_id, event) {
                     self.emit_json(&msg);
@@ -706,6 +711,13 @@ impl ProxyState {
             "prompt_usage" => {
                 if let Some(usage) = tap_msg.get("usage").filter(|u| u.is_object()).cloned() {
                     self.token_tracker.record_sideband_prompt_usage(&sid, usage);
+                }
+            }
+            "agy_swarm_members" => {
+                if let Some(roster) = tap_msg.get("roster").and_then(Value::as_object) {
+                    for msg in self.plan_tracker.emit_agy_swarm_members(&sid, roster) {
+                        self.emit_json(&msg);
+                    }
                 }
             }
             _ => {}

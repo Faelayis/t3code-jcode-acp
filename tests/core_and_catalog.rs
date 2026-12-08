@@ -1470,4 +1470,85 @@ fn plan_tracker_isolates_todo_swarm_plan_and_swarm_status_slots() {
     }));
     assert_eq!(cleared_todo.len(), 1);
     assert_eq!(cleared_todo[0]["params"]["update"]["planId"], "Main Plan");
+
+    // 5. Antigravity on-disk members.json emits on isolated `agy-swarm` slot.
+    let agy_roster = json!({
+        "title": "Swarm Test",
+        "members": {
+            "coordinator": { "role": "coordinator", "phase": "RUNNING" },
+            "zeta": { "role": "worker", "phase": "RUNNING", "killed": false },
+            "alpha": { "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "beta": { "role": "worker", "phase": "STOPPED", "killed": false },
+            "gamma": { "role": "worker", "killed": true }
+        }
+    });
+    let agy_out = plan.emit_agy_swarm_members("s1", agy_roster.as_object().unwrap());
+    assert_eq!(agy_out.len(), 1);
+    assert_eq!(
+        agy_out[0]["params"]["update"]["plan"]["planId"],
+        "agy-swarm"
+    );
+    let agy_entries = agy_out[0]["params"]["update"]["plan"]["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(agy_entries.len(), 4);
+    assert_eq!(agy_entries[0]["content"], "@alpha (waiting)");
+    assert_eq!(agy_entries[0]["status"], "pending");
+    assert_eq!(agy_entries[1]["content"], "@beta (stopped)");
+    assert_eq!(agy_entries[1]["status"], "completed");
+    assert_eq!(agy_entries[2]["content"], "@gamma (killed)");
+    assert_eq!(agy_entries[2]["status"], "cancelled");
+    assert_eq!(agy_entries[3]["content"], "@zeta (working)");
+    assert_eq!(agy_entries[3]["status"], "in_progress");
+    // Deduplicates identical roster.
+    assert!(
+        plan.emit_agy_swarm_members("s1", agy_roster.as_object().unwrap())
+            .is_empty()
+    );
+
+    // 6. Daemon `todos` push snapshot updates the `todo` slot (title + completed items) and clears on empty.
+    let todos_event = json!({
+        "type": "todos",
+        "session_id": "s1",
+        "pushes": true,
+        "payload": json!({
+            "plan": { "title": "Swarm smoke test" },
+            "todos": [
+                { "content": "Report cwd and OS", "status": "completed", "priority": "high" },
+                { "content": "Report jcode version", "status": "completed", "priority": "medium" }
+            ],
+            "goals": []
+        }).to_string()
+    });
+    let todos_out = plan.emit_todos_snapshot("s1", todos_event.as_object().unwrap());
+    assert_eq!(todos_out.len(), 1);
+    assert_eq!(
+        todos_out[0]["params"]["update"]["plan"]["planId"],
+        "Swarm smoke test"
+    );
+    let todo_entries = todos_out[0]["params"]["update"]["plan"]["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(todo_entries.len(), 2);
+    assert_eq!(todo_entries[0]["content"], "Report cwd and OS");
+    assert_eq!(todo_entries[0]["status"], "completed");
+    assert_eq!(todo_entries[1]["status"], "completed");
+    // Deduplicates identical push.
+    assert!(
+        plan.emit_todos_snapshot("s1", todos_event.as_object().unwrap())
+            .is_empty()
+    );
+    // Empty snapshot emits plan_removed for `Swarm smoke test`.
+    let todos_clear = json!({
+        "type": "todos",
+        "session_id": "s1",
+        "payload": "{\"todos\":[],\"plan\":{\"title\":\"Swarm smoke test\"}}"
+    });
+    let cleared = plan.emit_todos_snapshot("s1", todos_clear.as_object().unwrap());
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(
+        cleared[0]["params"]["update"]["sessionUpdate"],
+        "plan_removed"
+    );
+    assert_eq!(cleared[0]["params"]["update"]["planId"], "Swarm smoke test");
 }

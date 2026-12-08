@@ -1128,6 +1128,65 @@ fn agy_shim_sideband_tap_parsing_and_event_extraction() {
     assert_eq!(resp_val["kind"], "prompt_usage");
     assert_eq!(resp_val["usage"]["inputTokens"], 12400);
     assert!(!pending.contains("7"));
+
+    // Normalizes Antigravity swarm tool call titles and reads on-disk members.json
+    use t3code_jcode_acp::bridge::agy_shim::read_agy_swarm_roster_tap_event;
+    let swarm_add = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Run swarm","rawInput":{"action":"add","name":"tester"}}}}"#,
+        &mut pending,
+    )
+    .expect("should tap swarm add tool_call");
+    let swarm_add_val: Value = serde_json::from_str(&swarm_add).unwrap();
+    assert_eq!(swarm_add_val["update"]["title"], "Add swarm worker @tester");
+
+    let swarm_title = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"tool_call","toolCallId":"c2","title":"Run swarm","rawInput":{"action":"title","title":"Swarm Test"}}}}"#,
+        &mut pending,
+    )
+    .expect("should tap swarm title tool_call");
+    let swarm_title_val: Value = serde_json::from_str(&swarm_title).unwrap();
+    assert_eq!(
+        swarm_title_val["update"]["title"],
+        "Set swarm title \"Swarm Test\""
+    );
+
+    let read_board = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"tool_call","toolCallId":"c3","title":"Run read_board","rawInput":{"since":2}}}}"#,
+        &mut pending,
+    )
+    .expect("should tap read_board");
+    let read_board_val: Value = serde_json::from_str(&read_board).unwrap();
+    assert_eq!(read_board_val["update"]["title"], "Read swarm board");
+
+    let post_msg = extract_agy_tap_event(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-1","update":{"sessionUpdate":"tool_call","toolCallId":"c4","title":"Run post_message","rawInput":{"text":"done"}}}}"#,
+        &mut pending,
+    )
+    .expect("should tap post_message");
+    let post_msg_val: Value = serde_json::from_str(&post_msg).unwrap();
+    assert_eq!(post_msg_val["update"]["title"], "Post to swarm board");
+
+    let tmp = make_temp_dir("t3j-agy-swarm-roster");
+    let members_path = tmp
+        .join("antigravity-acp")
+        .join("brain")
+        .join("sess-123")
+        .join(".system_generated")
+        .join("swarm")
+        .join("members.json");
+    fs::create_dir_all(members_path.parent().unwrap()).unwrap();
+    fs::write(
+        &members_path,
+        r#"{"title":"Swarm Test","members":{"coordinator":{"role":"coordinator"},"tester":{"role":"worker","phase":"RUNNING","wake_mode":"mentions","killed":false}}}"#,
+    )
+    .unwrap();
+    let roster_line =
+        read_agy_swarm_roster_tap_event(&tmp, "sess-123").expect("should read valid members.json");
+    let roster_val: Value = serde_json::from_str(&roster_line).unwrap();
+    assert_eq!(roster_val["kind"], "agy_swarm_members");
+    assert_eq!(roster_val["roster"]["title"], "Swarm Test");
+    assert!(read_agy_swarm_roster_tap_event(&tmp, "../escape").is_none());
+    let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]

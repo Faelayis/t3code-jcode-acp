@@ -115,6 +115,234 @@ pub fn track_inbound_prompt_request(line: &str, pending_prompt_ids: &mut HashSet
     }
 }
 
+// Ref: refs/t3code/apps/server/src/provider/acp/AntigravityProtocol.ts (swarm tool titles)
+// Ref: refs/t3code/apps/server/src/provider/acp/AntigravityChildWork.ts (members.json path & roster)
+/// Normalizes Antigravity native swarm tool call titles (`swarm`, `post_message`, `read_board`,
+/// `swarm_wait`) to match T3 Code's built-in Antigravity presentation. Returns `true` when the
+/// update represents an Antigravity swarm tool call.
+pub fn normalize_agy_swarm_tool_update(update: &mut Value) -> bool {
+    let Some(obj) = update.as_object_mut() else {
+        return false;
+    };
+    let su = obj.get("sessionUpdate").and_then(Value::as_str);
+    if !matches!(su, Some("tool_call" | "tool_call_update")) {
+        return false;
+    }
+
+    let meta_swarm = obj
+        .get("_meta")
+        .and_then(|m| m.get("antigravity"))
+        .and_then(|a| a.get("swarm"))
+        .and_then(Value::as_object);
+    let meta_tool = meta_swarm
+        .and_then(|s| s.get("tool"))
+        .and_then(Value::as_str)
+        .filter(|t| matches!(*t, "swarm" | "post_message" | "read_board" | "swarm_wait"))
+        .map(str::to_string);
+    let legacy_tool = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|t| match t {
+            "Run swarm" | "Run swarm?" | "Running swarm" => Some("swarm"),
+            "Run post_message" | "Run post_message?" | "Running post_message" => {
+                Some("post_message")
+            }
+            "Run read_board" | "Run read_board?" | "Running read_board" => Some("read_board"),
+            "Run swarm_wait" | "Run swarm_wait?" | "Running swarm_wait" => Some("swarm_wait"),
+            _ => None,
+        })
+        .map(str::to_string);
+    let Some(tool) = meta_tool.or(legacy_tool) else {
+        return false;
+    };
+
+    let raw_input = obj.get("rawInput").and_then(Value::as_object);
+    let action = meta_swarm
+        .and_then(|s| s.get("action"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            raw_input
+                .and_then(|i| i.get("action"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_ascii_lowercase);
+
+    let clean_handle = |key: &str| -> String {
+        raw_input
+            .and_then(|i| i.get(key))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('@').to_string())
+            .unwrap_or_default()
+    };
+    let clean_channel = || -> String {
+        raw_input
+            .and_then(|i| i.get("channel"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('#').to_string())
+            .unwrap_or_default()
+    };
+
+    let formatted = match tool.as_str() {
+        "swarm" => {
+            let name = clean_handle("name");
+            match action.as_deref() {
+                Some("add") => {
+                    let tasks = raw_input
+                        .and_then(|i| i.get("tasks"))
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let n = raw_input
+                        .and_then(|i| i.get("n"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let count = tasks.max(n);
+                    if count > 1 && !name.is_empty() {
+                        format!("Add {count} swarm workers (@{name}-1..{count})")
+                    } else if count > 1 {
+                        format!("Add {count} swarm workers")
+                    } else if !name.is_empty() {
+                        format!("Add swarm worker @{name}")
+                    } else {
+                        "Add swarm worker".to_string()
+                    }
+                }
+                Some("kill") => {
+                    if !name.is_empty() {
+                        format!("Stop swarm worker @{name}")
+                    } else {
+                        "Stop swarm worker".to_string()
+                    }
+                }
+                Some("status") => "Check swarm status".to_string(),
+                Some("models") => "List swarm models".to_string(),
+                Some("model") => {
+                    let model = raw_input
+                        .and_then(|i| i.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    match (!name.is_empty(), !model.is_empty()) {
+                        (true, true) => format!("Switch @{name} model to {model}"),
+                        (true, false) => format!("Switch swarm model for @{name}"),
+                        (false, true) => format!("Switch swarm model to {model}"),
+                        (false, false) => "Switch swarm model".to_string(),
+                    }
+                }
+                Some("title") => {
+                    let title = raw_input
+                        .and_then(|i| i.get("title"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !title.is_empty() {
+                        format!("Set swarm title \"{title}\"")
+                    } else {
+                        "Set swarm title".to_string()
+                    }
+                }
+                Some("channel") => {
+                    let op = raw_input
+                        .and_then(|i| i.get("op"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let ch = clean_channel();
+                    match (!op.is_empty(), !ch.is_empty()) {
+                        (true, true) => format!("Swarm channel {op} #{ch}"),
+                        (true, false) => format!("Swarm channel {op}"),
+                        _ => "Manage swarm channels".to_string(),
+                    }
+                }
+                Some("join") => {
+                    let swarm = raw_input
+                        .and_then(|i| i.get("swarm"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !swarm.is_empty() {
+                        format!("Join swarm {swarm}")
+                    } else {
+                        "Join swarm".to_string()
+                    }
+                }
+                _ => "Run swarm".to_string(),
+            }
+        }
+        "post_message" => {
+            let ch = clean_channel();
+            if !ch.is_empty() && ch != "main" {
+                format!("Post to #{ch}")
+            } else {
+                "Post to swarm board".to_string()
+            }
+        }
+        "read_board" => {
+            if raw_input
+                .and_then(|i| i.get("status"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                "Read swarm status".to_string()
+            } else {
+                let ch = clean_channel();
+                if !ch.is_empty() && ch != "main" && ch != "*" {
+                    format!("Read #{ch}")
+                } else {
+                    "Read swarm board".to_string()
+                }
+            }
+        }
+        "swarm_wait" => "Wait on swarm board".to_string(),
+        _ => return false,
+    };
+
+    obj.insert("title".to_string(), Value::String(formatted));
+    true
+}
+
+/// Reads Antigravity's on-disk `swarm/members.json` for `agy_session_id` and wraps it as a
+/// sideband `agy_swarm_members` JSON line for `t3code-jcode-acp`.
+pub fn read_agy_swarm_roster_tap_event(
+    profile_root: &Path,
+    agy_session_id: &str,
+) -> Option<String> {
+    let sid = agy_session_id.trim();
+    if sid.is_empty()
+        || !sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let path = profile_root
+        .join("antigravity-acp")
+        .join("brain")
+        .join(sid)
+        .join(".system_generated")
+        .join("swarm")
+        .join("members.json");
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 131_072 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let roster: Value = serde_json::from_str(&raw).ok()?;
+    if !roster.is_object() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "kind": "agy_swarm_members",
+        "roster": roster,
+    }))
+    .ok()
+}
+
 /// Extracts a sideband JSON payload from an `agy acp` stdout line for events that J-Code's
 /// Antigravity runtime drops (`session/update` notifications and `session/prompt` `result.usage`).
 ///
@@ -131,9 +359,9 @@ pub fn extract_agy_tap_event(
     }
 
     if trimmed.contains("\"session/update\"") {
-        let msg: Value = serde_json::from_str(trimmed).ok()?;
+        let mut msg: Value = serde_json::from_str(trimmed).ok()?;
         if msg.get("method").and_then(Value::as_str) == Some("session/update")
-            && let Some(update) = msg.get("params").and_then(|p| p.get("update"))
+            && let Some(update) = msg.get_mut("params").and_then(|p| p.get_mut("update"))
             && let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str)
             && !matches!(
                 kind,
@@ -147,6 +375,7 @@ pub fn extract_agy_tap_event(
                     | "session_info_update"
             )
         {
+            normalize_agy_swarm_tool_update(update);
             return serde_json::to_string(&json!({
                 "kind": "session_update",
                 "update": update,
@@ -794,6 +1023,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         let pending_ids_for_stdout = Arc::clone(&pending_prompt_ids);
         let child_stdin_for_stdout = Arc::clone(&child_stdin_shared);
         let paths_for_stdout = paths.clone();
+        let profile_root_for_stdout = active_profile_dir.clone().unwrap_or_else(|| {
+            non_empty_env("GEMINI_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.home_dir.join(".gemini"))
+        });
 
         // Forward `agy acp` stdout line-by-line back to J-Code; intercept `elicitation/create`
         // requests for T3 Code UI relay and mirror events to the sideband tap when enabled.
@@ -802,6 +1036,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 let mut out_reader = BufReader::new(out);
                 let mut stdout = std::io::stdout().lock();
                 let mut buf = Vec::new();
+                let mut active_agy_swarm_sid: Option<String> = None;
                 while let Ok(n) = out_reader.read_until(b'\n', &mut buf) {
                     if n == 0 {
                         break;
@@ -866,6 +1101,31 @@ pub fn run_cli(args: &[String]) -> i32 {
                         && let Ok(mut pending) = pending_ids_for_stdout.lock()
                         && let Some(tap_line) = extract_agy_tap_event(line, &mut pending)
                     {
+                        let is_swarm_update = line.contains("\"swarm\"")
+                            || line.contains("post_message")
+                            || line.contains("read_board")
+                            || line.contains("swarm_wait");
+                        if is_swarm_update
+                            && let Ok(parsed) = serde_json::from_str::<Value>(line)
+                            && let Some(agy_sid) = parsed
+                                .get("params")
+                                .and_then(|p| p.get("sessionId"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        {
+                            active_agy_swarm_sid = Some(agy_sid.to_string());
+                            if let Some(roster_line) =
+                                read_agy_swarm_roster_tap_event(&profile_root_for_stdout, agy_sid)
+                            {
+                                let _ = tx.try_send(roster_line);
+                            }
+                        } else if tap_line.contains("\"prompt_usage\"")
+                            && let Some(ref agy_sid) = active_agy_swarm_sid
+                            && let Some(roster_line) =
+                                read_agy_swarm_roster_tap_event(&profile_root_for_stdout, agy_sid)
+                        {
+                            let _ = tx.try_send(roster_line);
+                        }
                         let _ = tx.try_send(tap_line);
                     }
                     if stdout.write_all(&buf).is_err() || stdout.flush().is_err() {
