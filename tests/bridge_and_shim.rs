@@ -31,6 +31,27 @@ fn bin_exe() -> &'static str {
     env!("CARGO_BIN_EXE_t3code-jcode-acp")
 }
 
+/// Creates a multi-call `agy-shim(.exe)` entrypoint pointing at the compiled test binary.
+///
+/// On Unix we use a symlink instead of `fs::copy` to avoid `ETXTBSY` ("Text file busy")
+/// when parallel test threads fork while a newly copied executable's writable FD is open.
+fn create_agy_shim_exe(dir: &std::path::Path) -> PathBuf {
+    let shim_path = dir.join(if cfg!(windows) {
+        "agy-shim.exe"
+    } else {
+        "agy-shim"
+    });
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(bin_exe(), &shim_path).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(bin_exe(), &shim_path).unwrap();
+    }
+    shim_path
+}
+
 static MOCK_CLI_BUILT: OnceLock<String> = OnceLock::new();
 
 fn mock_cli_exe() -> &'static str {
@@ -197,18 +218,8 @@ fn agy_shim_multicall_injects_mcp_and_skips_gemini_dir_in_jcode_mode() {
     )
     .unwrap();
 
-    // Copy compiled binary as agy-shim(.exe) to test argv[0] multi-call dispatch!
-    let shim_copy = tmp.join(if cfg!(windows) {
-        "agy-shim.exe"
-    } else {
-        "agy-shim"
-    });
-    fs::copy(bin_exe(), &shim_copy).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim_copy, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Symlink (Unix) / copy (Windows) compiled binary as agy-shim(.exe) to test argv[0] multi-call dispatch!
+    let shim_copy = create_agy_shim_exe(&tmp);
 
     // Mode 1: --resolve-profile via argv[0]
     let resolved = Command::new(&shim_copy)
@@ -574,17 +585,7 @@ fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
     )
     .unwrap();
 
-    let shim_copy = tmp.join(if cfg!(windows) {
-        "agy-shim.exe"
-    } else {
-        "agy-shim"
-    });
-    fs::copy(bin_exe(), &shim_copy).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim_copy, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let shim_copy = create_agy_shim_exe(&tmp);
 
     // 1. acp --help and --version pass straight through without runtime flags
     for info_flag in ["--help", "--version"] {
