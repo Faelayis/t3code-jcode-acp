@@ -2167,6 +2167,17 @@ impl UpstreamClient {
     }
 }
 
+fn is_initialize_request(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| {
+            v.get("method")
+                .and_then(|m| m.as_str())
+                .map(|m| m == "initialize")
+        })
+        .unwrap_or(false)
+}
+
 /// Runs the `mcp-bridge` stdio JSON-RPC server loop and returns the process exit code (`0`).
 ///
 /// Resolves the bridge state file via `T3CODE_JCODE_BRIDGE_STATE_PATH` / `JCODE_T3_BRIDGE_STATE_PATH`
@@ -2216,6 +2227,18 @@ pub async fn run_cli() -> i32 {
                 match line_res {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {
+                            continue;
+                        }
+                        if is_initialize_request(&line) {
+                            // Finish handshake inline so protocol_version and session state settle
+                            // before any pipelined follow-up RPCs are dispatched.
+                            tokio::select! {
+                                _ = runtime.handle_message(&line, &state_path) => {}
+                                _ = tokio::signal::ctrl_c() => {
+                                    interrupted = true;
+                                    break;
+                                }
+                            }
                             continue;
                         }
                         let rt = Arc::clone(&runtime);

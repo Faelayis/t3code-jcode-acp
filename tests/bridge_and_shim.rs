@@ -1007,6 +1007,27 @@ fn mcp_bridge_parse_error_2025_06_18_sse_cr_202_204_shutdown_and_delete() {
         let v4: Value = serde_json::from_str(&l4).unwrap();
         assert_eq!(v4["id"], 4);
         assert_eq!(v4["result"]["prompts"], json!([]));
+
+        // 6. Pipelined initialize + ping: initialize settles and responds before ping
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-06-18\"}}}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut l5 = String::new();
+        reader.read_line(&mut l5).unwrap();
+        let v5: Value = serde_json::from_str(&l5).unwrap();
+        assert_eq!(v5["id"], 5);
+        let mut l6 = String::new();
+        reader.read_line(&mut l6).unwrap();
+        let v6: Value = serde_json::from_str(&l6).unwrap();
+        assert_eq!(v6["id"], 6);
     }
 
     let status = active.wait().unwrap();
