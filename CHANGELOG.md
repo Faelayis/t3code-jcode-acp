@@ -2,7 +2,7 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
-## [v0.4.0-beta.3] - 2026-12-08
+## [v0.4.0] - 2026-12-08
 
 ### Compatibility
 
@@ -10,33 +10,51 @@ All notable changes to `t3code-jcode-acp` are documented in this file.
 - **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
 - **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
 
-### Features
+### Maintenance
+
+- [`1ab969c`](https://github.com/Faelayis/t3code-jcode-acp/commit/1ab969c043558586f9994962ac4fe5641ca268a1) Roll Up Prerelease Changelog Sections on Stable Releases (@Faelayis)
+
+**Full Changelog**: [`v0.3.1...v0.4.0`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.3.1...v0.4.0)
+
+<details>
+<summary>Pre-releases (v0.4.0-beta.3, v0.4.0-beta.2, v0.4.0-beta.1)</summary>
+
+### [v0.4.0-beta.3] - 2026-12-08
+
+#### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+#### Features
 
 - [`41cc7a7`](https://github.com/Faelayis/t3code-jcode-acp/commit/41cc7a7b18f226ca48a82aa1ec4d37af1a09204c) Add opt-in automatic T3 restart for experiments (@Faelayis)
 
-### Maintenance
+#### Maintenance
 
 - [`71c5e47`](https://github.com/Faelayis/t3code-jcode-acp/commit/71c5e47f5474452caae58bd152a7e877b4ced834) Avoid ETXTBSY in parallel agy-shim tests (@Faelayis)
 
 **Full Changelog**: [`v0.4.0-beta.2...v0.4.0-beta.3`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.0-beta.2...v0.4.0-beta.3)
-## [v0.4.0-beta.2] - 2026-12-08
 
-### Compatibility
+### [v0.4.0-beta.2] - 2026-12-08
+
+#### Compatibility
 
 - **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
 - **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
 - **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
 
-### Features
+#### Features
 
 - [`d1b36f5`](https://github.com/Faelayis/t3code-jcode-acp/commit/d1b36f5d886ee028ca544f90e4ce31168e73ad9b) Add versioned upstream refs, release compatibility notes, and compat profiles (@Faelayis)
 
-### Fixes
+#### Fixes
 
 - [`95e40fc`](https://github.com/Faelayis/t3code-jcode-acp/commit/95e40fc336e61c29cbf2885adede26be0075cc57) Handle MCP initialize inline before dispatching follow-up RPCs (@Faelayis)
 - [`3fa4097`](https://github.com/Faelayis/t3code-jcode-acp/commit/3fa40972b14feac56c570d73e50bb22e2b910bcf) Fix Windows clippy warning, CI matrix/paths, and IPC/SEA docs (@Faelayis)
 
-### Maintenance
+#### Maintenance
 
 - [`4acd076`](https://github.com/Faelayis/t3code-jcode-acp/commit/4acd076eff3b2d9b68982827bc58c53b5660ed7e) Wait for initialize response in ask_question bridge test (@Faelayis)
 - [`70bdef0`](https://github.com/Faelayis/t3code-jcode-acp/commit/70bdef0c29ada423d8d07ea985d584cb6451648a) Use Unix sockets for internal proxy IPC (@Faelayis)
@@ -47,26 +65,30 @@ All notable changes to `t3code-jcode-acp` are documented in this file.
 - [`090fd9d`](https://github.com/Faelayis/t3code-jcode-acp/commit/090fd9d353d04b2ca611059864a62720f6995fbc) Avoid artifact download race in release host job (@Faelayis)
 
 **Full Changelog**: [`v0.4.0-beta.1...v0.4.0-beta.2`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.0-beta.1...v0.4.0-beta.2)
-## [v0.4.0-beta.1] - 2026-12-08
 
-### Features
+### [v0.4.0-beta.1] - 2026-12-08
+
+#### Features
 
 - [`95ae1d7`](https://github.com/Faelayis/t3code-jcode-acp/commit/95ae1d70da73a9405b67eeccaef81479d35c0442) Add beta release channels and prerelease updates (@Faelayis)
 - [`eb8113c`](https://github.com/Faelayis/t3code-jcode-acp/commit/eb8113c05cc1f90d3cf544b67d3aa203d8911908) Add experiment restart prompts and T3 restart support (@Faelayis)
 - [`42370d0`](https://github.com/Faelayis/t3code-jcode-acp/commit/42370d03079914e33fd3844c002904b715722e68) Add per-workspace project skill isolation for experiments and update docs (@Faelayis)
 - [`730068c`](https://github.com/Faelayis/t3code-jcode-acp/commit/730068cab8c903cac16609161cfaadb9552dc6f0) Add opt-in experiments with quota sidebar panel support (@Faelayis)
 
-### Changed
+#### Changed
 
 - [`ee21fdd`](https://github.com/Faelayis/t3code-jcode-acp/commit/ee21fddcd466b98004ed77e871e1509421710584) Remove zero-token phrasing from docs and tests and document concise-copy rule (@Faelayis)
 
-### Maintenance
+#### Maintenance
 
 - [`fbb6dba`](https://github.com/Faelayis/t3code-jcode-acp/commit/fbb6dba545c5e8b235af1dc448bd9dfaa7528436) Cache cargo-dist and Rust build artifacts (@Faelayis)
 - [`7b9d5e4`](https://github.com/Faelayis/t3code-jcode-acp/commit/7b9d5e46762a051469b16a0eac04d73d46ce00a1) Gate experiments UI behind opt-in and document default-behavior invariant (@Faelayis)
 - [`d8913e2`](https://github.com/Faelayis/t3code-jcode-acp/commit/d8913e23217e36b4031152bb7e0b522c258fccb1) Isolate non-experiment patches, fix session/load skill sync, and add memo-safe model icons (@Faelayis)
 
 **Full Changelog**: [`v0.3.1...v0.4.0-beta.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.3.1...v0.4.0-beta.1)
+
+</details>
+
 ## [v0.3.1] - 2026-12-08
 
 ### Features
