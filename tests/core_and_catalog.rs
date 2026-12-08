@@ -1674,7 +1674,8 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
         "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
         "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
         "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
-        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Sde,getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}"
+        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Sde,getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
+        r#"const B7=/(?:^|[\s\0])--remote-debugging-port=/;"#
     );
     let side_file = b"hello-unchanged-bytes";
     write_minimal_asar(
@@ -1731,8 +1732,21 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     )
     .unwrap();
     assert!(patched_js.starts_with("#!/usr/bin/env node\n"));
-    assert!(parse_patch_marker(&patched_js).is_some());
-    assert!(patched_js.contains("T3CODE_JCODE_PATCHED_CAPS"));
+    assert_eq!(
+        parse_patch_marker(&patched_js),
+        Some(vec![
+            "limits".to_string(),
+            "mcp".to_string(),
+            "quota".to_string(),
+            "subagents".to_string(),
+            "subproviders".to_string(),
+        ])
+    );
+    assert!(patched_js.contains(
+        r#"T3CODE_JCODE_PATCHED_CAPS:"limits,mcp,quota,subagents,subproviders,portdiscovery""#
+    ));
+    assert!(patched_js.contains(r#"agy(?:\.exe)?["']?[\s\0]+acp"#));
+    assert!(!patched_js.contains(r#"/(?:^|[\s\0])--remote-debugging-port=/"#));
     assert!(patched_js.contains("__t3jcodeHasExp"));
     assert!(patched_js.contains("t3code.jcode/subagent"));
     assert!(patched_js.contains("__t3jcodeAttachSubProviders"));
@@ -2270,7 +2284,7 @@ fn sea_round_trip_exact_size_patch_and_revert() {
     // without growing the ELF `.note.node.sea` section.
     let pure_padding = "const __p=/* @__PURE__ */new Set();\n".repeat(400);
     let runtime_js = format!(
-        "{pure_padding}{}",
+        "{pure_padding}{}const B7=/(?:^|[\\s\\0])--remote-debugging-port=/;",
         synthetic_runtime_with_workspace_skills()
     );
     write_minimal_sea_elf(
@@ -2315,7 +2329,10 @@ fn sea_round_trip_exact_size_patch_and_revert() {
     let sea = SeaArchive::open(&bin_path).unwrap();
     let patched_js =
         String::from_utf8(sea.read_asset("runtimeLayer-TEST.mjs").unwrap().unwrap()).unwrap();
-    assert!(patched_js.contains("T3CODE_JCODE_PATCHED_CAPS"));
+    assert!(patched_js.contains(
+        r#"T3CODE_JCODE_PATCHED_CAPS:"limits,mcp,quota,subagents,subproviders,portdiscovery""#
+    ));
+    assert!(patched_js.contains(r#"agy(?:\.exe)?["']?[\s\0]+acp"#));
     assert!(patched_js.contains("__t3jcodeMergeWorkspaceSkills"));
     let patched_picker = fs::read_to_string(&picker_path).unwrap();
     assert!(patched_picker.contains("__t3jcodeIconDriver"));
@@ -2335,6 +2352,72 @@ fn sea_round_trip_exact_size_patch_and_revert() {
 
     // 5. `fit_exact_byte_len` errors cleanly when slot cannot fit.
     assert!(fit_exact_byte_len("const x = 1234567890;", 10).is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t3_patch_upgrades_existing_patch_for_port_discovery() {
+    let tmp = make_temp_dir("asar-portdiscovery-upgrade");
+    let res_dir = tmp.join("resources");
+    fs::create_dir_all(&res_dir).unwrap();
+    let asar_path = res_dir.join("server.asar");
+    let bak_path = res_dir.join("server.asar.t3jcode-bak");
+    let res_str = res_dir.to_string_lossy().into_owned();
+
+    let clean_runtime = format!(
+        "{}const B7=/(?:^|[\\s\\0])--remote-debugging-port=/;",
+        synthetic_runtime_with_workspace_skills()
+    );
+    // Simulate an older patched server.asar: matching marker + __t3jcodeHasExp + workspace skills,
+    // but still carrying the unpatched PortDiscovery regex.
+    let stale_patched = format!(
+        "/*t3jcode-patched:limits,mcp,quota,subagents,subproviders*/\n\
+         const __t3jcodeHasExp=()=>!0;const __t3jcodeMergeWorkspaceSkills=(g)=>g;\n\
+         {clean_runtime}"
+    );
+    write_minimal_asar(
+        &[(
+            "apps/server/dist/runtimeLayer-TEST.mjs",
+            clean_runtime.as_bytes(),
+            true,
+        )],
+        &bak_path,
+    )
+    .unwrap();
+    write_minimal_asar(
+        &[(
+            "apps/server/dist/runtimeLayer-TEST.mjs",
+            stale_patched.as_bytes(),
+            true,
+        )],
+        &asar_path,
+    )
+    .unwrap();
+
+    let mut eff = EffectiveExperiments::default();
+    eff.set_all(true);
+
+    let upgraded = apply_t3_patch(Some(&res_str), &eff, false).unwrap();
+    assert!(
+        upgraded.changed,
+        "older patch missing PortDiscovery must upgrade"
+    );
+    let archive = AsarArchive::open(&asar_path).unwrap();
+    let js = String::from_utf8(
+        archive
+            .read_file("apps/server/dist/runtimeLayer-TEST.mjs")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(js.contains("portdiscovery"));
+    assert!(js.contains(r#"agy(?:\.exe)?["']?[\s\0]+acp"#));
+    assert!(!js.contains(r#"/(?:^|[\s\0])--remote-debugging-port=/"#));
+
+    // Second apply must now be a no-op.
+    let second = apply_t3_patch(Some(&res_str), &eff, false).unwrap();
+    assert!(!second.changed);
 
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -666,6 +666,8 @@ fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
         .env("MOCK_CLI_MODE", "agy")
         .env("MOCK_LOG_PATH", &t3_log)
         .env("GEMINI_API_KEY", "should-be-scrubbed")
+        .env("T3CODE_THREAD_ID", "thread-unpatched")
+        .env_remove("T3CODE_JCODE_PATCHED_CAPS")
         .env_remove("SSH_CONNECTION")
         .env_remove("T3_ACP_MCP_ENDPOINT")
         .env_remove("T3_ACP_MCP_AUTHORIZATION")
@@ -723,6 +725,7 @@ fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
         prof_root.to_string_lossy().as_ref()
     );
     assert!(env_val["agy_env"]["GEMINI_API_KEY"].is_null());
+    assert!(env_val["agy_env"]["T3CODE_THREAD_ID"].is_null());
     assert_eq!(
         env_val["agy_env"]["SSH_CONNECTION"],
         "127.0.0.1 0 127.0.0.1 0"
@@ -751,6 +754,8 @@ fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
         .env("AGY_BIN", mock_cli_exe())
         .env("MOCK_CLI_MODE", "agy")
         .env("MOCK_LOG_PATH", &jcode_log)
+        .env("T3CODE_THREAD_ID", "thread-patched")
+        .env("T3CODE_JCODE_PATCHED_CAPS", "limits,portdiscovery")
         .env_remove("T3_ACP_MCP_ENDPOINT")
         .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
@@ -790,6 +795,17 @@ fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
         assert!(names.contains(&"extra-http"));
         assert!(names.contains(&"extra-stdio"));
     }
+    let jcode_env_line = fs::read_to_string(&jcode_log)
+        .unwrap()
+        .lines()
+        .find(|l| l.contains("\"agy_env\""))
+        .expect("missing jcode agy_env log entry")
+        .to_string();
+    let jcode_env_val: Value = serde_json::from_str(&jcode_env_line).unwrap();
+    assert_eq!(
+        jcode_env_val["agy_env"]["T3CODE_THREAD_ID"],
+        "thread-patched"
+    );
     assert!(
         !fs::read_to_string(&jcode_log)
             .unwrap()

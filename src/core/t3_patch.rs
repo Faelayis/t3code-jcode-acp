@@ -115,6 +115,10 @@ fn read_quota_instance_ids(t3_dir: &Path, global_quota_enabled: bool) -> Vec<Str
 const PATCH_MARKER_PREFIX: &str = "/*t3jcode-patched:";
 /// Suffix of the marker comment embedded at the top of patched `runtimeLayer-*.mjs` chunks.
 const PATCH_MARKER_SUFFIX: &str = "*/";
+/// T3 Code `PortDiscovery` cmdline exclusion regex (Chromium remote-debugging listeners).
+const PORT_DISCOVERY_EXCLUDE_NEEDLE: &str = r#"/(?:^|[\s\0])--remote-debugging-port=/"#;
+/// Expanded `PortDiscovery` cmdline exclusion regex that also ignores `agy acp` internal listeners.
+const PORT_DISCOVERY_EXCLUDE_PATCHED: &str = r#"/(?:^|[\s\0])--remote-debugging-port=|(?:^|[\\/\s\0"'])agy(?:\.exe)?["']?[\s\0]+acp(?:[\s\0]|$)/i"#;
 
 /// Current state of T3 Code's `server.asar` relative to the desired experiment flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,6 +679,14 @@ pub fn patch_runtime_layer_js(
     let caps_csv = tags.join(",");
     let mut out = source.to_string();
 
+    // Expand `PortDiscovery` cmdline exclusion (best-effort) so `agy acp` internal HTTP/gRPC ports
+    // spawned under `jcode` are ignored while keeping `T3CODE_THREAD_ID` intact for real dev servers.
+    let (live_caps_csv, out_after_pd) = match patch_port_discovery_agy_acp(&out) {
+        Some(updated) => (format!("{caps_csv},portdiscovery"), updated),
+        None => (caps_csv.clone(), out),
+    };
+    out = out_after_pd;
+
     // 1. Always inject `T3CODE_JCODE_PATCHED_CAPS` into spawned `t3code-jcode-acp` processes
     //    so the proxy knows with certainty whether the live T3 server loaded this patch.
     let spawn_re = Regex::new(
@@ -687,7 +699,7 @@ pub fn patch_runtime_layer_js(
         let env_var = &caps[5];
         let needle = format!(",env:{env_var},shell:!1");
         let replacement = format!(
-            ",env:/(?:^|[\\\\/])(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({cmd_var})?{{...{env_var},T3CODE_JCODE_PATCHED_CAPS:\"{caps_csv}\"}}:{env_var},shell:!1"
+            ",env:/(?:^|[\\\\/])(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({cmd_var})?{{...{env_var},T3CODE_JCODE_PATCHED_CAPS:\"{live_caps_csv}\"}}:{env_var},shell:!1"
         );
         full.replacen(&needle, &replacement, 1)
     })?;
@@ -1056,6 +1068,19 @@ pub fn patch_model_picker_model_icons(source: &str) -> Result<String, String> {
 /// Scans workspace-local skill folders for `cwd` and merges them ahead of global skills.
 const WORKSPACE_SKILLS_HELPER_JS: &str = r#"const __t3jcodeMergeWorkspaceSkills=(__global,__cwd)=>{try{const __g=Array.isArray(__global)?__global:[];if(typeof __cwd!==`string`||!__cwd.trim())return __g;const __fs=process.getBuiltinModule?.(`node:fs`),__path=process.getBuiltinModule?.(`node:path`);if(!__fs||!__path)return __g;const __dirs=[[`.jcode`,`skills`],[`.agents`,`skills`],[`.claude`,`skills`],[`.claude`,`commands`],[`.codex`,`skills`],[`.gemini`,`skills`],[`.cursor`,`skills`],[`.opencode`,`skills`]];const __seen=new Set(),__out=[];const __fm=(__txt)=>{const __m=/^---\r?\n([\s\S]*?)\r?\n---/.exec(__txt);if(!__m)return{};let __n=``,__d=``;for(const __ln of __m[1].split(/\r?\n/)){const __i=__ln.indexOf(`:`);if(__i<=0)continue;const __k=__ln.slice(0,__i).trim().toLowerCase(),__v=__ln.slice(__i+1).trim().replace(/^["']|["']$/g,``);if(__k===`name`&&__v)__n=__v;else if(__k===`description`&&__v)__d=__v;}return{name:__n,description:__d}};for(const __parts of __dirs){const __root=__path.join(__cwd,...__parts);let __ents;try{__ents=__fs.readdirSync(__root,{withFileTypes:!0})}catch{continue}for(const __ent of __ents){let __file=``,__fallback=``;if(__ent.isDirectory()||__ent.isSymbolicLink()){const __cand=__path.join(__root,__ent.name,`SKILL.md`);try{if(__fs.statSync(__cand).isFile()){__file=__cand;__fallback=__ent.name}}catch{}}else if(__ent.isFile()&&/\.md$/i.test(__ent.name)&&!/^(?:readme|skill)\.md$/i.test(__ent.name)){__file=__path.join(__root,__ent.name);__fallback=__ent.name.replace(/\.md$/i,``)}if(!__file)continue;let __raw=``;try{__raw=__fs.readFileSync(__file,`utf8`)}catch{continue}const __meta=__fm(__raw),__name=(__meta.name||__fallback).trim();if(!__name)continue;const __key=__name.toLowerCase();if(__seen.has(__key))continue;__seen.add(__key);__out.push({name:__name,...__meta.description?{description:__meta.description}:{},path:__file,scope:`project`,enabled:!0})}}for(const __s of __g){const __key=String(__s?.name??``).trim().toLowerCase();if(!__key||__seen.has(__key))continue;__seen.add(__key);__out.push(__s)}return __out}catch{return Array.isArray(__global)?__global:[]}};"#;
 
+/// Expands T3 Code's `PortDiscovery` cmdline exclusion regex so `agy acp` internal HTTP/gRPC
+/// listeners spawned under `jcode` are not misclassified as agent-launched dev servers.
+fn patch_port_discovery_agy_acp(source: &str) -> Option<String> {
+    if source.matches(PORT_DISCOVERY_EXCLUDE_NEEDLE).count() != 1 {
+        return None;
+    }
+    Some(source.replacen(
+        PORT_DISCOVERY_EXCLUDE_NEEDLE,
+        PORT_DISCOVERY_EXCLUDE_PATCHED,
+        1,
+    ))
+}
+
 /// Attaches `snapshotForCwd` to `AcpRegistryDriver`'s returned `ProviderInstance` (gated by
 /// `__t3jcodeHasExp(commandArgs)`) so experiment instances get per-project workspace skills.
 fn patch_workspace_skills_snapshot(source: &str) -> Option<String> {
@@ -1148,10 +1173,11 @@ pub fn apply_t3_patch(
             && !current_text.contains("__t3jcodeHasExp");
         let needs_ws_skills = current_text.contains("restamp")
             && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
+        let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
         let needs_icon_upgrade = desired.sub_providers
             && find_model_picker_chunk(&current_archive)
                 .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
-        if !needs_exp_gate && !needs_ws_skills && !needs_icon_upgrade {
+        if !needs_exp_gate && !needs_ws_skills && !needs_port_discovery && !needs_icon_upgrade {
             return Ok(inspection);
         }
     }
@@ -1317,10 +1343,11 @@ fn apply_t3_sea_patch(
             && !current_text.contains("__t3jcodeHasExp");
         let needs_ws_skills = current_text.contains("restamp")
             && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
+        let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
         let needs_icon_upgrade = desired.sub_providers
             && find_disk_model_picker_chunk(client_assets_dir)
                 .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
-        if !needs_exp_gate && !needs_ws_skills && !needs_icon_upgrade {
+        if !needs_exp_gate && !needs_ws_skills && !needs_port_discovery && !needs_icon_upgrade {
             return Ok(T3PatchReport {
                 asar_path: Some(binary_path.to_path_buf()),
                 backup_path: Some(bak_path.to_path_buf()),
@@ -1707,6 +1734,18 @@ mod tests {
         assert!(
             err.contains("below minimum supported version"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn port_discovery_patch_expands_remote_debugging_regex_once() {
+        let src = r#"const B7=/(?:^|[\s\0])--remote-debugging-port=/;"#;
+        let patched = patch_port_discovery_agy_acp(src).expect("should patch unique regex");
+        assert!(patched.contains(PORT_DISCOVERY_EXCLUDE_PATCHED));
+        assert!(!patched.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE));
+        assert!(
+            patch_port_discovery_agy_acp(&patched).is_none(),
+            "re-patching must be a no-op"
         );
     }
 }

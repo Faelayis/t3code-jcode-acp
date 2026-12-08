@@ -107,6 +107,7 @@ fn run_mock_agy(args: &[String], log_path: Option<&str>) {
                 "GEMINI_HOME": std::env::var("GEMINI_HOME").ok(),
                 "GEMINI_API_KEY": std::env::var("GEMINI_API_KEY").ok(),
                 "SSH_CONNECTION": std::env::var("SSH_CONNECTION").ok(),
+                "T3CODE_THREAD_ID": std::env::var("T3CODE_THREAD_ID").ok(),
             }
         }))
         .unwrap_or_default(),

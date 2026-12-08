@@ -1021,6 +1021,13 @@ pub fn run_cli(args: &[String]) -> i32 {
     if scrub_env {
         apply_scrubbed_antigravity_env_std(&mut cmd);
     }
+    // Strip `T3CODE_THREAD_ID` unless the live T3 server advertises the `PortDiscovery` patch,
+    // preventing `agy acp` internal HTTP/gRPC ports from appearing as dev servers in T3 Code.
+    let port_discovery_patched = crate::core::t3_patch::read_live_patched_caps_from_env()
+        .is_some_and(|caps| caps.iter().any(|c| c == "portdiscovery"));
+    if is_acp_command && !is_info_flag && !port_discovery_patched {
+        cmd.env_remove("T3CODE_THREAD_ID");
+    }
     cmd.args(&final_args);
     for (k, v) in extra_env {
         cmd.env(k, v);
