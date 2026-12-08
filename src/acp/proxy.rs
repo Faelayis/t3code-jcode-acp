@@ -4946,6 +4946,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
     // can stream real `agy acp` updates that J-Code's Antigravity runtime otherwise drops.
     let (tap_tx, mut tap_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let mut tap_listener_task: Option<tokio::task::JoinHandle<()>> = None;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut ipc_socket_paths: Vec<PathBuf> = Vec::new();
     if isolated_socket_enabled {
         #[cfg(unix)]

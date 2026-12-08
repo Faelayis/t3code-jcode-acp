@@ -13,8 +13,8 @@ on:
       - "dist-workspace.toml"
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
-      - "refs/t3code"
-      - "refs/jcode"
+      - "refs/t3code/**"
+      - "refs/jcode/**"
   pull_request:
     paths:
       - "src/**"
@@ -25,8 +25,8 @@ on:
       - "dist-workspace.toml"
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
-      - "refs/t3code"
-      - "refs/jcode"
+      - "refs/t3code/**"
+      - "refs/jcode/**"
   workflow_dispatch:
 
 permissions:
@@ -73,7 +73,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
       - name: Build mock CLI example
         run: cargo build --example mock_cli
       - name: Run test suite
