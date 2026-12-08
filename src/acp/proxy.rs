@@ -69,13 +69,16 @@ use crate::acp::types::{
 use crate::bridge::agy_shim::AGY_EVENT_TAP_ENV;
 use crate::bridge::elicitation::{
     ElicitationRelayRequest, ElicitationRelayResponse, MAX_ELICITATION_LINE_BYTES,
-    client_supports_form_elicitation, read_bounded_line_async,
+    build_ask_question_elicitation_params, client_supports_form_elicitation,
+    read_bounded_line_async,
 };
 use crate::bridge::mcp_state::{
     ExtraMcpServer, find_header_ignore_case, merge_headers_case_insensitive, parse_acp_mcp_servers,
     read_configured_jcode_mcp_names_for_cwd,
 };
-use crate::commands::experiments::format_patch_state;
+use crate::commands::experiments::{
+    disable_experiments_completely, format_patch_state, spawn_detached_t3_restart,
+};
 use crate::commands::setup::clear_model_caches;
 use crate::core::config::{
     AcpConfigPatch, EffectiveExperiments, normalize_provider_id_list, parse_experiment_args,
@@ -368,6 +371,31 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Extracts the chosen action (`"restart"`, `"disable"`, or `"continue"`) from T3 Code's
+/// JSON-RPC response to the unpatched-`--experiment` Ask UI `elicitation/create` prompt.
+pub fn parse_experiment_ask_action(msg: &Value) -> &'static str {
+    let Some(result) = msg.get("result") else {
+        return "continue";
+    };
+    if result.get("action").and_then(|v| v.as_str()) != Some("accept") {
+        return "continue";
+    }
+    let choice = result
+        .get("content")
+        .and_then(|c| c.get("action"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if choice == "restart" || choice.contains("restart") && !choice.contains("without") {
+        "restart"
+    } else if choice == "disable" || choice.contains("disable") {
+        "disable"
+    } else {
+        "continue"
+    }
+}
+
 /// Incoming interactive prompt request forwarded from the loopback TCP listener to the main
 /// `ProxyState` select loop.
 struct IncomingElicitation {
@@ -571,6 +599,13 @@ struct ProxyState {
     live_patched_caps: Vec<String>,
     /// Optional one-time notice shown on the first `session/prompt` when auto-patch needs a T3 restart.
     pending_restart_notice: Option<String>,
+    /// Whether to show a one-time interactive Ask UI (`elicitation/create`) on the first `session/prompt`
+    /// when `--experiment` is enabled without a live patched T3 server.
+    pending_experiment_action_prompt: bool,
+    /// JSON-RPC request ID key for the active internal experiment Ask UI elicitation, if any.
+    experiment_elicit_id: Option<String>,
+    /// Held first `session/prompt` `(transformed_msg, session_id, prompt_id)` awaiting the experiment Ask UI answer.
+    held_experiment_prompt: Option<(Value, String, Value)>,
     /// Last time `<jcode_dir>/t3-quota.json` was refreshed for T3's sidebar `/usage` panel.
     last_quota_refresh: Option<std::time::Instant>,
     /// Unbounded channel sender feeding serialized JSON-RPC lines to the stdout writer task.
@@ -957,6 +992,160 @@ impl ProxyState {
         let _ = atomic_write_json_pretty(&self.bridge_state_path, &payload);
     }
 
+    /// Consumes an inbound JSON-RPC response from T3 Code if it matches our internal one-time
+    /// unpatched-`--experiment` Ask UI elicitation.
+    ///
+    /// Returns `None` if `msg` is not a response to the experiment Ask UI; `Some(Some(prompt))`
+    /// when the held `session/prompt` should now be forwarded to `jcode acp`; or `Some(None)`
+    /// when T3 Code is restarting and the prompt was completed synthetically.
+    fn handle_experiment_elicitation_response(&mut self, msg: &Value) -> Option<Option<Value>> {
+        if msg.get("method").is_some() {
+            return None;
+        }
+        let expected_id = self.experiment_elicit_id.as_deref()?;
+        let id_key = msg.get("id").and_then(json_id_key)?;
+        if id_key != expected_id {
+            return None;
+        }
+        self.experiment_elicit_id = None;
+        let (held_prompt, sid, prompt_id) = self.held_experiment_prompt.take()?;
+
+        match parse_experiment_ask_action(msg) {
+            "restart" => {
+                let needs_apply = !matches!(
+                    inspect_t3_patch(
+                        self.experiments.t3_resources_dir.as_deref(),
+                        &self.experiments
+                    )
+                    .state,
+                    T3PatchState::Patched(_)
+                );
+                match spawn_detached_t3_restart(
+                    self.experiments.t3_resources_dir.as_deref(),
+                    needs_apply,
+                ) {
+                    Ok(()) => {
+                        let label = if needs_apply {
+                            "Patching & restarting T3 Code..."
+                        } else {
+                            "Restarting T3 Code..."
+                        };
+                        self.emit_chat_chunk(&sid, &format!("> 🔄 **Experiments:** {label}\n\n"));
+                        self.emit_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt_id,
+                            "result": { "stopReason": "end_turn" },
+                        }));
+                        Some(None)
+                    }
+                    Err(err) => {
+                        self.emit_chat_chunk(
+                            &sid,
+                            &format!(
+                                "> ⚠️ **Experiments:** Could not restart automatically ({err}). Continuing in fallback mode.\n\n"
+                            ),
+                        );
+                        Some(Some(held_prompt))
+                    }
+                }
+            }
+            "disable" => {
+                match disable_experiments_completely(&self.paths) {
+                    Ok(summary) => {
+                        self.experiments = EffectiveExperiments::default();
+                        self.emit_chat_chunk(&sid, &format!("> ✅ **Experiments:** {summary}\n\n"));
+                    }
+                    Err(err) => {
+                        self.emit_chat_chunk(
+                            &sid,
+                            &format!("> ⚠️ **Experiments:** Failed to disable ({err}).\n\n"),
+                        );
+                    }
+                }
+                Some(Some(held_prompt))
+            }
+            _ => Some(Some(held_prompt)),
+        }
+    }
+
+    /// Emits a one-time reverse `elicitation/create` Ask UI when `--experiment` is active without a
+    /// live patched T3 server, holding `transformed` until the user picks an action.
+    fn maybe_emit_experiment_ask_ui(
+        &mut self,
+        sid: &str,
+        prompt_id: Value,
+        transformed: Value,
+    ) -> Option<Value> {
+        if !self.pending_experiment_action_prompt {
+            return Some(transformed);
+        }
+        self.pending_experiment_action_prompt = false;
+        if !self.client_supports_form_elicitation || sid.is_empty() {
+            return Some(transformed);
+        }
+        let patched_on_disk = matches!(
+            inspect_t3_patch(
+                self.experiments.t3_resources_dir.as_deref(),
+                &self.experiments
+            )
+            .state,
+            T3PatchState::Patched(_)
+        );
+        let restart_label = if patched_on_disk {
+            "Restart T3 Code"
+        } else {
+            "Patch & Restart T3 Code"
+        };
+        let args = json!({
+            "message": "Experiments (--experiment) is enabled, but the live T3 Code server is running unpatched.",
+            "questions": [{
+                "id": "action",
+                "header": "Experiments",
+                "question": "How would you like to handle the unpatched T3 server.asar?",
+                "options": [
+                    {
+                        "value": "restart",
+                        "label": restart_label,
+                        "description": "Applies server.asar patch if needed and restarts T3 Code (reloads all open chats)."
+                    },
+                    {
+                        "value": "continue",
+                        "label": "Continue without restart",
+                        "description": "Proceed in safe fallback mode until T3 Code is restarted."
+                    },
+                    {
+                        "value": "disable",
+                        "label": "Disable --experiment",
+                        "description": "Removes --experiment from T3 settings.json, resets acp-config.json, and reverts any patch."
+                    }
+                ]
+            }]
+        });
+        let Ok((mut params, _)) = build_ask_question_elicitation_params(&args) else {
+            return Some(transformed);
+        };
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
+        }
+        self.next_elicitation_seq = self.next_elicitation_seq.wrapping_add(1);
+        let req_id = Value::String(format!(
+            "t3code-jcode-exp-elicit-{}",
+            self.next_elicitation_seq
+        ));
+        let Some(id_key) = json_id_key(&req_id) else {
+            return Some(transformed);
+        };
+        self.experiment_elicit_id = Some(id_key);
+        self.held_experiment_prompt = Some((transformed, sid.to_string(), prompt_id));
+        self.emit_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "elicitation/create",
+            "params": params,
+        }));
+        None
+    }
+
     /// Consumes an inbound JSON-RPC response from T3 Code if it matches an outstanding reverse
     /// `elicitation/create` request emitted by this proxy.
     fn handle_inbound_response(&mut self, msg: &Value) -> bool {
@@ -979,6 +1168,14 @@ impl ProxyState {
     /// Cancels all pending reverse `elicitation/create` requests belonging to `session_id` so
     /// waiting `mcp-bridge` / `agy-shim` callers unblock immediately on `session/cancel` or `close`.
     fn cancel_pending_elicitations_for_session(&mut self, session_id: &str) {
+        if self
+            .held_experiment_prompt
+            .as_ref()
+            .is_some_and(|(_, sid, _)| sid == session_id)
+        {
+            self.held_experiment_prompt = None;
+            self.experiment_elicit_id = None;
+        }
         let matching_keys: Vec<String> = self
             .pending_elicitations
             .iter()
@@ -4500,26 +4697,35 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
     let experiments = resolve_effective_experiments(&acp_cfg_boot, cli_exp_spec.as_deref());
     let live_patched_caps = read_live_patched_caps_from_env().unwrap_or_default();
     let mut pending_restart_notice: Option<String> = None;
+    let mut pending_experiment_action_prompt = false;
 
-    if experiments.auto_patch && experiments.needs_asar_patch() && live_patched_caps.is_empty() {
-        match apply_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments, false) {
-            Ok(report) if report.changed => {
-                pending_restart_notice = Some(format!(
-                    "Auto-patched T3 server.asar [{}] — restart T3 Code once to activate full UI support (falling back safely until restart).",
-                    experiments.active_feature_tags().join(", ")
-                ));
+    if experiments.needs_asar_patch() && live_patched_caps.is_empty() {
+        pending_experiment_action_prompt = true;
+        if experiments.auto_patch {
+            match apply_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments, false) {
+                Ok(report) if report.changed => {
+                    pending_restart_notice = Some(format!(
+                        "Auto-patched T3 server.asar [{}] — restart T3 Code once to activate full UI support (falling back safely until restart).",
+                        experiments.active_feature_tags().join(", ")
+                    ));
+                }
+                Ok(report) if matches!(report.state, T3PatchState::Patched(_)) => {
+                    pending_restart_notice = Some(
+                        "T3 server.asar patch is ready on disk — restart T3 Code once to activate full UI support.".to_string(),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    pending_restart_notice = Some(format!(
+                        "Experiment auto-patch deferred ({err}). Close T3 Code and run `t3code-jcode-acp experiments apply` once."
+                    ));
+                }
             }
-            Ok(report) if matches!(report.state, T3PatchState::Patched(_)) => {
-                pending_restart_notice = Some(
-                    "T3 server.asar patch is ready on disk — restart T3 Code once to activate full UI support.".to_string(),
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                pending_restart_notice = Some(format!(
-                    "Experiment auto-patch deferred ({err}). Close T3 Code and run `t3code-jcode-acp experiments apply` once."
-                ));
-            }
+        } else {
+            pending_restart_notice = Some(
+                "`--experiment` is enabled, but T3 Code's `server.asar` is not patched in this running server (falling back safely)."
+                    .to_string(),
+            );
         }
     }
 
@@ -4854,6 +5060,9 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         experiments,
         live_patched_caps,
         pending_restart_notice,
+        pending_experiment_action_prompt,
+        experiment_elicit_id: None,
+        held_experiment_prompt: None,
         last_quota_refresh: None,
         out_tx,
     };
@@ -4890,6 +5099,16 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                         }
                         if let Ok(raw_msg) = serde_json::from_str::<Value>(&line) {
                             // 0. Resolve responses from T3 Code to reverse `elicitation/create` requests.
+                            if let Some(release_prompt) =
+                                state.handle_experiment_elicitation_response(&raw_msg)
+                            {
+                                if let Some(prompt_msg) = release_prompt
+                                    && let Ok(serialized) = serde_json::to_string(&prompt_msg)
+                                {
+                                    write_to_child(&mut child_stdin, &serialized).await;
+                                }
+                                continue;
+                            }
                             if state.handle_inbound_response(&raw_msg) {
                                 continue;
                             }
@@ -4935,7 +5154,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             // 4. Warn and reset stale `agy` state if another process switched accounts.
                             state.notify_if_account_switched_externally(&parsed);
                             // 5. Rewrite MCP arrays, `provider`/`model`/`reasoning_effort` requests.
-                            let transformed = state.transform_inbound(parsed);
+                            let mut transformed = state.transform_inbound(parsed);
 
                             // 6. Prune per-session state on `session/cancel` and `session/close`.
                             if transformed.get("method").and_then(|v| v.as_str()) == Some("session/cancel")
@@ -5019,6 +5238,14 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                     );
                                 }
                                 state.token_tracker.record_prompt_start(id_val, &sid);
+                                let Some(ready_prompt) = state.maybe_emit_experiment_ask_ui(
+                                    &sid,
+                                    id_val.clone(),
+                                    transformed,
+                                ) else {
+                                    continue;
+                                };
+                                transformed = ready_prompt;
                             }
 
                             if let Ok(serialized) = serde_json::to_string(&transformed) {

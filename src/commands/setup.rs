@@ -15,6 +15,7 @@
 // Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (DEFAULT_MCP_REQUEST_TIMEOUT = 30s -> timeout_secs: 600)
 
 use crate::accounts::discovery::{get_t3_acp_auth_cache_path, get_t3_acp_model_options_cache_path};
+use crate::commands::experiments::prompt_restart_t3;
 use crate::core::config::{
     AcpConfigPatch, read_acp_config, resolve_effective_experiments, update_acp_config,
 };
@@ -338,6 +339,7 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
 
     let mut models_dev_flag: Option<bool> = None;
     let mut experiment_flag: Option<Option<String>> = None; // Some(Some(spec)) = enable, Some(None) = disable
+    let mut restart_flag: Option<bool> = None;
     let mut use_binary_path = false;
     let mut quiet = options.quiet;
 
@@ -362,6 +364,10 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
             experiment_flag = Some(Some(spec));
         } else if arg == "--no-experiment" || arg == "--no-experiments" {
             experiment_flag = Some(None);
+        } else if arg == "--restart" || arg == "-y" {
+            restart_flag = Some(true);
+        } else if arg == "--no-restart" {
+            restart_flag = Some(false);
         } else if arg == "--use-binary-path" || arg == "--use-runtime-path" {
             use_binary_path = true;
         } else if arg == "--quiet" || arg == "-q" {
@@ -611,9 +617,13 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
     };
 
     // 6. Best-effort T3 server.asar patch / revert when experiments are explicitly toggled or auto_patch is on.
+    let mut asar_changed_or_locked: Option<bool> = None; // Some(apply_on_restart)
     let exp_patch_status = if matches!(experiment_flag, Some(None)) {
         match revert_t3_patch(eff_experiments.t3_resources_dir.as_deref(), false) {
-            Ok(r) if r.changed => Some("reverted server.asar patch (restart T3 Code)".to_string()),
+            Ok(r) if r.changed => {
+                asar_changed_or_locked = Some(false);
+                Some("reverted server.asar patch (restart T3 Code)".to_string())
+            }
             _ => None,
         }
     } else if eff_experiments.auto_patch && eff_experiments.needs_asar_patch() {
@@ -622,15 +632,23 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
             &eff_experiments,
             false,
         ) {
-            Ok(r) if r.changed => Some(format!(
-                "patched server.asar [{}] — restart T3 Code once to activate",
-                eff_experiments.active_feature_tags().join(", ")
-            )),
+            Ok(r) if r.changed => {
+                asar_changed_or_locked = Some(false);
+                Some(format!(
+                    "patched server.asar [{}] — restart T3 Code once to activate",
+                    eff_experiments.active_feature_tags().join(", ")
+                ))
+            }
             Ok(r) => match r.state {
                 T3PatchState::Patched(caps) => Some(format!("active [{}]", caps.join(", "))),
                 _ => None,
             },
-            Err(err) => Some(format!("patch deferred ({err})")),
+            Err(err) => {
+                if err.contains("close T3 Code and retry") {
+                    asar_changed_or_locked = Some(true);
+                }
+                Some(format!("patch deferred ({err})"))
+            }
         }
     } else {
         None
@@ -673,6 +691,13 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
             println!("  Note:           {w}");
         }
         println!("Refresh the J-Code provider in T3 Settings (or open a new thread).");
+        if let Some(apply_on_restart) = asar_changed_or_locked {
+            prompt_restart_t3(
+                eff_experiments.t3_resources_dir.as_deref(),
+                apply_on_restart,
+                restart_flag,
+            );
+        }
     }
 
     0

@@ -23,6 +23,7 @@
 - **`install` / `setup`**:
   - `--models-dev` / `--no-models-dev` — enable or disable `models.dev` background name sync
   - `--experiment[=<spec>]` / `--no-experiment` — enable/persist `--experiment` in `providerInstances.jcode.config.commandArgs`, update `acp-config.json`, and apply (or revert) `server.asar` patch
+  - `--restart` (`-y`) / `--no-restart` — restart T3 Code (or skip prompt) when `server.asar` changes
   - `--use-binary-path` / `--use-runtime-path` — write the explicit executable path instead of bare `t3code-jcode-acp`
   - `--quiet` / `-q` — suppress output
 - **`uninstall` / `remove`**:
@@ -40,10 +41,11 @@
   - `status` / `show` / `list` (default) — print active flags, live `T3CODE_JCODE_PATCHED_CAPS`, and `server.asar` patch status
   - `enable <all|subagents|subproviders|limits|mcp|quota|autopatch>` — persist flags in `acp-config.json`
   - `disable <all|subagents|subproviders|limits|mcp|quota|autopatch>` — disable flags in `acp-config.json`
-  - `apply [--all] [--t3-resources-dir <dir>] [--dry-run]` — patch T3 Code's `server.asar` (creates `server.asar.t3jcode-bak`)
-  - `revert [--t3-resources-dir <dir>] [--dry-run]` — restore clean `server.asar` from backup
+  - `apply [--all] [--t3-resources-dir <dir>] [--restart|--no-restart] [--dry-run]` — patch T3 Code's `server.asar` (creates `server.asar.t3jcode-bak`; prompts `[y/N]` to restart T3 Code on TTY)
+  - `revert [--t3-resources-dir <dir>] [--restart|--no-restart] [--dry-run]` — restore clean `server.asar` from backup (skips stale backups when `server.asar` is already unpatched)
+  - `restart [--apply] [--t3-resources-dir <dir>]` — restart T3 Code (optionally applying `server.asar` patch while stopped)
   - `set-t3-dir <dir>` / `clear-t3-dir` — override or clear custom T3 `resources/` directory
-  - `reset` — reset all experiment flags to `false` and revert any `server.asar` patch
+  - `reset [--restart|--no-restart]` — reset all experiment flags to `false` and revert any `server.asar` patch
 - **`update` / `upgrade`**:
   - `--check` / `--dry-run` — check latest GitHub Release without installing
   - `--force` / `-f` — reinstall even if already up to date

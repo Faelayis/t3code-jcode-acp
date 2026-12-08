@@ -885,16 +885,6 @@ pub fn apply_t3_patch(
         });
     }
 
-    if need_backup_write {
-        let bak_tmp = bak_path.with_extension("t3jcode-bak.tmp");
-        fs::copy(&asar_path, &bak_tmp)
-            .map_err(|e| format!("Failed to create backup {}: {e}", bak_path.display()))?;
-        fs::rename(&bak_tmp, &bak_path).map_err(|e| {
-            let _ = fs::remove_file(&bak_tmp);
-            format!("Failed to finalize backup {}: {e}", bak_path.display())
-        })?;
-    }
-
     let mut replacements = HashMap::new();
     replacements.insert(chunk_path.clone(), patched_text.into_bytes());
     if let Some((client_path, client_text)) = client_icon_patch {
@@ -906,8 +896,24 @@ pub fn apply_t3_patch(
         return Err(format!("Failed to pack patched server.asar: {err}"));
     }
 
+    if need_backup_write {
+        let bak_tmp = bak_path.with_extension("t3jcode-bak.tmp");
+        fs::copy(&asar_path, &bak_tmp).map_err(|e| {
+            let _ = fs::remove_file(&tmp_asar);
+            format!("Failed to create backup {}: {e}", bak_path.display())
+        })?;
+        replace_file_atomically(&bak_tmp, &bak_path).map_err(|e| {
+            let _ = fs::remove_file(&bak_tmp);
+            let _ = fs::remove_file(&tmp_asar);
+            format!("Failed to finalize backup {}: {e}", bak_path.display())
+        })?;
+    }
+
     replace_file_atomically(&tmp_asar, &asar_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_asar);
+        if need_backup_write {
+            let _ = fs::remove_file(&bak_path);
+        }
         format!(
             "Failed to replace {} (close T3 Code and retry): {e}",
             asar_path.display()
@@ -944,6 +950,24 @@ pub fn revert_t3_patch(override_dir: Option<&str>, dry_run: bool) -> Result<T3Pa
             changed: false,
             has_backup: false,
             warnings: Vec::new(),
+        });
+    }
+
+    // Never overwrite a clean upstream `server.asar` (e.g. after a T3 update) with an older backup.
+    if matches!(inspection.state, T3PatchState::Unpatched) {
+        if !dry_run {
+            let _ = fs::remove_file(&bak_path);
+        }
+        return Ok(T3PatchReport {
+            asar_path: Some(asar_path),
+            backup_path: Some(bak_path),
+            chunk_path: inspection.chunk_path,
+            state: T3PatchState::Unpatched,
+            changed: false,
+            has_backup: dry_run,
+            warnings: vec![
+                "server.asar is already unpatched (likely updated by T3 Code); skipped stale backup restore".to_string(),
+            ],
         });
     }
 

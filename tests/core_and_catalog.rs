@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -19,6 +19,7 @@ use t3code_jcode_acp::acp::labels::{
 use t3code_jcode_acp::acp::plan::{
     PlanTracker, annotate_subagent_tool_call, extract_plan_title, normalize_plan_priority,
 };
+use t3code_jcode_acp::acp::proxy::parse_experiment_ask_action;
 use t3code_jcode_acp::acp::skills::{
     build_normalized_available_commands, parse_skill_frontmatter, rewrite_dollar_skills_in_text,
 };
@@ -27,6 +28,7 @@ use t3code_jcode_acp::acp::types::{
     CatalogCachePayload, JcodeModelRoute, ModelCatalog, ProviderRoute, T3_ACP_MAX_MODELS,
     T3_EXP_MAX_MODELS, UnifiedModelEntry,
 };
+use t3code_jcode_acp::commands::experiments::{disable_experiments_completely, parse_yes_no};
 use t3code_jcode_acp::core::asar::{AsarArchive, write_minimal_asar};
 use t3code_jcode_acp::core::config::{
     AcpConfig, CatalogFingerprintParams, EffectiveExperiments, ExperimentsConfig,
@@ -44,8 +46,8 @@ use t3code_jcode_acp::core::providers::{
     resolve_provider_id, resolve_usage_target_provider,
 };
 use t3code_jcode_acp::core::t3_patch::{
-    T3PatchState, apply_t3_patch, inspect_t3_patch, parse_patch_marker,
-    patch_model_picker_model_icons, revert_t3_patch,
+    QuotaPatchContext, T3PatchState, apply_t3_patch, inspect_t3_patch, parse_patch_marker,
+    patch_model_picker_model_icons, patch_runtime_layer_js, revert_t3_patch,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -1772,6 +1774,212 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+fn synthetic_runtime_with_workspace_skills() -> &'static str {
+    concat!(
+        "#!/usr/bin/env node\n",
+        "function normalizedModel(e,t){return{id:e,name:boundedText(t.name,160)||e,description:t.description===null?null:boundedText(t.description,Cb)||null}}",
+        "function normalizeModels(e,t){let n=new Set,r=[];for(let t of e){if(r.length===256)break;r.push(t)}if(t!==null&&r.length===256&&!n.has(t)){let n=e.find(e=>e.id===t);n!==void 0&&(r[255]=normalizedModel(t,n))}return r}",
+        "function selectChoices(e){let t=new Set,n=[];for(let r of e){if(n.push({id:r}),n.length===64)break}return n}",
+        "function acpProviderOptionDescriptors(e){let t=[];for(let a of e.configOptions??[]){if(t.length===16)return t}return t.slice(0,16)}",
+        "function normalizeAcpRegistryLiveConfiguration(e,t,n,r){let i=x,o=i===void 0?(n?.availableModels??[]).map(e=>({id:e.modelId,name:e.name,description:e.description??null})):flattenSelectChoices(i.options).map(e=>({id:e.value,name:e.name,description:e.description??null}));return o}",
+        "function withUsageLimits(e,t){if(e.usageLimits===t)return e;let{usageLimits:n,...r}=e;return t?{...r,usageLimits:t}:r}",
+        "function makeAcpRegistryAdapterV2(){const resolve=(e,t,n)=>({distribution:`local`,spawn:{command:i.isAbsolute(o)?o:`${i.resolve(s)}${i.sep}${o.slice(s.length)}`,args:e.commandArgs,cwd:t,env:a,shell:!1}});return yield*J6({instanceId:e.instanceId,flavor:x,selfInvocation:e.selfInvocation})}",
+        "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
+        "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
+        "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
+        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Sde,getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
+        "const builtIn={snapshotForCwd:e=>t(e).pipe(mapFn(restamp))};",
+        "function makeAcpDriver(st){return{instanceId:i,driverKind:d,continuationIdentity:c,displayName:n,accentColor:a,enabled:e,auth:u,snapshot:{...s,refresh:r},invalidateCaches:v,textGeneration:yield*tg({instanceId:i,settings:st,})}}"
+    )
+}
+
+#[test]
+fn t3_patch_regex_patterns_and_drift_failures() {
+    let base = synthetic_runtime_with_workspace_skills();
+    let quota = QuotaPatchContext {
+        cache_path: PathBuf::from("/tmp/t3-quota.json"),
+        instance_ids: vec!["jcode".to_string()],
+        global_enabled: true,
+    };
+    let mut all = EffectiveExperiments::default();
+    all.set_all(true);
+
+    // Full fixture matches every core regex plus best-effort workspace skills (`snapshotForCwd`).
+    let patched = patch_runtime_layer_js(base, &all, Some(&quota)).unwrap();
+    assert!(patched.contains("__t3jcodeMergeWorkspaceSkills"));
+    assert!(patched.contains("snapshotForCwd:__cwd=>s.getSnapshot.pipe(mapFn("));
+
+    // Removing best-effort `snapshotForCwd` anchor must still succeed cleanly.
+    let no_ws = base.replace("snapshotForCwd:e=>t(e).pipe(mapFn(restamp))", "noop:1");
+    let patched_no_ws = patch_runtime_layer_js(&no_ws, &all, Some(&quota)).unwrap();
+    assert!(!patched_no_ws.contains("__t3jcodeMergeWorkspaceSkills"));
+
+    // Breaking any required anchor must return Err (0 matches).
+    let broken_anchors = [
+        ("spawn_env", ",shell:!1"),
+        ("adapter_return", "selfInvocation:e.selfInvocation"),
+        ("norm_live_models", "flattenSelectChoices(i.options)"),
+        ("normalized_model", "function normalizedModel("),
+        ("models_from_discovery", "capabilities:capabilitiesFor(t)"),
+        ("base_snapshot", "models:modelsFromDiscovery("),
+        ("apply_live_cfg", "withAcpRegistryDefaultModel("),
+        ("normalizeModels", "===256"),
+        ("selectChoices", "===64)"),
+        ("acpProviderOptionDescriptors", ".slice(0,16)}"),
+        ("with_usage_limits", "function withUsageLimits("),
+        ("initial_snapshot_quota", "initialSnapshot:()=>Ub(x)"),
+    ];
+    for (label, needle) in broken_anchors {
+        let broken = base.replace(needle, "/*BROKEN*/");
+        let err = patch_runtime_layer_js(&broken, &all, Some(&quota))
+            .expect_err(&format!("expected Err when breaking {label}"));
+        assert!(!err.is_empty(), "empty error for {label}");
+    }
+
+    // Duplicate anchor must also fail `replace_unique` (expected 1 match, found 2).
+    let dup_spawn = format!(
+        "{base}const dup=()=>({{command:i.isAbsolute(o)?o:`x`,args:e.commandArgs,cwd:t,env:a,shell:!1}});"
+    );
+    let dup_err = patch_runtime_layer_js(&dup_spawn, &all, Some(&quota)).unwrap_err();
+    assert!(dup_err.contains("expected 1 match, found 2"), "{dup_err}");
+
+    // Model-picker icon regex must reject missing or duplicate blocks.
+    assert!(patch_model_picker_model_icons("function Row(){}").is_err());
+
+    // Single-flag patches only apply their own capability without requiring unrelated anchors.
+    let limits_only = EffectiveExperiments {
+        acp_limits: true,
+        ..EffectiveExperiments::default()
+    };
+    let patched_limits = patch_runtime_layer_js(
+        &base.replace("function withUsageLimits(", "/*removed*/"),
+        &limits_only,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_patch_marker(&patched_limits),
+        Some(vec!["limits".to_string()])
+    );
+    assert!(patched_limits.contains("===1024"));
+    assert!(!patched_limits.contains("__t3jcodeQuotaFor"));
+}
+
+#[test]
+fn t3_patch_handles_upstream_asar_update_and_stale_backup() {
+    let tmp = make_temp_dir("asar-update-lifecycle");
+    let res_dir = tmp.join("resources");
+    fs::create_dir_all(&res_dir).unwrap();
+    let asar_path = res_dir.join("server.asar");
+    let bak_path = res_dir.join("server.asar.t3jcode-bak");
+    let res_str = res_dir.to_string_lossy().into_owned();
+
+    let v1_js = format!(
+        "/*v1-upstream*/\n{}",
+        synthetic_runtime_with_workspace_skills()
+    );
+    let v2_js = format!(
+        "/*v2-upstream*/\n{}",
+        synthetic_runtime_with_workspace_skills()
+    );
+    write_minimal_asar(
+        &[(
+            "apps/server/dist/runtimeLayer-V1.mjs",
+            v1_js.as_bytes(),
+            true,
+        )],
+        &asar_path,
+    )
+    .unwrap();
+
+    let limits_only = EffectiveExperiments {
+        acp_limits: true,
+        ..EffectiveExperiments::default()
+    };
+    let mut all = EffectiveExperiments::default();
+    all.set_all(true);
+
+    // 1. Patch v1 with `limits` only, then switch to `all` (DifferentCaps -> re-patch from backup).
+    let r1 = apply_t3_patch(Some(&res_str), &limits_only, false).unwrap();
+    assert!(r1.changed);
+    assert!(bak_path.is_file());
+    assert!(matches!(
+        inspect_t3_patch(Some(&res_str), &all).state,
+        T3PatchState::DifferentCaps { .. }
+    ));
+    let r2 = apply_t3_patch(Some(&res_str), &all, false).unwrap();
+    assert!(r2.changed);
+    assert!(matches!(r2.state, T3PatchState::Patched(_)));
+
+    // 2. Simulate T3 Code auto-update replacing `server.asar` with clean v2 while v1 backup remains.
+    write_minimal_asar(
+        &[(
+            "apps/server/dist/runtimeLayer-V2.mjs",
+            v2_js.as_bytes(),
+            true,
+        )],
+        &asar_path,
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_t3_patch(Some(&res_str), &all).state,
+        T3PatchState::Unpatched
+    );
+
+    // 3. `revert_t3_patch` must NOT overwrite clean v2 with stale v1 backup; it removes stale backup.
+    let stale_revert = revert_t3_patch(Some(&res_str), false).unwrap();
+    assert!(!stale_revert.changed);
+    assert!(!stale_revert.has_backup);
+    assert!(!stale_revert.warnings.is_empty());
+    assert!(!bak_path.is_file());
+    let still_v2 = String::from_utf8(
+        AsarArchive::open(&asar_path)
+            .unwrap()
+            .read_file("apps/server/dist/runtimeLayer-V2.mjs")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(still_v2.starts_with("/*v2-upstream*/"));
+
+    // 4. Even if a stale v1 backup is still present on disk, `apply_t3_patch` refreshes backup to v2.
+    write_minimal_asar(
+        &[(
+            "apps/server/dist/runtimeLayer-V1.mjs",
+            v1_js.as_bytes(),
+            true,
+        )],
+        &bak_path,
+    )
+    .unwrap();
+    let v2_patched = apply_t3_patch(Some(&res_str), &all, false).unwrap();
+    assert!(v2_patched.changed);
+    let refreshed_bak = AsarArchive::open(&bak_path).unwrap();
+    let bak_v2 = String::from_utf8(
+        refreshed_bak
+            .read_file("apps/server/dist/runtimeLayer-V2.mjs")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bak_v2, v2_js);
+
+    // 5. Reverting patched v2 restores exact v2 upstream bytes.
+    let reverted_v2 = revert_t3_patch(Some(&res_str), false).unwrap();
+    assert!(reverted_v2.changed);
+    let restored_v2 = String::from_utf8(
+        AsarArchive::open(&asar_path)
+            .unwrap()
+            .read_file("apps/server/dist/runtimeLayer-V2.mjs")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_v2, v2_js);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn proxy_experiments_limits_and_subagent_annotations() {
     // 1. Expanded model cap retains 300 models when limit = T3_EXP_MAX_MODELS (1024).
@@ -1882,5 +2090,110 @@ fn quota_parse_and_cache_round_trip() {
     let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
     assert_eq!(parsed["windows"].as_array().unwrap().len(), 2);
     assert_eq!(parsed["windows"][0]["usedPercent"], 35.0);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn experiments_yes_no_ask_action_and_disable_completely() {
+    assert!(parse_yes_no("y"));
+    assert!(parse_yes_no("YES\n"));
+    assert!(!parse_yes_no(""));
+    assert!(!parse_yes_no("n"));
+    assert!(!parse_yes_no("no"));
+
+    assert_eq!(
+        parse_experiment_ask_action(&json!({
+            "jsonrpc": "2.0",
+            "id": "t3code-jcode-exp-elicit-1",
+            "result": { "action": "accept", "content": { "action": "restart" } }
+        })),
+        "restart"
+    );
+    assert_eq!(
+        parse_experiment_ask_action(&json!({
+            "jsonrpc": "2.0",
+            "id": "t3code-jcode-exp-elicit-1",
+            "result": { "action": "accept", "content": { "action": "disable" } }
+        })),
+        "disable"
+    );
+    assert_eq!(
+        parse_experiment_ask_action(&json!({
+            "jsonrpc": "2.0",
+            "id": "t3code-jcode-exp-elicit-1",
+            "result": { "action": "accept", "content": { "action": "Continue without restart" } }
+        })),
+        "continue"
+    );
+    assert_eq!(
+        parse_experiment_ask_action(&json!({
+            "jsonrpc": "2.0",
+            "id": "t3code-jcode-exp-elicit-1",
+            "result": { "action": "cancel" }
+        })),
+        "continue"
+    );
+
+    let tmp = make_temp_dir("exp-disable-all");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let userdata_dir = t3_dir.join("userdata");
+    fs::create_dir_all(&userdata_dir).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    let settings_path = userdata_dir.join("settings.json");
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "providerInstances": {
+                "jcode": {
+                    "enabled": true,
+                    "config": {
+                        "source": "local",
+                        "commandPath": "/home/fae/.cargo/bin/t3code-jcode-acp",
+                        "commandArgs": ["--experiment=subagents", "--foo", "--experiments"]
+                    }
+                },
+                "other": {
+                    "config": {
+                        "commandPath": "/usr/bin/other",
+                        "commandArgs": ["--experiment"]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        jcode_dir.join("acp-config.json"),
+        serde_json::to_string_pretty(&json!({
+            "experiments": { "enabled": true, "subagents": true, "autoPatch": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut paths = AppPaths::from_env();
+    paths.t3_dir = t3_dir;
+    paths.jcode_dir = jcode_dir.clone();
+
+    let summary = disable_experiments_completely(&paths).unwrap();
+    assert!(summary.contains("removed --experiment"), "{summary}");
+
+    let updated_settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        updated_settings["providerInstances"]["jcode"]["config"]["commandArgs"],
+        json!(["--foo"])
+    );
+    assert_eq!(
+        updated_settings["providerInstances"]["other"]["config"]["commandArgs"],
+        json!(["--experiment"])
+    );
+    let updated_cfg = read_acp_config(&jcode_dir);
+    assert!(updated_cfg.experiments.is_default());
+
     let _ = fs::remove_dir_all(&tmp);
 }

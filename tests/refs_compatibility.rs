@@ -22,11 +22,13 @@ use t3code_jcode_acp::bridge::mcp_state::{
     build_t3_headers_map, expand_mcp_env_string, find_header_ignore_case, is_mcp_server_enabled,
     is_remote_mcp_type, parse_acp_mcp_servers,
 };
+use t3code_jcode_acp::core::config::EffectiveExperiments;
 use t3code_jcode_acp::core::paths::{
     AppPaths, REMOVED_ANTIGRAVITY_ENV_KEYS, expand_home_path, is_windows_batch_shim,
     resolve_windows_path_extensions,
 };
 use t3code_jcode_acp::core::providers::{build_provider_registry, resolve_provider_id};
+use t3code_jcode_acp::core::t3_patch::{T3PatchState, apply_t3_patch, find_t3_resources_dir};
 
 fn read_ref_optional(rel_path: &str) -> Option<String> {
     let full = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
@@ -781,4 +783,24 @@ fn src_ref_comments_point_to_valid_upstream_paths() {
             );
         }
     }
+}
+
+#[test]
+fn t3_installed_server_asar_dry_run_patch_contract() {
+    let Some(res_dir) = find_t3_resources_dir(None) else {
+        if std::env::var("T3CODE_JCODE_REQUIRE_ASAR").as_deref() == Ok("1") {
+            panic!("T3CODE_JCODE_REQUIRE_ASAR=1 requires an installed T3 Code server.asar");
+        }
+        return;
+    };
+    let mut all = EffectiveExperiments::default();
+    all.set_all(true);
+    let res_str = res_dir.to_string_lossy().into_owned();
+    let report = apply_t3_patch(Some(&res_str), &all, true)
+        .unwrap_or_else(|e| panic!("T3 server.asar dry-run patch failed for {res_str}: {e}"));
+    assert!(
+        matches!(report.state, T3PatchState::Patched(_)),
+        "expected Patched dry-run state, got {:?}",
+        report.state
+    );
 }

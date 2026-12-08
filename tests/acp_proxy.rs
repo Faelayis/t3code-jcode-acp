@@ -1777,3 +1777,228 @@ fn acp_proxy_auto_syncs_commands_and_new_skills_without_reload() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_prompts_experiment_ask_ui_and_handles_disable() {
+    let tmp = make_temp_dir("t3j-acp-exp-ask");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    let empty_res = tmp.join("empty-resources");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&empty_res).unwrap();
+
+    let settings_path = t3_dir.join("userdata").join("settings.json");
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "providerInstances": {
+                "jcode": {
+                    "enabled": true,
+                    "config": {
+                        "source": "local",
+                        "commandPath": "t3code-jcode-acp",
+                        "commandArgs": ["--experiment=subagents"]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_file = tmp.join("jcode-exp-ask.log");
+    let mut child = Command::new(bin_exe())
+        .arg("--experiment=subagents")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("T3CODE_RESOURCES_DIR", &empty_res)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env("T3CODE_JCODE_SHARED_DAEMON", "1")
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3CODE_JCODE_PATCHED_CAPS")
+        .env_remove("T3CODE_JCODE_EXPERIMENTS")
+        .env_remove("JCODE_SOCKET")
+        .env_remove("JCODE_SHARED_DAEMON")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Initialize with `elicitation.form` capability.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": { "elicitation": { "form": {} } }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id") == Some(&json!(1)) {
+            break;
+        }
+    }
+
+    // 2. Open session.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id") == Some(&json!(2)) {
+            break;
+        }
+    }
+
+    // 3. First prompt must emit notice + reverse `elicitation/create` Ask UI before forwarding.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-1",
+                "prompt": [{ "type": "text", "text": "hello" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut saw_notice = false;
+    let elicit_id: Value;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("method").and_then(Value::as_str) == Some("session/update")
+            && v.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Experiments:"))
+        {
+            saw_notice = true;
+        }
+        if v.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+            let options = v
+                .pointer("/params/requestedSchema/properties/action/oneOf")
+                .and_then(Value::as_array)
+                .expect("experiment Ask UI oneOf options");
+            assert_eq!(options.len(), 3);
+            elicit_id = v.get("id").cloned().unwrap();
+            break;
+        }
+    }
+    assert!(saw_notice, "expected Experiments notice before Ask UI");
+
+    // 4. Reply "disable" -> proxy disables experiments, removes flag from settings.json, and forwards prompt 3.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": elicit_id,
+            "result": { "action": "accept", "content": { "action": "disable" } }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut saw_disabled_chunk = false;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("method").and_then(Value::as_str) == Some("session/update")
+            && v.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Disabled experiments"))
+        {
+            saw_disabled_chunk = true;
+        }
+        if v.get("id") == Some(&json!(3)) {
+            break;
+        }
+    }
+    assert!(
+        saw_disabled_chunk,
+        "expected Disabled experiments confirmation chunk"
+    );
+
+    let updated_settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        updated_settings["providerInstances"]["jcode"]["config"]["commandArgs"],
+        json!([])
+    );
+
+    // 5. Second prompt must NOT trigger the Ask UI again.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-1",
+                "prompt": [{ "type": "text", "text": "second" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_ne!(
+            v.get("method").and_then(Value::as_str),
+            Some("elicitation/create"),
+            "Ask UI must only prompt once per proxy session"
+        );
+        if v.get("id") == Some(&json!(4)) {
+            break;
+        }
+    }
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = fs::remove_dir_all(tmp);
+}
