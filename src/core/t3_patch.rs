@@ -16,9 +16,11 @@
 use crate::core::asar::AsarArchive;
 use crate::core::config::{EffectiveExperiments, read_acp_config};
 use crate::core::paths::{AppPaths, expand_home_path, non_empty_env};
+use crate::core::sea::{SeaArchive, SeaAssetSpan, fit_exact_byte_len};
 use regex::{Captures, Regex};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Path + provider instance IDs used by the `quota` experiment to inject
@@ -224,6 +226,245 @@ pub fn backup_path_for(asar_path: &Path) -> PathBuf {
     asar_path.with_file_name(format!("{name}.t3jcode-bak"))
 }
 
+/// Returns the compact backup path (`<exe>.runtimeLayer.t3jcode-bak`) paired with a standalone SEA binary.
+fn sea_backup_path_for(binary_path: &Path) -> PathBuf {
+    let name = binary_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("t3");
+    binary_path.with_file_name(format!("{name}.runtimeLayer.t3jcode-bak"))
+}
+
+/// Resolved T3 Code installation target (Electron `server.asar` or standalone Node SEA binary).
+#[derive(Debug, Clone)]
+enum T3InstallTarget {
+    Asar {
+        asar_path: PathBuf,
+        backup_path: PathBuf,
+    },
+    Sea {
+        binary_path: PathBuf,
+        backup_path: PathBuf,
+        client_assets_dir: PathBuf,
+    },
+}
+
+/// Locates a standalone T3 Code Node SEA executable (`t3` / `t3.exe`) from an explicit directory
+/// or `<t3_dir>/runtime/service-state.json` -> `versions/<activeVersion>/t3`.
+pub fn find_t3_standalone_binary(override_dir: Option<&str>) -> Option<PathBuf> {
+    let paths = AppPaths::from_env();
+    let candidate_bin = |dir: &Path| -> Option<PathBuf> {
+        #[cfg(windows)]
+        let names = ["t3.exe", "t3"];
+        #[cfg(not(windows))]
+        let names = ["t3", "t3.exe"];
+        names
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|p| p.is_file())
+    };
+
+    for raw in [
+        override_dir.map(str::to_string),
+        non_empty_env("T3CODE_RESOURCES_DIR"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = expand_home_path(trimmed, &paths.home_dir);
+        if expanded.is_file() {
+            let stem = expanded
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem == "t3" {
+                return Some(expanded);
+            }
+        }
+        if let Some(bin) = candidate_bin(&expanded) {
+            return Some(bin);
+        }
+    }
+
+    let runtime_dir = paths.t3_dir.join("runtime");
+    let versions_dir = runtime_dir.join("versions");
+    let state_path = runtime_dir.join("service-state.json");
+    if let Ok(raw) = fs::read_to_string(&state_path)
+        && let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(active) = root
+            .get("activeVersion")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(bin) = candidate_bin(&versions_dir.join(active))
+    {
+        return Some(bin);
+    }
+
+    // Fallback: pick the most recently modified installed version directory with `.install-complete`.
+    let Ok(entries) = fs::read_dir(&versions_dir) else {
+        return None;
+    };
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || !dir.join(".install-complete").is_file() {
+            continue;
+        }
+        if let Some(bin) = candidate_bin(&dir) {
+            let modified = fs::metadata(&bin)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((modified, bin));
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    candidates.into_iter().next().map(|(_, bin)| bin)
+}
+
+/// Resolves the active T3 Code patch target, checking explicit `override_dir` / `T3CODE_RESOURCES_DIR`
+/// for either `server.asar` or standalone `t3` first, then host default Electron `server.asar`,
+/// then `<t3_dir>/runtime/service-state.json` standalone Node SEA `t3`.
+fn find_t3_target(override_dir: Option<&str>) -> Option<T3InstallTarget> {
+    let paths = AppPaths::from_env();
+    let sea_target = |binary_path: PathBuf| -> T3InstallTarget {
+        let backup_path = sea_backup_path_for(&binary_path);
+        let client_assets_dir = binary_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("client")
+            .join("assets");
+        T3InstallTarget::Sea {
+            binary_path,
+            backup_path,
+            client_assets_dir,
+        }
+    };
+
+    for raw in [
+        override_dir.map(str::to_string),
+        non_empty_env("T3CODE_RESOURCES_DIR"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = expand_home_path(trimmed, &paths.home_dir);
+        if expanded.join("server.asar").is_file() {
+            let asar_path = expanded.join("server.asar");
+            let backup_path = backup_path_for(&asar_path);
+            return Some(T3InstallTarget::Asar {
+                asar_path,
+                backup_path,
+            });
+        }
+        if expanded.is_file()
+            && expanded
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("t3"))
+        {
+            return Some(sea_target(expanded));
+        }
+        #[cfg(windows)]
+        let names = ["t3.exe", "t3"];
+        #[cfg(not(windows))]
+        let names = ["t3", "t3.exe"];
+        if let Some(bin) = names
+            .into_iter()
+            .map(|n| expanded.join(n))
+            .find(|p| p.is_file())
+        {
+            return Some(sea_target(bin));
+        }
+    }
+
+    if let Some(res_dir) = find_t3_resources_dir(None) {
+        let asar_path = res_dir.join("server.asar");
+        let backup_path = backup_path_for(&asar_path);
+        return Some(T3InstallTarget::Asar {
+            asar_path,
+            backup_path,
+        });
+    }
+    find_t3_standalone_binary(None).map(sea_target)
+}
+
+/// Finds the `runtimeLayer-*.mjs` asset inside a standalone Node SEA binary.
+fn find_sea_runtime_layer_chunk(
+    archive: &SeaArchive,
+) -> Result<Option<(String, SeaAssetSpan, String)>, String> {
+    let mut ordered: Vec<String> = archive
+        .list_assets()
+        .into_iter()
+        .filter(|name| name.ends_with(".mjs"))
+        .collect();
+    ordered.sort_by_key(|name| (!name.starts_with("runtimeLayer"), name.clone()));
+    for key in ordered {
+        let Some(span) = archive.asset_span(&key) else {
+            continue;
+        };
+        let Ok(Some(bytes)) = archive.read_asset(&key) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if text.contains("makeAcpRegistryAdapterV2")
+            && text.contains("normalizeAcpRegistryLiveConfiguration")
+            && text.contains("modelsFromDiscovery")
+        {
+            return Ok(Some((key, span, text)));
+        }
+    }
+    Ok(None)
+}
+
+/// Finds the unpacked web-client `ProviderModelPicker-*.js` file beside a standalone `t3` binary.
+fn find_disk_model_picker_chunk(client_assets_dir: &Path) -> Option<(PathBuf, String)> {
+    let Ok(entries) = fs::read_dir(client_assets_dir) else {
+        return None;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("js"))
+        })
+        .collect();
+    files.sort_by_key(|p| {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        (!name.starts_with("ProviderModelPicker"), name)
+    });
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains("displayName:")
+            && text.contains(".providerDisplayName")
+            && text.contains("data-chat-provider-model-picker-icon")
+        {
+            return Some((path, text));
+        }
+    }
+    None
+}
+
 /// Finds the `apps/server/dist/*.mjs` chunk inside `archive` that hosts `makeAcpRegistryAdapterV2`.
 fn find_runtime_layer_chunk(archive: &AsarArchive) -> Result<Option<(String, String)>, String> {
     let files = archive.list_dir("apps/server/dist");
@@ -281,12 +522,12 @@ pub fn read_live_patched_caps_from_env() -> Option<Vec<String>> {
     Some(caps)
 }
 
-/// Inspects the installed T3 `server.asar` without modifying disk.
+/// Inspects the installed T3 `server.asar` or standalone Node SEA `t3` binary without modifying disk.
 pub fn inspect_t3_patch(
     override_dir: Option<&str>,
     desired: &EffectiveExperiments,
 ) -> T3PatchReport {
-    let Some(res_dir) = find_t3_resources_dir(override_dir) else {
+    let Some(target) = find_t3_target(override_dir) else {
         return T3PatchReport {
             asar_path: None,
             backup_path: None,
@@ -297,56 +538,102 @@ pub fn inspect_t3_patch(
             warnings: Vec::new(),
         };
     };
-    let asar_path = res_dir.join("server.asar");
-    let bak_path = backup_path_for(&asar_path);
-    let has_backup = bak_path.is_file();
-
-    let Ok(archive) = AsarArchive::open(&asar_path) else {
-        return T3PatchReport {
-            asar_path: Some(asar_path),
-            backup_path: Some(bak_path),
-            chunk_path: None,
-            state: T3PatchState::NotFound,
-            changed: false,
-            has_backup,
-            warnings: Vec::new(),
-        };
-    };
 
     let desired_caps: Vec<String> = desired
         .active_feature_tags()
         .into_iter()
         .map(str::to_string)
         .collect();
-    let Ok(Some((chunk_path, text))) = find_runtime_layer_chunk(&archive) else {
-        return T3PatchReport {
-            asar_path: Some(asar_path),
-            backup_path: Some(bak_path),
-            chunk_path: None,
-            state: T3PatchState::Unpatched,
-            changed: false,
-            has_backup,
-            warnings: Vec::new(),
-        };
-    };
 
-    let state = match parse_patch_marker(&text) {
+    match target {
+        T3InstallTarget::Asar {
+            asar_path,
+            backup_path,
+        } => {
+            let has_backup = backup_path.is_file();
+            let Ok(archive) = AsarArchive::open(&asar_path) else {
+                return T3PatchReport {
+                    asar_path: Some(asar_path),
+                    backup_path: Some(backup_path),
+                    chunk_path: None,
+                    state: T3PatchState::NotFound,
+                    changed: false,
+                    has_backup,
+                    warnings: Vec::new(),
+                };
+            };
+            let Ok(Some((chunk_path, text))) = find_runtime_layer_chunk(&archive) else {
+                return T3PatchReport {
+                    asar_path: Some(asar_path),
+                    backup_path: Some(backup_path),
+                    chunk_path: None,
+                    state: T3PatchState::Unpatched,
+                    changed: false,
+                    has_backup,
+                    warnings: Vec::new(),
+                };
+            };
+            let state = classify_patch_state(&text, &desired_caps);
+            T3PatchReport {
+                asar_path: Some(asar_path),
+                backup_path: Some(backup_path),
+                chunk_path: Some(chunk_path),
+                state,
+                changed: false,
+                has_backup,
+                warnings: Vec::new(),
+            }
+        }
+        T3InstallTarget::Sea {
+            binary_path,
+            backup_path,
+            ..
+        } => {
+            let has_backup = backup_path.is_file();
+            let Ok(archive) = SeaArchive::open(&binary_path) else {
+                return T3PatchReport {
+                    asar_path: Some(binary_path),
+                    backup_path: Some(backup_path),
+                    chunk_path: None,
+                    state: T3PatchState::NotFound,
+                    changed: false,
+                    has_backup,
+                    warnings: Vec::new(),
+                };
+            };
+            let Ok(Some((chunk_path, _, text))) = find_sea_runtime_layer_chunk(&archive) else {
+                return T3PatchReport {
+                    asar_path: Some(binary_path),
+                    backup_path: Some(backup_path),
+                    chunk_path: None,
+                    state: T3PatchState::Unpatched,
+                    changed: false,
+                    has_backup,
+                    warnings: Vec::new(),
+                };
+            };
+            let state = classify_patch_state(&text, &desired_caps);
+            T3PatchReport {
+                asar_path: Some(binary_path),
+                backup_path: Some(backup_path),
+                chunk_path: Some(chunk_path),
+                state,
+                changed: false,
+                has_backup,
+                warnings: Vec::new(),
+            }
+        }
+    }
+}
+
+fn classify_patch_state(text: &str, desired_caps: &[String]) -> T3PatchState {
+    match parse_patch_marker(text) {
         None => T3PatchState::Unpatched,
         Some(current) if current == desired_caps => T3PatchState::Patched(current),
         Some(current) => T3PatchState::DifferentCaps {
             current,
-            desired: desired_caps,
+            desired: desired_caps.to_vec(),
         },
-    };
-
-    T3PatchReport {
-        asar_path: Some(asar_path),
-        backup_path: Some(bak_path),
-        chunk_path: Some(chunk_path),
-        state,
-        changed: false,
-        has_backup,
-        warnings: Vec::new(),
     }
 }
 
@@ -804,6 +1091,23 @@ pub fn apply_t3_patch(
     if !desired.needs_asar_patch() {
         return Err("No server.asar experiment flags are enabled".to_string());
     }
+    let Some(target) = find_t3_target(override_dir) else {
+        return Err("T3 Code installation (server.asar / standalone t3) was not found".to_string());
+    };
+    if let T3InstallTarget::Sea {
+        binary_path,
+        backup_path,
+        client_assets_dir,
+    } = target
+    {
+        return apply_t3_sea_patch(
+            &binary_path,
+            &backup_path,
+            &client_assets_dir,
+            desired,
+            dry_run,
+        );
+    }
     let inspection = inspect_t3_patch(override_dir, desired);
     let Some(asar_path) = inspection.asar_path.clone() else {
         return Err("T3 Code server.asar was not found".to_string());
@@ -949,8 +1253,313 @@ pub fn apply_t3_patch(
     })
 }
 
-/// Restores `server.asar` from `server.asar.t3jcode-bak` if present.
+/// Applies exact-size in-place SEA asset patches to a standalone T3 Code `t3` binary and its
+/// sibling unpacked `client/assets/ProviderModelPicker-*.js`.
+fn apply_t3_sea_patch(
+    binary_path: &Path,
+    bak_path: &Path,
+    client_assets_dir: &Path,
+    desired: &EffectiveExperiments,
+    dry_run: bool,
+) -> Result<T3PatchReport, String> {
+    let archive = SeaArchive::open(binary_path).map_err(|e| {
+        format!(
+            "Failed to open standalone T3 binary {}: {e}",
+            binary_path.display()
+        )
+    })?;
+    let Some((chunk_path, span, current_text)) = find_sea_runtime_layer_chunk(&archive)? else {
+        return Err("Could not locate runtimeLayer chunk in standalone T3 binary".to_string());
+    };
+
+    let desired_caps: Vec<String> = desired
+        .active_feature_tags()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let current_state = classify_patch_state(&current_text, &desired_caps);
+
+    if matches!(current_state, T3PatchState::Patched(_)) {
+        let needs_exp_gate = (desired.subagents || desired.mcp_exposure)
+            && !current_text.contains("__t3jcodeHasExp");
+        let needs_ws_skills = current_text.contains("restamp")
+            && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
+        let needs_icon_upgrade = desired.sub_providers
+            && find_disk_model_picker_chunk(client_assets_dir)
+                .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
+        if !needs_exp_gate && !needs_ws_skills && !needs_icon_upgrade {
+            return Ok(T3PatchReport {
+                asar_path: Some(binary_path.to_path_buf()),
+                backup_path: Some(bak_path.to_path_buf()),
+                chunk_path: Some(chunk_path),
+                state: current_state,
+                changed: false,
+                has_backup: bak_path.is_file(),
+                warnings: Vec::new(),
+            });
+        }
+    }
+
+    let (source_text, need_backup_write) = if parse_patch_marker(&current_text).is_none() {
+        (current_text, true)
+    } else {
+        if !bak_path.is_file() {
+            return Err(format!(
+                "{} is patched with an older or different capability set and backup {} is missing",
+                binary_path.display(),
+                bak_path.display()
+            ));
+        }
+        let bak_text = fs::read_to_string(bak_path)
+            .map_err(|e| format!("Failed to read SEA backup {}: {e}", bak_path.display()))?;
+        if parse_patch_marker(&bak_text).is_some() {
+            return Err("Backup runtimeLayer chunk is unexpectedly already patched".to_string());
+        }
+        (bak_text, false)
+    };
+
+    let slot_len = usize::try_from(span.len)
+        .map_err(|_| "SEA runtimeLayer asset length overflows usize".to_string())?;
+    let quota_ctx = QuotaPatchContext::from_paths(&AppPaths::from_env());
+    let patched_text = patch_runtime_layer_js(&source_text, desired, Some(&quota_ctx))?;
+    let fitted_bytes = fit_exact_byte_len(&patched_text, slot_len)?;
+
+    let mut warnings: Vec<String> = Vec::new();
+    let client_icon_patch = if desired.sub_providers {
+        match find_disk_model_picker_chunk(client_assets_dir) {
+            Some((path, text)) => match patch_model_picker_model_icons(&text) {
+                Ok(patched) => Some((path, text, patched)),
+                Err(err) => {
+                    warnings.push(format!("model icons not applied: {err}"));
+                    None
+                }
+            },
+            None => {
+                warnings.push(
+                    "model icons not applied: T3 model picker chunk was not found".to_string(),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if dry_run {
+        return Ok(T3PatchReport {
+            asar_path: Some(binary_path.to_path_buf()),
+            backup_path: Some(bak_path.to_path_buf()),
+            chunk_path: Some(chunk_path),
+            state: T3PatchState::Patched(desired_caps),
+            changed: true,
+            has_backup: bak_path.is_file() || need_backup_write,
+            warnings,
+        });
+    }
+
+    if need_backup_write {
+        let bak_tmp = bak_path.with_extension("t3jcode-bak.tmp");
+        fs::write(&bak_tmp, source_text.as_bytes())
+            .map_err(|e| format!("Failed to stage SEA backup {}: {e}", bak_path.display()))?;
+        replace_file_atomically(&bak_tmp, bak_path).map_err(|e| {
+            let _ = fs::remove_file(&bak_tmp);
+            format!("Failed to finalize SEA backup {}: {e}", bak_path.display())
+        })?;
+    }
+
+    if let Err(err) = rewrite_sea_asset_atomically(binary_path, span.offset, &fitted_bytes) {
+        if need_backup_write {
+            let _ = fs::remove_file(bak_path);
+        }
+        return Err(err);
+    }
+
+    if let Some((picker_path, orig_picker, patched_picker)) = client_icon_patch
+        && patched_picker != orig_picker
+    {
+        let picker_bak = backup_path_for(&picker_path);
+        if !orig_picker.contains("__t3jcodeIconDriver") && !picker_bak.is_file() {
+            let _ = fs::write(&picker_bak, orig_picker.as_bytes());
+        }
+        let picker_tmp = picker_path.with_extension("js.t3jcode-tmp");
+        if fs::write(&picker_tmp, patched_picker.as_bytes()).is_ok()
+            && let Err(err) = replace_file_atomically(&picker_tmp, &picker_path)
+        {
+            let _ = fs::remove_file(&picker_tmp);
+            warnings.push(format!("model icons not applied: {err}"));
+        }
+    }
+
+    Ok(T3PatchReport {
+        asar_path: Some(binary_path.to_path_buf()),
+        backup_path: Some(bak_path.to_path_buf()),
+        chunk_path: Some(chunk_path),
+        state: T3PatchState::Patched(desired_caps),
+        changed: true,
+        has_backup: true,
+        warnings,
+    })
+}
+
+/// Copies `binary_path` to a sibling temp file, writes `payload` at `offset`, preserves permissions,
+/// and atomically replaces `binary_path` (avoiding Linux `ETXTBSY` on a running executable).
+fn rewrite_sea_asset_atomically(
+    binary_path: &Path,
+    offset: u64,
+    payload: &[u8],
+) -> Result<(), String> {
+    let orig_perms = fs::metadata(binary_path)
+        .map(|m| m.permissions())
+        .map_err(|e| format!("Failed to stat {}: {e}", binary_path.display()))?;
+    let tmp_name = format!(
+        "{}.t3jcode-tmp",
+        binary_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("t3")
+    );
+    let tmp_path = binary_path.with_file_name(tmp_name);
+    fs::copy(binary_path, &tmp_path)
+        .map_err(|e| format!("Failed to copy {} for patching: {e}", binary_path.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().read(true).write(true).open(&tmp_path)?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(payload)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to patch SEA payload in {}: {err}",
+            binary_path.display()
+        ));
+    }
+    let _ = fs::set_permissions(&tmp_path, orig_perms);
+    replace_file_atomically(&tmp_path, binary_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "Failed to replace {} (close T3 Code and retry): {e}",
+            binary_path.display()
+        )
+    })
+}
+
+/// Restores a standalone T3 Code Node SEA binary and its sibling `ProviderModelPicker-*.js` from backup.
+fn revert_t3_sea_patch(
+    binary_path: &Path,
+    bak_path: &Path,
+    client_assets_dir: &Path,
+    dry_run: bool,
+) -> Result<T3PatchReport, String> {
+    let archive = SeaArchive::open(binary_path).map_err(|e| {
+        format!(
+            "Failed to open standalone T3 binary {}: {e}",
+            binary_path.display()
+        )
+    })?;
+    let Some((chunk_path, span, current_text)) = find_sea_runtime_layer_chunk(&archive)? else {
+        return Ok(T3PatchReport {
+            asar_path: Some(binary_path.to_path_buf()),
+            backup_path: Some(bak_path.to_path_buf()),
+            chunk_path: None,
+            state: T3PatchState::Unpatched,
+            changed: false,
+            has_backup: bak_path.is_file(),
+            warnings: Vec::new(),
+        });
+    };
+    let state = classify_patch_state(&current_text, &[]);
+
+    if !bak_path.is_file() {
+        return Ok(T3PatchReport {
+            asar_path: Some(binary_path.to_path_buf()),
+            backup_path: Some(bak_path.to_path_buf()),
+            chunk_path: Some(chunk_path),
+            state,
+            changed: false,
+            has_backup: false,
+            warnings: Vec::new(),
+        });
+    }
+
+    if matches!(state, T3PatchState::Unpatched) {
+        if !dry_run {
+            let _ = fs::remove_file(bak_path);
+        }
+        return Ok(T3PatchReport {
+            asar_path: Some(binary_path.to_path_buf()),
+            backup_path: Some(bak_path.to_path_buf()),
+            chunk_path: Some(chunk_path),
+            state: T3PatchState::Unpatched,
+            changed: false,
+            has_backup: dry_run,
+            warnings: vec![
+                "standalone t3 binary is already unpatched (likely updated by T3 Code); skipped stale backup restore".to_string(),
+            ],
+        });
+    }
+
+    if dry_run {
+        return Ok(T3PatchReport {
+            asar_path: Some(binary_path.to_path_buf()),
+            backup_path: Some(bak_path.to_path_buf()),
+            chunk_path: Some(chunk_path),
+            state: T3PatchState::Unpatched,
+            changed: true,
+            has_backup: true,
+            warnings: Vec::new(),
+        });
+    }
+
+    let orig_bytes = fs::read(bak_path)
+        .map_err(|e| format!("Failed to read SEA backup {}: {e}", bak_path.display()))?;
+    if orig_bytes.len() as u64 != span.len {
+        return Err(format!(
+            "SEA backup {} length ({}) does not match current runtimeLayer slot ({})",
+            bak_path.display(),
+            orig_bytes.len(),
+            span.len
+        ));
+    }
+    rewrite_sea_asset_atomically(binary_path, span.offset, &orig_bytes)?;
+    let _ = fs::remove_file(bak_path);
+
+    if let Some((picker_path, _)) = find_disk_model_picker_chunk(client_assets_dir) {
+        let picker_bak = backup_path_for(&picker_path);
+        if picker_bak.is_file() {
+            let picker_tmp = picker_path.with_extension("js.t3jcode-restore");
+            if fs::copy(&picker_bak, &picker_tmp).is_ok()
+                && replace_file_atomically(&picker_tmp, &picker_path).is_ok()
+            {
+                let _ = fs::remove_file(&picker_bak);
+            } else {
+                let _ = fs::remove_file(&picker_tmp);
+            }
+        }
+    }
+
+    Ok(T3PatchReport {
+        asar_path: Some(binary_path.to_path_buf()),
+        backup_path: Some(bak_path.to_path_buf()),
+        chunk_path: Some(chunk_path),
+        state: T3PatchState::Unpatched,
+        changed: true,
+        has_backup: false,
+        warnings: Vec::new(),
+    })
+}
+
+/// Restores `server.asar` or standalone Node SEA `t3` from its `.t3jcode-bak` backup if present.
 pub fn revert_t3_patch(override_dir: Option<&str>, dry_run: bool) -> Result<T3PatchReport, String> {
+    if let Some(T3InstallTarget::Sea {
+        binary_path,
+        backup_path,
+        client_assets_dir,
+    }) = find_t3_target(override_dir)
+    {
+        return revert_t3_sea_patch(&binary_path, &backup_path, &client_assets_dir, dry_run);
+    }
     let inspection = inspect_t3_patch(override_dir, &EffectiveExperiments::default());
     let Some(asar_path) = inspection.asar_path.clone() else {
         return Ok(inspection);

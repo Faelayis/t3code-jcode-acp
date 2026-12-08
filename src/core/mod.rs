@@ -22,5 +22,7 @@ pub mod paths;
 pub mod providers;
 /// Quota snapshot aggregation from `jcode usage` and explicit cached Antigravity limits.
 pub mod quota;
-/// Discovery, inspection, and idempotent pattern-based patching of T3 Code's `server.asar`.
+/// Pure-Rust Node.js Single Executable Application (`NODE_SEA_BLOB`) reader and exact-size fitter.
+pub mod sea;
+/// Discovery, inspection, and idempotent pattern-based patching of T3 Code's `server.asar` and standalone SEA `t3`.
 pub mod t3_patch;

@@ -1012,14 +1012,19 @@ impl ProxyState {
 
         match parse_experiment_ask_action(msg) {
             "restart" => {
-                let needs_apply = !matches!(
-                    inspect_t3_patch(
-                        self.experiments.t3_resources_dir.as_deref(),
-                        &self.experiments
-                    )
-                    .state,
-                    T3PatchState::Patched(_)
-                );
+                let state = inspect_t3_patch(
+                    self.experiments.t3_resources_dir.as_deref(),
+                    &self.experiments,
+                )
+                .state;
+                if matches!(state, T3PatchState::NotFound) {
+                    self.emit_chat_chunk(
+                        &sid,
+                        "> ⚠️ **Experiments:** T3 installation (server.asar / standalone t3) was not found. Continuing in fallback mode.\n\n",
+                    );
+                    return Some(Some(held_prompt));
+                }
+                let needs_apply = !matches!(state, T3PatchState::Patched(_));
                 match spawn_detached_t3_restart(
                     self.experiments.t3_resources_dir.as_deref(),
                     needs_apply,
@@ -1083,14 +1088,15 @@ impl ProxyState {
         if !self.client_supports_form_elicitation || sid.is_empty() {
             return Some(transformed);
         }
-        let patched_on_disk = matches!(
-            inspect_t3_patch(
-                self.experiments.t3_resources_dir.as_deref(),
-                &self.experiments
-            )
-            .state,
-            T3PatchState::Patched(_)
-        );
+        let patch_state = inspect_t3_patch(
+            self.experiments.t3_resources_dir.as_deref(),
+            &self.experiments,
+        )
+        .state;
+        if matches!(patch_state, T3PatchState::NotFound) {
+            return Some(transformed);
+        }
+        let patched_on_disk = matches!(patch_state, T3PatchState::Patched(_));
         let restart_label = if patched_on_disk {
             "Restart T3 Code"
         } else {
@@ -4705,25 +4711,47 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
             match apply_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments, false) {
                 Ok(report) if report.changed => {
                     pending_restart_notice = Some(format!(
-                        "Auto-patched T3 server.asar [{}] — restart T3 Code once to activate full UI support (falling back safely until restart).",
+                        "Auto-patched T3 runtime [{}] — restart T3 Code once to activate full UI support (falling back safely until restart).",
                         experiments.active_feature_tags().join(", ")
                     ));
                 }
                 Ok(report) if matches!(report.state, T3PatchState::Patched(_)) => {
                     pending_restart_notice = Some(
-                        "T3 server.asar patch is ready on disk — restart T3 Code once to activate full UI support.".to_string(),
+                        "T3 runtime patch is ready on disk — restart T3 Code once to activate full UI support.".to_string(),
                     );
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    pending_restart_notice = Some(format!(
-                        "Experiment auto-patch deferred ({err}). Close T3 Code and run `t3code-jcode-acp experiments apply` once."
-                    ));
+                    let is_not_found = err.contains("was not found")
+                        || matches!(
+                            inspect_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments)
+                                .state,
+                            T3PatchState::NotFound
+                        );
+                    if is_not_found {
+                        pending_experiment_action_prompt = false;
+                        pending_restart_notice = Some(format!(
+                            "Experiment auto-patch skipped ({err}). Running in safe fallback mode."
+                        ));
+                    } else {
+                        pending_restart_notice = Some(format!(
+                            "Experiment auto-patch deferred ({err}). Close T3 Code and run `t3code-jcode-acp experiments apply` once."
+                        ));
+                    }
                 }
             }
+        } else if matches!(
+            inspect_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments).state,
+            T3PatchState::NotFound
+        ) {
+            pending_experiment_action_prompt = false;
+            pending_restart_notice = Some(
+                "`--experiment` is enabled, but T3 Code's installation (server.asar / standalone t3) was not found (falling back safely)."
+                    .to_string(),
+            );
         } else {
             pending_restart_notice = Some(
-                "`--experiment` is enabled, but T3 Code's `server.asar` is not patched in this running server (falling back safely)."
+                "`--experiment` is enabled, but T3 Code's runtime is not patched in this running server (falling back safely)."
                     .to_string(),
             );
         }

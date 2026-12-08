@@ -48,6 +48,7 @@ use t3code_jcode_acp::core::providers::{
     JcodeProviderInfo, build_provider_registry, filter_and_order_providers, matches_usage_heading,
     resolve_provider_id, resolve_usage_target_provider,
 };
+use t3code_jcode_acp::core::sea::{SeaArchive, fit_exact_byte_len, write_minimal_sea_elf};
 use t3code_jcode_acp::core::t3_patch::{
     QuotaPatchContext, T3PatchState, apply_t3_patch, inspect_t3_patch, parse_patch_marker,
     patch_model_picker_model_icons, patch_runtime_layer_js, revert_t3_patch,
@@ -2252,6 +2253,88 @@ fn experiments_t3_executable_and_macos_bundle_discovery() {
         macos_app_name_from_resources_dir(std::path::Path::new("/opt/t3code/resources")),
         None
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sea_round_trip_exact_size_patch_and_revert() {
+    let tmp = make_temp_dir("sea-patch");
+    let ver_dir = tmp.join("runtime").join("versions").join("0.1.16-test");
+    let assets_dir = ver_dir.join("client").join("assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+    let bin_path = ver_dir.join("t3");
+    let ver_str = ver_dir.to_string_lossy().into_owned();
+
+    // Include realistic `/* @__PURE__ */` annotations so exact-size fitting reclaims space
+    // without growing the ELF `.note.node.sea` section.
+    let pure_padding = "const __p=/* @__PURE__ */new Set();\n".repeat(400);
+    let runtime_js = format!(
+        "{pure_padding}{}",
+        synthetic_runtime_with_workspace_skills()
+    );
+    write_minimal_sea_elf(
+        &bin_path,
+        b"#!/usr/bin/env node\nconsole.log('bootstrap');\n",
+        &[
+            ("binMain.mjs", b"export function runCliCommand(){}"),
+            ("runtimeLayer-TEST.mjs", runtime_js.as_bytes()),
+        ],
+    )
+    .unwrap();
+
+    let picker_path = assets_dir.join("ProviderModelPicker-TEST.js");
+    let orig_picker = concat!(
+        "function ModelListRow(e){let t=[];",
+        "let r;t[0]!==e.driverKind?(r=jsx(Icon,{driverKind:e.driverKind,displayName:e.providerDisplayName}),t[0]=e.driverKind):r=t[1];",
+        "return jsx(\"span\",{\"data-chat-provider-model-picker-icon\":!0,children:r})}"
+    );
+    fs::write(&picker_path, orig_picker).unwrap();
+    let orig_bin_bytes = fs::read(&bin_path).unwrap();
+
+    let mut eff = EffectiveExperiments::default();
+    eff.set_all(true);
+
+    // 1. Inspect clean standalone SEA binary.
+    let before = inspect_t3_patch(Some(&ver_str), &eff);
+    assert_eq!(before.state, T3PatchState::Unpatched);
+    assert_eq!(before.chunk_path.as_deref(), Some("runtimeLayer-TEST.mjs"));
+
+    // 2. Apply exact-size SEA patch + sibling model-picker icon patch.
+    let applied = apply_t3_patch(Some(&ver_str), &eff, false).unwrap();
+    assert!(applied.changed);
+    assert!(applied.has_backup);
+    assert!(matches!(applied.state, T3PatchState::Patched(_)));
+    let patched_bin_bytes = fs::read(&bin_path).unwrap();
+    assert_eq!(
+        patched_bin_bytes.len(),
+        orig_bin_bytes.len(),
+        "SEA binary byte size must remain identical (zero ELF header shift)"
+    );
+
+    let sea = SeaArchive::open(&bin_path).unwrap();
+    let patched_js =
+        String::from_utf8(sea.read_asset("runtimeLayer-TEST.mjs").unwrap().unwrap()).unwrap();
+    assert!(patched_js.contains("T3CODE_JCODE_PATCHED_CAPS"));
+    assert!(patched_js.contains("__t3jcodeMergeWorkspaceSkills"));
+    let patched_picker = fs::read_to_string(&picker_path).unwrap();
+    assert!(patched_picker.contains("__t3jcodeIconDriver"));
+
+    // 3. Re-apply is idempotent.
+    let reapplied = apply_t3_patch(Some(&ver_str), &eff, false).unwrap();
+    assert!(!reapplied.changed);
+    assert!(matches!(reapplied.state, T3PatchState::Patched(_)));
+
+    // 4. Revert restores exact byte-for-byte original SEA binary and client picker.
+    let reverted = revert_t3_patch(Some(&ver_str), false).unwrap();
+    assert!(reverted.changed);
+    assert!(!reverted.has_backup);
+    assert_eq!(reverted.state, T3PatchState::Unpatched);
+    assert_eq!(fs::read(&bin_path).unwrap(), orig_bin_bytes);
+    assert_eq!(fs::read_to_string(&picker_path).unwrap(), orig_picker);
+
+    // 5. `fit_exact_byte_len` errors cleanly when slot cannot fit.
+    assert!(fit_exact_byte_len("const x = 1234567890;", 10).is_err());
 
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -469,7 +469,9 @@ Tip: You can also add `--experiment` (or `--experiment=subagents,subproviders`) 
 /// Formats `T3PatchState` into a concise human-readable status string.
 pub fn format_patch_state(state: &T3PatchState) -> String {
     match state {
-        T3PatchState::NotFound => "T3 server.asar not found".to_string(),
+        T3PatchState::NotFound => {
+            "T3 installation not found (server.asar / standalone t3)".to_string()
+        }
         T3PatchState::Unpatched => "unpatched (clean upstream)".to_string(),
         T3PatchState::Patched(caps) => format!("patched [{}]", caps.join(", ")),
         T3PatchState::DifferentCaps { current, desired } => format!(
