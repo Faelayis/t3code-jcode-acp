@@ -77,7 +77,8 @@ use crate::bridge::mcp_state::{
     read_configured_jcode_mcp_names_for_cwd,
 };
 use crate::commands::experiments::{
-    disable_experiments_completely, format_patch_state, spawn_detached_t3_restart,
+    claim_autopatch_restart_slot, disable_experiments_completely, format_patch_state,
+    spawn_detached_t3_restart,
 };
 use crate::commands::setup::clear_model_caches;
 use crate::core::compat::CompatProfile;
@@ -4472,7 +4473,7 @@ impl ProxyState {
                     format!("active [{}]", self.live_patched_caps.join(", "))
                 };
                 output = format!(
-                    "subagents:     {}\nsubProviders:  {}\nacpLimits:     {}\nmcpExposure:   {}\nquota:         {}\nautoPatch:     {}\nLive T3:       {}\nT3 server.asar: {}\n\nUsage: /experiments [status | enable <flag|all> | disable <flag|all>]",
+                    "subagents:     {}\nsubProviders:  {}\nacpLimits:     {}\nmcpExposure:   {}\nquota:         {}\nautoPatch:     {}\nautoRestart:   {}\nLive T3:       {}\nT3 server.asar: {}\n\nUsage: /experiments [status | enable <flag|all> | disable <flag|all>]",
                     if self.experiments.subagents {
                         "on"
                     } else {
@@ -4495,6 +4496,11 @@ impl ProxyState {
                     },
                     if self.experiments.quota { "on" } else { "off" },
                     if self.experiments.auto_patch {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if self.experiments.auto_restart {
                         "on"
                     } else {
                         "off"
@@ -4801,7 +4807,49 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
 
     if experiments.needs_asar_patch() && live_patched_caps.is_empty() {
         pending_experiment_action_prompt = true;
-        if experiments.auto_patch {
+        if experiments.auto_restart {
+            let report = inspect_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments);
+            if matches!(report.state, T3PatchState::NotFound) || report.asar_path.is_none() {
+                pending_experiment_action_prompt = false;
+                pending_restart_notice = Some(
+                    "`--experiment=autorestart` is enabled, but T3 Code's installation (server.asar / standalone t3) was not found (falling back safely)."
+                        .to_string(),
+                );
+            } else if let Some(target_path) = report.asar_path.as_deref() {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let caps = experiments.active_feature_tags();
+                if claim_autopatch_restart_slot(&paths.jcode_dir, target_path, &caps, now_secs) {
+                    let needs_apply = !matches!(report.state, T3PatchState::Patched(_));
+                    match spawn_detached_t3_restart(
+                        experiments.t3_resources_dir.as_deref(),
+                        needs_apply,
+                    ) {
+                        Ok(()) => {
+                            pending_experiment_action_prompt = false;
+                            pending_restart_notice = Some(if needs_apply {
+                                "Auto-patching & restarting T3 Code to activate `--experiment=autorestart`...".to_string()
+                            } else {
+                                "Auto-restarting T3 Code to activate `--experiment=autorestart`..."
+                                    .to_string()
+                            });
+                        }
+                        Err(err) => {
+                            pending_restart_notice = Some(format!(
+                                "Auto-restart failed ({err}) — falling back to prompt."
+                            ));
+                        }
+                    }
+                } else {
+                    pending_restart_notice = Some(
+                        "Auto-restart already attempted for this T3 build — falling back safely until restarted."
+                            .to_string(),
+                    );
+                }
+            }
+        } else if experiments.auto_patch {
             match apply_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments, false) {
                 Ok(report) if report.changed => {
                     pending_restart_notice = Some(format!(

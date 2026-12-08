@@ -2017,3 +2017,247 @@ fn acp_proxy_prompts_experiment_ask_ui_and_handles_disable() {
     assert!(child.wait().unwrap().success());
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_autorestart_claims_slot_once_then_falls_back_to_ask_ui() {
+    let tmp = make_temp_dir("t3j-acp-exp-autorestart");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    let fake_res = tmp.join("empty-resources");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&fake_res).unwrap();
+
+    // Minimal valid unpatched `server.asar` in an isolated dir (no real T3 exe nearby).
+    let header_json = br#"{"files":{}}"#;
+    let json_len = header_json.len() as u32;
+    let padded_len = (json_len + 3) & !3;
+    let mut asar_bytes = Vec::new();
+    asar_bytes.extend_from_slice(&4u32.to_le_bytes());
+    asar_bytes.extend_from_slice(&(padded_len + 8).to_le_bytes());
+    asar_bytes.extend_from_slice(&(padded_len + 4).to_le_bytes());
+    asar_bytes.extend_from_slice(&json_len.to_le_bytes());
+    asar_bytes.extend_from_slice(header_json);
+    asar_bytes.resize(16 + padded_len as usize, 0);
+    fs::write(fake_res.join("server.asar"), asar_bytes).unwrap();
+
+    let spawn_proxy = |log_name: &str| {
+        Command::new(bin_exe())
+            .arg("--experiment=autorestart")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("T3CODE_HOME", &t3_dir)
+            .env("T3_HOME", &t3_dir)
+            .env("JCODE_HOME", &jcode_dir)
+            .env("T3CODE_RESOURCES_DIR", &fake_res)
+            .env("JCODE_BIN", mock_cli_exe())
+            .env("MOCK_CLI_MODE", "jcode")
+            .env("MOCK_LOG_PATH", tmp.join(log_name))
+            .env("T3CODE_JCODE_SHARED_DAEMON", "1")
+            .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+            .env_remove("T3CODE_JCODE_PATCHED_CAPS")
+            .env_remove("T3CODE_JCODE_EXPERIMENTS")
+            .env_remove("JCODE_SOCKET")
+            .env_remove("JCODE_SHARED_DAEMON")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    // Run 1: claims the one-shot restart slot, writes stamp, and does NOT emit Ask UI.
+    let mut child1 = spawn_proxy("run1.log");
+    let mut stdin1 = child1.stdin.take().unwrap();
+    let mut reader1 = BufReader::new(child1.stdout.take().unwrap());
+    writeln!(
+        stdin1,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": { "elicitation": { "form": {} } }
+            }
+        })
+    )
+    .unwrap();
+    stdin1.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader1.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id") == Some(&json!(1)) {
+            break;
+        }
+    }
+    assert!(
+        jcode_dir.join("autopatch-restart.stamp").is_file(),
+        "first --experiment=autorestart boot must claim autopatch-restart.stamp"
+    );
+
+    writeln!(
+        stdin1,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+        })
+    )
+    .unwrap();
+    stdin1.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader1.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id") == Some(&json!(2)) {
+            break;
+        }
+    }
+    writeln!(
+        stdin1,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-1",
+                "prompt": [{ "type": "text", "text": "hello" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin1.flush().unwrap();
+    let mut saw_autorestart_notice = false;
+    loop {
+        let mut line = String::new();
+        assert!(reader1.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_ne!(
+            v.get("method").and_then(Value::as_str),
+            Some("elicitation/create"),
+            "first boot after claiming auto-restart must not emit Ask UI"
+        );
+        if v.get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("content"))
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("Auto-patching & restarting T3 Code"))
+        {
+            saw_autorestart_notice = true;
+        }
+        if v.get("id") == Some(&json!(3)) {
+            break;
+        }
+    }
+    assert!(saw_autorestart_notice, "expected auto-restart notice");
+    drop(stdin1);
+    assert!(child1.wait().unwrap().success());
+
+    // Run 2 (same unpatched server.asar): stamp blocks loop and falls back to Option A Ask UI.
+    let mut child2 = spawn_proxy("run2.log");
+    let mut stdin2 = child2.stdin.take().unwrap();
+    let mut reader2 = BufReader::new(child2.stdout.take().unwrap());
+    writeln!(
+        stdin2,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": { "elicitation": { "form": {} } }
+            }
+        })
+    )
+    .unwrap();
+    stdin2.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader2.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id") == Some(&json!(1)) {
+            break;
+        }
+    }
+    writeln!(
+        stdin2,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+        })
+    )
+    .unwrap();
+    stdin2.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader2.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id") == Some(&json!(2)) {
+            break;
+        }
+    }
+    writeln!(
+        stdin2,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-1",
+                "prompt": [{ "type": "text", "text": "hello again" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin2.flush().unwrap();
+    let elicit_id = loop {
+        let mut line = String::new();
+        assert!(reader2.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+            break v
+                .get("id")
+                .cloned()
+                .expect("expected elicitation id on fallback Ask UI");
+        }
+    };
+    writeln!(
+        stdin2,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": elicit_id,
+            "result": { "action": "accept", "content": { "action": "continue" } }
+        })
+    )
+    .unwrap();
+    stdin2.flush().unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(reader2.read_line(&mut line).unwrap() > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id") == Some(&json!(3)) {
+            break;
+        }
+    }
+
+    drop(stdin2);
+    assert!(child2.wait().unwrap().success());
+    let _ = fs::remove_dir_all(tmp);
+}

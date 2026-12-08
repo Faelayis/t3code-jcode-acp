@@ -13,10 +13,11 @@ use crate::core::t3_patch::{
     T3PatchState, apply_t3_patch, inspect_t3_patch, read_live_patched_caps_from_env,
     revert_t3_patch,
 };
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::UNIX_EPOCH;
 
 /// Parses a CLI `y/n` confirmation answer (defaults to `false` on empty/other input).
 pub fn parse_yes_no(input: &str) -> bool {
@@ -365,6 +366,61 @@ fn restart_t3_code_with_experiments(
     }
 }
 
+/// Minimum cooldown (seconds) between automatic T3 restart attempts across concurrent probes.
+const AUTOPATCH_RESTART_COOLDOWN_SECS: u64 = 30;
+
+/// Claims a one-shot auto-restart slot for the current T3 build (`path|size|mtime|caps`).
+///
+/// Returns `true` only once per unique T3 build (and never within `AUTOPATCH_RESTART_COOLDOWN_SECS`
+/// of a previous attempt), preventing restart loops and concurrent probe races.
+pub fn claim_autopatch_restart_slot(
+    jcode_dir: &Path,
+    target_path: &Path,
+    desired_caps: &[&str],
+    now_secs: u64,
+) -> bool {
+    let Ok(meta) = fs::metadata(target_path) else {
+        return false;
+    };
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp = format!(
+        "{}|{}|{}|{}",
+        target_path.display(),
+        meta.len(),
+        mtime_secs,
+        desired_caps.join(",")
+    );
+    let stamp_path = jcode_dir.join("autopatch-restart.stamp");
+    if let Ok(raw) = fs::read_to_string(&stamp_path) {
+        let mut lines = raw.lines();
+        let prev_secs = lines
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let prev_stamp = lines.next().unwrap_or("").trim();
+        if now_secs.saturating_sub(prev_secs) < AUTOPATCH_RESTART_COOLDOWN_SECS
+            || prev_stamp == stamp
+        {
+            return false;
+        }
+        let _ = fs::remove_file(&stamp_path);
+    }
+    let _ = fs::create_dir_all(jcode_dir);
+    let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stamp_path)
+    else {
+        return false;
+    };
+    writeln!(file, "{now_secs}\n{stamp}").is_ok()
+}
+
 /// Spawns `t3code-jcode-acp experiments restart [--apply]` detached so it survives T3 shutting down this proxy.
 pub fn spawn_detached_t3_restart(override_dir: Option<&str>, apply: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
@@ -380,6 +436,12 @@ pub fn spawn_detached_t3_restart(override_dir: Option<&str>, apply: bool) -> Res
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: detach cleanly without flashing a console.
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200);
+    }
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to spawn restart helper: {e}"))
@@ -443,8 +505,8 @@ fn print_experiments_help() {
 
 Usage:
   t3code-jcode-acp experiments [status]
-  t3code-jcode-acp experiments enable <all|subagents|subproviders|limits|mcp|quota|autopatch>
-  t3code-jcode-acp experiments disable <all|subagents|subproviders|limits|mcp|quota|autopatch>
+  t3code-jcode-acp experiments enable <all|subagents|subproviders|limits|mcp|quota|autopatch|autorestart>
+  t3code-jcode-acp experiments disable <all|subagents|subproviders|limits|mcp|quota|autopatch|autorestart>
   t3code-jcode-acp experiments apply [--all] [--t3-resources-dir <dir>] [--restart|--no-restart] [--dry-run]
   t3code-jcode-acp experiments revert [--t3-resources-dir <dir>] [--restart|--no-restart] [--dry-run]
   t3code-jcode-acp experiments restart [--apply] [--t3-resources-dir <dir>]
@@ -459,9 +521,10 @@ Flags:
   mcp            Tune T3 MCP exposure (disable deferred proxy filtering for full tools)
   quota          Expose J-Code / cached Antigravity quota bars in T3 sidebar /usage
   autopatch      Auto-patch T3 server.asar on --experiment launch when missing or stale
-  all            Enable/disable all flags above
+  autorestart    Auto-patch & restart T3 Code once per build on launch (falls back to prompt)
+  all            Enable/disable all flags above (except autorestart, which stays opt-in)
 
-Tip: You can also add `--experiment` (or `--experiment=subagents,subproviders`) in T3 Code's
+Tip: You can also add `--experiment` or `--experiment=autorestart` in T3 Code's
      provider `Arguments` field for per-instance activation."
     );
 }
@@ -508,6 +571,10 @@ fn print_experiments_status(paths: &AppPaths) {
     println!(
         "autoPatch:        {}",
         if eff.auto_patch { "on" } else { "off" }
+    );
+    println!(
+        "autoRestart:      {}",
+        if eff.auto_restart { "on" } else { "off" }
     );
     println!(
         "T3 Resources Dir: {}",

@@ -36,6 +36,9 @@ pub struct ExperimentsConfig {
     /// Automatically patch T3 `server.asar` on `--experiment` launch when missing or stale.
     #[serde(default)]
     pub auto_patch: bool,
+    /// Automatically patch and restart T3 Code once per T3 build on launch when unpatched.
+    #[serde(default)]
+    pub auto_restart: bool,
     /// Optional explicit path to T3 Code's `resources/` directory containing `server.asar`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_resources_dir: Option<String>,
@@ -51,6 +54,7 @@ impl ExperimentsConfig {
             && !self.mcp_exposure
             && !self.quota
             && !self.auto_patch
+            && !self.auto_restart
             && self.t3_resources_dir.is_none()
     }
 
@@ -74,6 +78,7 @@ impl ExperimentsConfig {
         self.mcp_exposure = false;
         self.quota = false;
         self.auto_patch = false;
+        self.auto_restart = false;
     }
 
     /// Materializes `EffectiveExperiments` without transient env or CLI overrides.
@@ -84,7 +89,8 @@ impl ExperimentsConfig {
             acp_limits: self.enabled || self.acp_limits,
             mcp_exposure: self.enabled || self.mcp_exposure,
             quota: self.enabled || self.quota,
-            auto_patch: self.enabled || self.auto_patch,
+            auto_patch: self.enabled || self.auto_patch || self.auto_restart,
+            auto_restart: self.auto_restart,
             t3_resources_dir: self
                 .t3_resources_dir
                 .as_deref()
@@ -104,6 +110,7 @@ impl ExperimentsConfig {
         self.mcp_exposure = eff.mcp_exposure;
         self.quota = eff.quota;
         self.auto_patch = eff.auto_patch;
+        self.auto_restart = eff.auto_restart;
         self.enabled = eff.all_features_enabled() && eff.auto_patch;
         Ok(())
     }
@@ -125,6 +132,8 @@ pub struct EffectiveExperiments {
     pub quota: bool,
     /// Auto-patch T3 `server.asar` when launching with experiments active.
     pub auto_patch: bool,
+    /// Auto-patch and restart T3 Code once per T3 build when launching unpatched.
+    pub auto_restart: bool,
     /// Explicit T3 `resources/` override directory, if configured.
     pub t3_resources_dir: Option<String>,
 }
@@ -135,9 +144,9 @@ impl EffectiveExperiments {
         self.subagents || self.sub_providers || self.acp_limits || self.mcp_exposure || self.quota
     }
 
-    /// Returns `true` if any experiment flag (including `auto_patch`) is enabled.
+    /// Returns `true` if any experiment flag (including `auto_patch` / `auto_restart`) is enabled.
     pub fn any_enabled(&self) -> bool {
-        self.needs_asar_patch() || self.auto_patch
+        self.needs_asar_patch() || self.auto_patch || self.auto_restart
     }
 
     /// Returns `true` if all five T3 feature experiments are enabled.
@@ -153,6 +162,9 @@ impl EffectiveExperiments {
         self.mcp_exposure = val;
         self.quota = val;
         self.auto_patch = val;
+        if !val {
+            self.auto_restart = false;
+        }
     }
 
     /// Deterministic sorted list of enabled feature names (for patch markers & diagnostics).
@@ -202,6 +214,12 @@ impl EffectiveExperiments {
                 "mcp" | "mcp-exposure" | "mcpexposure" | "tools" => self.mcp_exposure = val,
                 "quota" | "usage" | "usage-limits" | "usagelimits" => self.quota = val,
                 "autopatch" | "auto-patch" | "patch" | "asar" => self.auto_patch = val,
+                "autorestart" | "auto-restart" | "restart" => {
+                    self.auto_restart = val;
+                    if val {
+                        self.auto_patch = true;
+                    }
+                }
                 other => return Err(format!("Unknown experiment flag '{other}'")),
             }
         }
@@ -251,6 +269,10 @@ pub fn resolve_effective_experiments(
     }
     if let Some(cli) = cli_spec {
         let _ = eff.apply_spec(cli);
+    }
+    // Standalone `--experiment=autorestart` enables all T3 experiment features too.
+    if eff.auto_restart && !eff.needs_asar_patch() {
+        eff.set_all(true);
     }
     eff
 }

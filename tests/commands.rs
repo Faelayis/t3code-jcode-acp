@@ -1432,3 +1432,56 @@ fn install_migrates_legacy_jcode_display_name_and_preserves_custom_name() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn experiment_autorestart_flag_resolution() {
+    use t3code_jcode_acp::core::config::{AcpConfig, resolve_effective_experiments};
+
+    let cfg = AcpConfig::default();
+
+    // Standalone `--experiment=autorestart` enables all features + auto_patch + auto_restart.
+    let solo = resolve_effective_experiments(&cfg, Some("autorestart"));
+    assert!(solo.auto_restart);
+    assert!(solo.auto_patch);
+    assert!(solo.all_features_enabled());
+
+    // Selective `--experiment=subagents,autorestart` keeps only subagents + auto_patch + auto_restart.
+    let selective = resolve_effective_experiments(&cfg, Some("subagents,autorestart"));
+    assert!(selective.auto_restart);
+    assert!(selective.auto_patch);
+    assert!(selective.subagents);
+    assert!(!selective.sub_providers);
+
+    // Plain `--experiment` (`all`) keeps auto_restart off (Option A Ask UI preserved).
+    let plain = resolve_effective_experiments(&cfg, Some("all"));
+    assert!(!plain.auto_restart);
+    assert!(plain.auto_patch);
+    assert!(plain.all_features_enabled());
+}
+
+#[test]
+fn autopatch_restart_slot_prevents_loops_and_allows_new_build() {
+    use t3code_jcode_acp::commands::experiments::claim_autopatch_restart_slot;
+
+    let tmp = std::env::temp_dir().join(format!("t3jcode-slot-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let target = tmp.join("server.asar");
+    fs::write(&target, b"v1-unpatched").unwrap();
+    let caps = ["limits", "mcp", "quota", "subagents", "subproviders"];
+
+    // First attempt claims the slot.
+    assert!(claim_autopatch_restart_slot(&tmp, &target, &caps, 1_000));
+    // Repeat for the same build (even after cooldown) is blocked.
+    assert!(!claim_autopatch_restart_slot(&tmp, &target, &caps, 1_005));
+    assert!(!claim_autopatch_restart_slot(&tmp, &target, &caps, 2_000));
+
+    // New build within 30s cooldown is still blocked (prevents concurrent/double restart).
+    fs::write(&target, b"v2-updated-larger-payload").unwrap();
+    assert!(!claim_autopatch_restart_slot(&tmp, &target, &caps, 1_010));
+
+    // New build after 30s cooldown claims a fresh slot.
+    assert!(claim_autopatch_restart_slot(&tmp, &target, &caps, 1_060));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
