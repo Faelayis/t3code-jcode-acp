@@ -109,8 +109,11 @@ use std::path::PathBuf;
 use std::process::{Child as StdChild, Command as StdCommand, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(not(unix))]
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 
@@ -174,6 +177,8 @@ struct IsolationCleanupGuard {
     ag_active_path: PathBuf,
     /// Temporary socket path passed via `--socket` to both `jcode serve` and `jcode acp`.
     private_socket_path: Option<PathBuf>,
+    /// Per-instance internal IPC Unix socket paths (elicitation relay + `agy-shim` event tap).
+    ipc_socket_paths: Vec<PathBuf>,
     /// Idempotency latch preventing duplicate kills or file removals if `cleanup` precedes `drop`.
     cleaned: bool,
 }
@@ -195,6 +200,9 @@ impl IsolationCleanupGuard {
         if let Some(ref mut ch) = self.daemon_child {
             let _ = ch.kill();
             let _ = ch.wait();
+        }
+        for sock in &self.ipc_socket_paths {
+            let _ = fs::remove_file(sock);
         }
         if self.enabled {
             let _ = fs::remove_file(&self.bridge_state_path);
@@ -411,90 +419,150 @@ struct PendingElicitation {
     reply_tx: oneshot::Sender<ElicitationRelayResponse>,
 }
 
-/// Binds a loopback TCP listener (`127.0.0.1:0`) that authenticates `ElicitationRelayRequest`
-/// lines from `mcp-bridge` / `agy-shim` and forwards them into the main ACP proxy loop.
-async fn start_elicitation_relay_listener(
-    token: String,
-    req_tx: tokio::sync::mpsc::UnboundedSender<IncomingElicitation>,
-) -> Option<(String, tokio::task::JoinHandle<()>)> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
-    let endpoint = listener.local_addr().ok()?.to_string();
-    let handle = tokio::spawn(async move {
-        while let Ok((stream, _peer)) = listener.accept().await {
-            let expected_token = token.clone();
-            let tx = req_tx.clone();
-            tokio::spawn(async move {
-                let (read_half, mut write_half) = stream.into_split();
-                let reply = match read_bounded_line_async(read_half, MAX_ELICITATION_LINE_BYTES)
-                    .await
-                {
-                    Ok(line) => {
-                        match serde_json::from_str::<ElicitationRelayRequest>(line.trim()) {
-                            Ok(req) => {
-                                if !constant_time_eq(
-                                    req.token.as_bytes(),
-                                    expected_token.as_bytes(),
-                                ) {
-                                    ElicitationRelayResponse {
-                                        result: None,
-                                        error: Some(json!({
-                                            "code": -32001,
-                                            "message": "Unauthorized elicitation relay token"
-                                        })),
-                                    }
-                                } else {
-                                    let (reply_tx, reply_rx) = oneshot::channel();
-                                    if tx
-                                        .send(IncomingElicitation {
-                                            params: req.params,
-                                            reply_tx,
-                                        })
-                                        .is_err()
-                                    {
-                                        ElicitationRelayResponse {
-                                            result: None,
-                                            error: Some(json!({
-                                                "code": -32603,
-                                                "message": "ACP proxy elicitation loop is closed"
-                                            })),
-                                        }
-                                    } else {
-                                        match reply_rx.await {
-                                            Ok(resp) => resp,
-                                            Err(_) => ElicitationRelayResponse {
-                                                result: Some(json!({ "action": "cancel" })),
-                                                error: None,
-                                            },
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => ElicitationRelayResponse {
-                                result: None,
-                                error: Some(json!({
-                                    "code": -32700,
-                                    "message": format!("Invalid elicitation relay JSON: {err}")
-                                })),
+/// Handles one authenticated `ElicitationRelayRequest` connection on either Unix or TCP.
+async fn handle_elicitation_connection<R, W>(
+    read_half: R,
+    mut write_half: W,
+    expected_token: String,
+    tx: tokio::sync::mpsc::UnboundedSender<IncomingElicitation>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let reply = match read_bounded_line_async(read_half, MAX_ELICITATION_LINE_BYTES).await {
+        Ok(line) => match serde_json::from_str::<ElicitationRelayRequest>(line.trim()) {
+            Ok(req) => {
+                if !constant_time_eq(req.token.as_bytes(), expected_token.as_bytes()) {
+                    ElicitationRelayResponse {
+                        result: None,
+                        error: Some(json!({
+                            "code": -32001,
+                            "message": "Unauthorized elicitation relay token"
+                        })),
+                    }
+                } else {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if tx
+                        .send(IncomingElicitation {
+                            params: req.params,
+                            reply_tx,
+                        })
+                        .is_err()
+                    {
+                        ElicitationRelayResponse {
+                            result: None,
+                            error: Some(json!({
+                                "code": -32603,
+                                "message": "ACP proxy elicitation loop is closed"
+                            })),
+                        }
+                    } else {
+                        match reply_rx.await {
+                            Ok(resp) => resp,
+                            Err(_) => ElicitationRelayResponse {
+                                result: Some(json!({ "action": "cancel" })),
+                                error: None,
                             },
                         }
                     }
-                    Err(err) => ElicitationRelayResponse {
-                        result: None,
-                        error: Some(json!({
-                            "code": -32603,
-                            "message": err
-                        })),
-                    },
-                };
-                if let Ok(mut serialized) = serde_json::to_string(&reply) {
-                    serialized.push('\n');
-                    let _ = write_half.write_all(serialized.as_bytes()).await;
-                    let _ = write_half.flush().await;
                 }
-            });
+            }
+            Err(err) => ElicitationRelayResponse {
+                result: None,
+                error: Some(json!({
+                    "code": -32700,
+                    "message": format!("Invalid elicitation relay JSON: {err}")
+                })),
+            },
+        },
+        Err(err) => ElicitationRelayResponse {
+            result: None,
+            error: Some(json!({
+                "code": -32603,
+                "message": err
+            })),
+        },
+    };
+    if let Ok(mut serialized) = serde_json::to_string(&reply) {
+        serialized.push('\n');
+        let _ = write_half.write_all(serialized.as_bytes()).await;
+        let _ = write_half.flush().await;
+    }
+}
+
+/// Binds a Unix domain socket (on Unix, invisible to T3 Code's TCP `PortScanner`) or loopback TCP
+/// listener (`127.0.0.1:0` on Windows) for authenticated `ElicitationRelayRequest` messages.
+async fn start_elicitation_relay_listener(
+    token: String,
+    req_tx: tokio::sync::mpsc::UnboundedSender<IncomingElicitation>,
+) -> Option<(String, Option<PathBuf>, tokio::task::JoinHandle<()>)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sock_path = std::env::temp_dir().join(format!(
+            "t3j-elicit-{}-{}.sock",
+            std::process::id(),
+            random_hex_8()
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).ok()?;
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+        let endpoint = format!("unix:{}", sock_path.to_string_lossy());
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _peer)) = listener.accept().await {
+                let (read_half, write_half) = stream.into_split();
+                tokio::spawn(handle_elicitation_connection(
+                    read_half,
+                    write_half,
+                    token.clone(),
+                    req_tx.clone(),
+                ));
+            }
+        });
+        Some((endpoint, Some(sock_path), handle))
+    }
+    #[cfg(not(unix))]
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let endpoint = listener.local_addr().ok()?.to_string();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _peer)) = listener.accept().await {
+                let (read_half, write_half) = stream.into_split();
+                tokio::spawn(handle_elicitation_connection(
+                    read_half,
+                    write_half,
+                    token.clone(),
+                    req_tx.clone(),
+                ));
+            }
+        });
+        Some((endpoint, None, handle))
+    }
+}
+
+/// Authenticates and forwards newline-delimited JSON tap events from `agy-shim`.
+async fn handle_tap_connection<S: AsyncRead + Unpin>(
+    stream: S,
+    expected_token: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Value>,
+) {
+    let mut lines = BufReader::new(stream).lines();
+    let Ok(Some(first_line)) = lines.next_line().await else {
+        return;
+    };
+    let Ok(auth) = serde_json::from_str::<Value>(&first_line) else {
+        return;
+    };
+    if auth.get("tapAuth").and_then(Value::as_str) != Some(expected_token.as_str()) {
+        return;
+    }
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Ok(val) = serde_json::from_str::<Value>(&line)
+            && tx.send(val).is_err()
+        {
+            break;
         }
-    });
-    Some((endpoint, handle))
+    }
 }
 
 /// Mutable session, catalog, MCP, and retry state maintained for one ACP proxy process lifetime.
@@ -3035,7 +3103,8 @@ impl ProxyState {
     ///   events using the unified catalog.
     /// - Normalizes `available_commands_update` with built-in proxy commands and workspace `$skills`.
     fn transform_outbound(&mut self, mut msg: Value) -> Value {
-        // Remap non-auth `-32000` errors so T3 Code treats only true auth errors as login prompts.
+        // Remap non-auth `-32000` errors so T3 Code treats only true auth errors as login prompts;
+        // on true auth errors, attach `data.details` for T3 Code `v0.1.15+` `describeFailure`.
         if let Some(err_obj) = msg.get_mut("error").and_then(|v| v.as_object_mut())
             && err_obj.get("code").and_then(|v| v.as_i64()) == Some(JSONRPC_SERVER_ERROR)
         {
@@ -3055,6 +3124,15 @@ impl ProxyState {
                     JSONRPC_INTERNAL_ERROR
                 };
                 err_obj.insert("code".to_string(), json!(remapped));
+                return msg;
+            }
+            if !err_obj.contains_key("data") && !err_msg.is_empty() {
+                err_obj.insert(
+                    "data".to_string(),
+                    json!({
+                        "details": "Run `jcode login` or `t3code-jcode-acp switch-ag` to sign in or select an active account."
+                    }),
+                );
                 return msg;
             }
         }
@@ -4863,50 +4941,62 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         child_env.push(("JCODE_ACP_PROFILE".to_string(), "extended".to_string()));
     }
 
-    // In isolated mode, bind an ephemeral loopback TCP listener so `agy-shim` can stream real
-    // `agy acp` updates (`agent_thought_chunk`, `tool_call*`, `plan*`, `usage_update`, and
-    // `result.usage`) that J-Code's Antigravity runtime otherwise drops.
+    // In isolated mode, bind an internal IPC listener (Unix socket on Unix so T3 Code's TCP
+    // `PortScanner` never surfaces it in the Servers panel; loopback TCP on Windows) so `agy-shim`
+    // can stream real `agy acp` updates that J-Code's Antigravity runtime otherwise drops.
     let (tap_tx, mut tap_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let mut tap_listener_task: Option<tokio::task::JoinHandle<()>> = None;
-    if isolated_socket_enabled
-        && let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await
-        && let Ok(local_addr) = listener.local_addr()
-    {
-        let tap_token = format!("{}{}", random_hex_8(), random_hex_8());
-        child_env.push((
-            AGY_EVENT_TAP_ENV.to_string(),
-            format!("{local_addr}:{tap_token}"),
-        ));
-        let tap_tx_accept = tap_tx.clone();
-        tap_listener_task = Some(tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let expected_token = tap_token.clone();
-                let tx = tap_tx_accept.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stream).lines();
-                    let Ok(Some(first_line)) = lines.next_line().await else {
-                        return;
-                    };
-                    let Ok(auth) = serde_json::from_str::<Value>(&first_line) else {
-                        return;
-                    };
-                    if auth.get("tapAuth").and_then(Value::as_str) != Some(expected_token.as_str())
-                    {
-                        return;
+    let mut ipc_socket_paths: Vec<PathBuf> = Vec::new();
+    if isolated_socket_enabled {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tap_sock_path = std::env::temp_dir().join(format!(
+                "t3j-tap-{}-{}.sock",
+                std::process::id(),
+                random_hex_8()
+            ));
+            let _ = fs::remove_file(&tap_sock_path);
+            if let Ok(listener) = UnixListener::bind(&tap_sock_path) {
+                let _ = fs::set_permissions(&tap_sock_path, fs::Permissions::from_mode(0o600));
+                let tap_token = format!("{}{}", random_hex_8(), random_hex_8());
+                child_env.push((
+                    AGY_EVENT_TAP_ENV.to_string(),
+                    format!("unix:{}:{tap_token}", tap_sock_path.to_string_lossy()),
+                ));
+                ipc_socket_paths.push(tap_sock_path);
+                let tap_tx_accept = tap_tx.clone();
+                tap_listener_task = Some(tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        tokio::spawn(handle_tap_connection(
+                            stream,
+                            tap_token.clone(),
+                            tap_tx_accept.clone(),
+                        ));
                     }
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if let Ok(val) = serde_json::from_str::<Value>(&line)
-                            && tx.send(val).is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
+                }));
             }
-        }));
+        }
+        #[cfg(not(unix))]
+        if let Ok(listener) = TcpListener::bind("127.0.0.1:0").await
+            && let Ok(local_addr) = listener.local_addr()
+        {
+            let tap_token = format!("{}{}", random_hex_8(), random_hex_8());
+            child_env.push((
+                AGY_EVENT_TAP_ENV.to_string(),
+                format!("{local_addr}:{tap_token}"),
+            ));
+            let tap_tx_accept = tap_tx.clone();
+            tap_listener_task = Some(tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_tap_connection(
+                        stream,
+                        tap_token.clone(),
+                        tap_tx_accept.clone(),
+                    ));
+                }
+            }));
+        }
     }
 
     // In isolated mode, pre-spawn a private temporary `jcode serve` daemon bound to our PID.
@@ -4959,6 +5049,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         ag_state_path: ag_instance_state_path.clone(),
         ag_active_path: ag_active_path.clone(),
         private_socket_path: private_socket_path.clone(),
+        ipc_socket_paths,
         cleaned: false,
     }));
 
@@ -5053,7 +5144,14 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
     let (elicitation_endpoint, elicitation_token, elicitation_listener_task) =
         match start_elicitation_relay_listener(elicitation_token_raw.clone(), elicitation_tx).await
         {
-            Some((ep, handle)) => (Some(ep), Some(elicitation_token_raw), Some(handle)),
+            Some((ep, sock_path, handle)) => {
+                if let Some(path) = sock_path
+                    && let Ok(mut guard) = cleanup_guard.lock()
+                {
+                    guard.ipc_socket_paths.push(path);
+                }
+                (Some(ep), Some(elicitation_token_raw), Some(handle))
+            }
             None => (None, None, None),
         };
 

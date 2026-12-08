@@ -19,7 +19,7 @@ Once installed, **J-Code** adds a dedicated tab in T3 Code's model picker:
 - **Per-model `Provider`, `Account`, and `Reasoning Effort` menus** — Switch providers, **Claude** / **OpenAI OAuth** pools, manual [Antigravity](https://antigravity.google) profiles, and reasoning effort mid-thread.
 - **Interactive UI, Tasks, Thinking & Compaction** — Relays question cards (`ask_question`), streams thinking across providers, maps `todo` and `/swarm` into Tasks cards, shows per-tool/turn tokens with KV cache `%`, and syncs compaction.
 - **Local slash commands & `$skill` routing** — Handles 15 proxy commands (`/ag`, `/usage`, `/provider`, `/skills`, `/doctor`, …) locally, forwards `/compact`/`/memory`/`/swarm`, and expands `$<skill>` from workspace, global, and [Skillshare](https://skillshare.runkids.cc) roots.
-- **Isolated per-thread daemons & MCP bridge** — Runs a private J-Code daemon per thread and multiplexes `t3-code` plus Streamable HTTP/SSE/stdio MCP servers.
+- **Isolated per-thread daemons & MCP bridge** — Runs a private J-Code daemon per thread (using Unix domain sockets for internal IPC on Linux/macOS to keep T3's Servers panel clean) and multiplexes `t3-code` plus Streamable HTTP/SSE/stdio MCP servers.
 
 ## Install
 
@@ -162,7 +162,7 @@ Add `--experiment` in T3 Code's Provider **Arguments** (or run `t3code-jcode-acp
 
 ### Opt-In Experiments Mode (`--experiment`)
 
-All experimental flags default to **off**. Adding `--experiment` (or `--experiment=subagents,subproviders`) in T3 Code's Provider **Arguments** — or running `t3code-jcode-acp install --experiment` — strips the flag before spawning `jcode acp`, uses a pure-Rust ASAR patcher (zero C deps) to patch T3 Code's `server.asar` with an automatic `server.asar.t3jcode-bak` backup, and unlocks capabilities that stock `acpRegistry` normally restricts to built-in drivers:
+All experimental flags default to **off**. Adding `--experiment` (or `--experiment=subagents,subproviders`) in T3 Code's Provider **Arguments** — or running `t3code-jcode-acp install --experiment` — strips the flag before spawning `jcode acp`, uses a pure-Rust ASAR/SEA patcher (zero C deps) to patch Electron `server.asar` or standalone Node SEA `t3` runtimes with an automatic backup, and unlocks capabilities that stock `acpRegistry` normally restricts to built-in drivers:
 
 | Flag | What `--experiment` Unlocks | Safe Fallback (Unpatched / Before Restart) |
 | --- | --- | --- |
@@ -183,7 +183,7 @@ t3code-jcode-acp experiments revert          # Restore clean server.asar from se
 
 ## Documentation
 
-Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` and [**J-Code**](https://jcode.sh) `>= 1.4.0` — see the [Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility) for optional CLIs.
+Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` (tested `v0.1.15` & `0.1.16-nightly`) and [**J-Code**](https://jcode.sh) `>= 1.4.0` (tested `v1.5.0`) — see the [Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility) for optional CLIs.
 
 - [Documentation Index](docs/README.md) — Guide overview
 - [Feature Compatibility](docs/feature-compatibility.md) — T3 Code × J-Code matrix

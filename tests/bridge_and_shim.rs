@@ -85,6 +85,7 @@ fn switch_ag_blocks_best_and_lists_from_active_state() {
         .args(["switch-ag", "best"])
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
         .env("T3_HOME", &t3_dir)
         .env("JCODE_HOME", &jcode_dir)
         .output()
@@ -125,6 +126,7 @@ fn switch_ag_blocks_best_and_lists_from_active_state() {
         .args(["switch-ag", "list"])
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
         .env("T3_HOME", &t3_dir)
         .env("JCODE_HOME", &jcode_dir)
         .output()
@@ -213,6 +215,7 @@ fn agy_shim_multicall_injects_mcp_and_skips_gemini_dir_in_jcode_mode() {
         .arg("--resolve-profile")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
         .env("T3_HOME", &t3_dir)
         .env("JCODE_HOME", &jcode_dir)
         .env("AGY_BIN", mock_cli_exe())
@@ -238,6 +241,7 @@ fn agy_shim_multicall_injects_mcp_and_skips_gemini_dir_in_jcode_mode() {
         .args(["acp"])
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
         .env("T3_HOME", &t3_dir)
         .env("JCODE_HOME", &jcode_dir)
         .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &bridge_state)
@@ -246,6 +250,7 @@ fn agy_shim_multicall_injects_mcp_and_skips_gemini_dir_in_jcode_mode() {
         .env("MOCK_CLI_MODE", "agy")
         .env("MOCK_LOG_PATH", &log_file)
         .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
         .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
@@ -311,6 +316,7 @@ fn mcp_bridge_inactive_and_multiplex_http_plus_stdio() {
         .env("JCODE_HOME", &jcode_dir)
         .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &missing_state)
         .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
         .env_remove("MCP_BRIDGE_ENDPOINT")
@@ -661,6 +667,7 @@ fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
         .env("GEMINI_API_KEY", "should-be-scrubbed")
         .env_remove("SSH_CONNECTION")
         .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
         .env_remove("JCODE_AG_STATE_PATH")
         .stdin(Stdio::piped())
@@ -744,6 +751,7 @@ fn agy_shim_flags_env_isolation_and_session_resume_fork_mcp() {
         .env("MOCK_CLI_MODE", "agy")
         .env("MOCK_LOG_PATH", &jcode_log)
         .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
         .env_remove("JCODE_AG_STATE_PATH")
         .stdin(Stdio::piped())
@@ -1040,13 +1048,26 @@ fn t3code_jcode_acp_sha256(s: &str) -> String {
 fn agy_shim_sideband_tap_parsing_and_event_extraction() {
     use std::collections::HashSet;
     use t3code_jcode_acp::bridge::agy_shim::{
-        extract_agy_tap_event, parse_agy_event_tap_env, track_inbound_prompt_request,
+        AgyEventTapEndpoint, extract_agy_tap_event, parse_agy_event_tap_env,
+        track_inbound_prompt_request,
     };
 
-    // Valid loopback config
+    // Valid loopback TCP config
     let cfg = parse_agy_event_tap_env("127.0.0.1:41234:abc123").expect("valid loopback tap");
-    assert_eq!(cfg.addr.port(), 41234);
+    assert!(matches!(cfg.endpoint, AgyEventTapEndpoint::Tcp(a) if a.port() == 41234));
     assert_eq!(cfg.token, "abc123");
+
+    #[cfg(unix)]
+    {
+        let ucfg =
+            parse_agy_event_tap_env("unix:/tmp/t3j-tap-test.sock:tok42").expect("valid unix tap");
+        assert_eq!(
+            ucfg.endpoint,
+            AgyEventTapEndpoint::Unix(std::path::PathBuf::from("/tmp/t3j-tap-test.sock"))
+        );
+        assert_eq!(ucfg.token, "tok42");
+        assert!(parse_agy_event_tap_env("unix::tok42").is_none());
+    }
 
     // Reject non-loopback and missing token
     assert!(parse_agy_event_tap_env("192.168.1.50:41234:abc123").is_none());
@@ -1541,6 +1562,7 @@ fn mcp_bridge_exposes_and_relays_ask_question_tool() {
         .env("T3CODE_JCODE_BRIDGE_STATE_PATH", &bridge_state)
         .env("JCODE_T3_BRIDGE_STATE_PATH", &bridge_state)
         .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

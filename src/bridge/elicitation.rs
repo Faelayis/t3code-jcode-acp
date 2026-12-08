@@ -569,6 +569,22 @@ pub async fn send_elicitation_request_async(
 
     let dur = Duration::from_millis(timeout_ms.max(1_000));
     let work = async {
+        #[cfg(unix)]
+        if let Some(sock_path) = endpoint.strip_prefix("unix:") {
+            let mut stream = tokio::net::UnixStream::connect(sock_path)
+                .await
+                .map_err(|e| format!("connect elicitation relay {endpoint}: {e}"))?;
+            stream
+                .write_all(serialized.as_bytes())
+                .await
+                .map_err(|e| format!("write elicitation relay: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("flush elicitation relay: {e}"))?;
+            let line = read_bounded_line_async(stream, MAX_ELICITATION_LINE_BYTES).await?;
+            return parse_relay_response_line(&line);
+        }
         let mut stream = TokioTcpStream::connect(endpoint)
             .await
             .map_err(|e| format!("connect elicitation relay {endpoint}: {e}"))?;
@@ -606,12 +622,27 @@ pub fn send_elicitation_request_sync(
     serialized.push('\n');
 
     let dur = Duration::from_millis(timeout_ms.max(1_000));
+    #[cfg(unix)]
+    if let Some(sock_path) = endpoint.strip_prefix("unix:") {
+        let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
+            .map_err(|e| format!("connect elicitation relay {endpoint}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(dur));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        return exchange_elicitation_sync(&mut stream, serialized.as_bytes());
+    }
     let mut stream = StdTcpStream::connect(endpoint)
         .map_err(|e| format!("connect elicitation relay {endpoint}: {e}"))?;
     let _ = stream.set_read_timeout(Some(dur));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    exchange_elicitation_sync(&mut stream, serialized.as_bytes())
+}
+
+fn exchange_elicitation_sync<S: Read + Write>(
+    stream: &mut S,
+    payload: &[u8],
+) -> Result<Value, String> {
     stream
-        .write_all(serialized.as_bytes())
+        .write_all(payload)
         .map_err(|e| format!("write elicitation relay: {e}"))?;
     stream
         .flush()

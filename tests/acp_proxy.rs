@@ -114,6 +114,7 @@ fn acp_proxy_end_to_end_catalog_menus_commands_plan_tokens_and_cleanup() {
     let mut child = Command::new(bin_exe())
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
         .env("T3_HOME", &t3_dir)
         .env("JCODE_HOME", &jcode_dir)
         .env("JCODE_BIN", mock_cli_exe())
@@ -1792,6 +1793,20 @@ fn acp_proxy_prompts_experiment_ask_ui_and_handles_disable() {
     fs::create_dir_all(&jcode_dir).unwrap();
     fs::create_dir_all(&ws).unwrap();
     fs::create_dir_all(&empty_res).unwrap();
+
+    // Provide a minimal valid unpatched `server.asar` so the Ask UI triggers deterministically
+    // even on hosts without a system Electron T3 Code install (e.g. CI or standalone SEA hosts).
+    let header_json = br#"{"files":{}}"#;
+    let json_len = header_json.len() as u32;
+    let padded_len = (json_len + 3) & !3;
+    let mut asar_bytes = Vec::new();
+    asar_bytes.extend_from_slice(&4u32.to_le_bytes());
+    asar_bytes.extend_from_slice(&(padded_len + 8).to_le_bytes());
+    asar_bytes.extend_from_slice(&(padded_len + 4).to_le_bytes());
+    asar_bytes.extend_from_slice(&json_len.to_le_bytes());
+    asar_bytes.extend_from_slice(header_json);
+    asar_bytes.resize(16 + padded_len as usize, 0);
+    fs::write(empty_res.join("server.asar"), asar_bytes).unwrap();
 
     let settings_path = t3_dir.join("userdata").join("settings.json");
     fs::write(

@@ -52,25 +52,35 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-/// Environment variable carrying the per-instance loopback sideband event tap endpoint
-/// (`127.0.0.1:<port>:<token>`) from the ACP proxy to `agy-shim`.
+/// Environment variable carrying the per-instance sideband event tap endpoint
+/// (`unix:<path>:<token>` on Unix or `127.0.0.1:<port>:<token>`) from the ACP proxy to `agy-shim`.
 pub const AGY_EVENT_TAP_ENV: &str = "T3CODE_JCODE_AGY_EVENT_TAP";
 
 /// Bounded channel capacity for best-effort sideband event forwarding so `agy-shim` stdout never
 /// blocks waiting on the proxy.
 const AGY_TAP_CHANNEL_CAPACITY: usize = 512;
 
-/// Parsed loopback sideband event tap target (`127.0.0.1:<port>` + per-instance auth token).
+/// Transport target for the ACP proxy's sideband event tap listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyEventTapEndpoint {
+    /// Loopback TCP address (`127.0.0.1:<port>`).
+    Tcp(SocketAddr),
+    /// Local Unix domain socket path (`unix:<path>`).
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+/// Parsed sideband event tap target + per-instance auth token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyEventTapConfig {
-    /// Loopback TCP address of the ACP proxy's sideband listener.
-    pub addr: SocketAddr,
+    /// Transport endpoint of the ACP proxy's sideband listener.
+    pub endpoint: AgyEventTapEndpoint,
     /// Per-instance authentication token echoed in the initial handshake line.
     pub token: String,
 }
 
-/// Parses `T3CODE_JCODE_AGY_EVENT_TAP` (`127.0.0.1:<port>:<token>`), restricting connections
-/// strictly to loopback addresses.
+/// Parses `T3CODE_JCODE_AGY_EVENT_TAP` (`unix:<path>:<token>` or `127.0.0.1:<port>:<token>`),
+/// restricting TCP connections strictly to loopback addresses.
 pub fn parse_agy_event_tap_env(raw: &str) -> Option<AgyEventTapConfig> {
     let trimmed = raw.trim();
     let (addr_part, token_part) = trimmed.rsplit_once(':')?;
@@ -78,12 +88,24 @@ pub fn parse_agy_event_tap_env(raw: &str) -> Option<AgyEventTapConfig> {
     if token.is_empty() {
         return None;
     }
-    let addr: SocketAddr = addr_part.trim().parse().ok()?;
+    let addr_trimmed = addr_part.trim();
+    #[cfg(unix)]
+    if let Some(sock_path) = addr_trimmed.strip_prefix("unix:") {
+        let sock_path = sock_path.trim();
+        if sock_path.is_empty() {
+            return None;
+        }
+        return Some(AgyEventTapConfig {
+            endpoint: AgyEventTapEndpoint::Unix(PathBuf::from(sock_path)),
+            token: token.to_string(),
+        });
+    }
+    let addr: SocketAddr = addr_trimmed.parse().ok()?;
     if !addr.ip().is_loopback() {
         return None;
     }
     Some(AgyEventTapConfig {
-        addr,
+        endpoint: AgyEventTapEndpoint::Tcp(addr),
         token: token.to_string(),
     })
 }
@@ -409,7 +431,28 @@ pub fn extract_agy_tap_event(
     None
 }
 
-/// Spawns a best-effort background TCP sender for `agy-shim` sideband events.
+fn write_agy_event_tap_stream(mut stream: impl Write, token: &str, rx: mpsc::Receiver<String>) {
+    let handshake = match serde_json::to_string(&json!({ "tapAuth": token })) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if stream.write_all(handshake.as_bytes()).is_err()
+        || stream.write_all(b"\n").is_err()
+        || stream.flush().is_err()
+    {
+        return;
+    }
+    for line in rx {
+        if stream.write_all(line.as_bytes()).is_err()
+            || stream.write_all(b"\n").is_err()
+            || stream.flush().is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// Spawns a best-effort background IPC sender for `agy-shim` sideband events.
 ///
 /// Returns a bounded `SyncSender` so stdout forwarding can call `try_send` without ever blocking
 /// `agy acp` -> J-Code I/O even if the proxy closes or lags.
@@ -417,29 +460,22 @@ fn spawn_agy_event_tap_sender(
     cfg: AgyEventTapConfig,
 ) -> (mpsc::SyncSender<String>, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel::<String>(AGY_TAP_CHANNEL_CAPACITY);
-    let handle = std::thread::spawn(move || {
-        let Ok(mut stream) = TcpStream::connect_timeout(&cfg.addr, Duration::from_secs(2)) else {
-            return;
-        };
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let handshake = match serde_json::to_string(&json!({ "tapAuth": cfg.token })) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        if stream.write_all(handshake.as_bytes()).is_err()
-            || stream.write_all(b"\n").is_err()
-            || stream.flush().is_err()
-        {
-            return;
+    let handle = std::thread::spawn(move || match cfg.endpoint {
+        AgyEventTapEndpoint::Tcp(addr) => {
+            let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+                return;
+            };
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            write_agy_event_tap_stream(stream, &cfg.token, rx);
         }
-        for line in rx {
-            if stream.write_all(line.as_bytes()).is_err()
-                || stream.write_all(b"\n").is_err()
-                || stream.flush().is_err()
-            {
-                break;
-            }
+        #[cfg(unix)]
+        AgyEventTapEndpoint::Unix(path) => {
+            let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) else {
+                return;
+            };
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            write_agy_event_tap_stream(stream, &cfg.token, rx);
         }
     });
     (tx, handle)
