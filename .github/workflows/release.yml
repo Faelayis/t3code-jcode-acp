@@ -594,18 +594,21 @@ jobs:
       - name: "Upload dist-manifest.json"
         uses: actions/upload-artifact@v7
         with:
-          # Overwrite the previous copy
+          # Overwrite the previous copy (including across job reruns)
           name: artifacts-dist-manifest
           path: dist-manifest.json
-      # Create a GitHub Release while uploading all files to it
-      - name: "Download GitHub Artifacts"
-        uses: actions/download-artifact@v8
-        with:
-          pattern: artifacts-*
-          path: artifacts
-          merge-multiple: true
-      - name: Cleanup
+          overwrite: true
+      # Stage release assets from the already-fetched target/distrib/ + fresh dist-manifest.json
+      # instead of immediately re-downloading artifacts-* after Upload dist-manifest.json, which
+      # can fail with ArtifactNotFoundError due to GitHub Artifact eventual consistency.
+      - name: Stage release artifacts
+        shell: bash
         run: |
+          set -euo pipefail
+          rm -rf artifacts
+          mkdir -p artifacts
+          cp -a target/distrib/. artifacts/
+          cp dist-manifest.json artifacts/dist-manifest.json
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
       - id: create-release
