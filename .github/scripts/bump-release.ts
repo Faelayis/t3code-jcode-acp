@@ -253,11 +253,95 @@ export function injectCompatibilityIntoChangelog(
   fs.writeFileSync(changelogPath, updated.join(eol), "utf8");
 }
 
+export function collapseRolledUpPrereleaseSections(content: string, tag: string): string {
+  const normalizedTag = tag.startsWith("v") ? tag : `v${tag}`;
+  if (normalizedTag.includes("-")) {
+    return content;
+  }
+
+  const headingPrefix = `## [${normalizedTag}]`;
+  const lines = content.split(/\r?\n/);
+  const headingIdx = lines.findIndex((line) => line.startsWith(headingPrefix));
+  if (headingIdx === -1) {
+    throw new Error(`Could not find heading '${headingPrefix}' in changelog`);
+  }
+
+  const firstNextIdx = lines.findIndex(
+    (line, idx) => idx > headingIdx && line.startsWith("## [")
+  );
+  if (firstNextIdx === -1) {
+    return content;
+  }
+
+  const prereleaseHeadingRe = /^## \[(v?\d+\.\d+\.\d+-[^\]]+)\]/;
+  const prereleaseTags: string[] = [];
+  let keepFromIdx = firstNextIdx;
+  while (keepFromIdx < lines.length) {
+    const match = lines[keepFromIdx].match(prereleaseHeadingRe);
+    if (!match) break;
+    prereleaseTags.push(match[1]);
+    const nextIdx = lines.findIndex(
+      (line, idx) => idx > keepFromIdx && line.startsWith("## [")
+    );
+    keepFromIdx = nextIdx === -1 ? lines.length : nextIdx;
+  }
+
+  if (prereleaseTags.length === 0) {
+    return content;
+  }
+
+  const demotedLines: string[] = [];
+  for (let i = firstNextIdx; i < keepFromIdx; i++) {
+    const line = lines[i];
+    if (i > firstNextIdx && prereleaseHeadingRe.test(line) && demotedLines.at(-1) !== "") {
+      demotedLines.push("");
+    }
+    demotedLines.push(line.replace(/^(#{2,5})(\s+)/, "$1#$2"));
+  }
+  while (demotedLines.length > 0 && demotedLines.at(-1) === "") {
+    demotedLines.pop();
+  }
+
+  const summaryLabel =
+    prereleaseTags.length === 1
+      ? `Pre-release (${prereleaseTags[0]})`
+      : `Pre-releases (${prereleaseTags.join(", ")})`;
+
+  const before = lines.slice(0, firstNextIdx);
+  while (before.length > 0 && before.at(-1) === "") {
+    before.pop();
+  }
+
+  const detailsBlock = [
+    "",
+    "<details>",
+    `<summary>${summaryLabel}</summary>`,
+    "",
+    ...demotedLines,
+    "",
+    "</details>",
+    "",
+  ];
+
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const updated = [...before, ...detailsBlock, ...lines.slice(keepFromIdx)];
+  return updated.join(eol);
+}
+
+export function collapseRolledUpPrereleasesInFile(changelogPath: string, tag: string): void {
+  const content = fs.readFileSync(changelogPath, "utf8");
+  const updated = collapseRolledUpPrereleaseSections(content, tag);
+  if (updated !== content) {
+    fs.writeFileSync(changelogPath, updated, "utf8");
+  }
+}
+
 interface ParsedArgs {
   bump?: BumpKind;
   channel: ReleaseChannel;
   dryRun: boolean;
   injectCompat?: string;
+  collapsePrereleases?: string;
   printCompat: boolean;
   tag?: string;
 }
@@ -267,6 +351,7 @@ function parseArgs(argv: string[]): ParsedArgs {
   let channelRaw = "stable";
   let dryRun = false;
   let injectCompat: string | undefined;
+  let collapsePrereleases: string | undefined;
   let printCompat = false;
   let tag: string | undefined;
 
@@ -280,6 +365,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       injectCompat = argv[++i];
     } else if (arg.startsWith("--inject-compat=")) {
       injectCompat = arg.slice("--inject-compat=".length);
+    } else if (arg === "--collapse-prereleases" && argv[i + 1]) {
+      collapsePrereleases = argv[++i];
+    } else if (arg.startsWith("--collapse-prereleases=")) {
+      collapsePrereleases = arg.slice("--collapse-prereleases=".length);
     } else if (arg === "--tag" && argv[i + 1]) {
       tag = argv[++i];
     } else if (arg.startsWith("--tag=")) {
@@ -294,7 +383,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       channelRaw = arg.slice("--channel=".length);
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun .github/scripts/bump-release.ts --bump <patch|minor|major> [--channel <stable|beta>] [--dry-run] | --inject-compat <CHANGELOG.md> --tag <vX.Y.Z> | --print-compat"
+        "Usage: bun .github/scripts/bump-release.ts --bump <patch|minor|major> [--channel <stable|beta>] [--dry-run] | --inject-compat <CHANGELOG.md> --tag <vX.Y.Z> | --collapse-prereleases <CHANGELOG.md> --tag <vX.Y.Z> | --print-compat"
       );
       process.exit(0);
     } else {
@@ -310,6 +399,12 @@ function parseArgs(argv: string[]): ParsedArgs {
       throw new Error("--inject-compat requires --tag <vX.Y.Z>");
     }
     return { channel: "stable", dryRun, injectCompat, printCompat, tag };
+  }
+  if (collapsePrereleases) {
+    if (!tag) {
+      throw new Error("--collapse-prereleases requires --tag <vX.Y.Z>");
+    }
+    return { channel: "stable", dryRun, collapsePrereleases, printCompat, tag };
   }
 
   if (bumpRaw !== "patch" && bumpRaw !== "minor" && bumpRaw !== "major") {
@@ -336,6 +431,10 @@ function main(): void {
   if (args.injectCompat && args.tag) {
     const meta = readCompatibilityMetadata(cargoToml);
     injectCompatibilityIntoChangelog(path.resolve(rootDir, args.injectCompat), args.tag, meta);
+    return;
+  }
+  if (args.collapsePrereleases && args.tag) {
+    collapseRolledUpPrereleasesInFile(path.resolve(rootDir, args.collapsePrereleases), args.tag);
     return;
   }
 

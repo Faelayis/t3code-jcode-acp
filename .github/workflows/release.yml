@@ -138,10 +138,19 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+          PRERELEASE: ${{ steps.bump.outputs.prerelease }}
         run: |
           set -euo pipefail
-          git-cliff --config .github/cliff.toml --unreleased --tag "${{ steps.bump.outputs.tag }}" --prepend CHANGELOG.md
-          bun .github/scripts/bump-release.ts --inject-compat CHANGELOG.md --tag "${{ steps.bump.outputs.tag }}"
+          CLIFF_ARGS=(--config .github/cliff.toml --unreleased --tag "${RELEASE_TAG}" --prepend CHANGELOG.md)
+          if [ "${PRERELEASE}" != "true" ]; then
+            CLIFF_ARGS+=(--ignore-tags 'v[0-9]+\.[0-9]+\.[0-9]+-')
+          fi
+          git-cliff "${CLIFF_ARGS[@]}"
+          bun .github/scripts/bump-release.ts --inject-compat CHANGELOG.md --tag "${RELEASE_TAG}"
+          if [ "${PRERELEASE}" != "true" ]; then
+            bun .github/scripts/bump-release.ts --collapse-prereleases CHANGELOG.md --tag "${RELEASE_TAG}"
+          fi
       - name: Preview dry-run plan
         if: ${{ inputs.dry_run == true }}
         shell: bash
