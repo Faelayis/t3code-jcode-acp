@@ -2,6 +2,23 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.0-beta.3] - 2026-12-08
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Features
+
+- [`41cc7a7`](https://github.com/Faelayis/t3code-jcode-acp/commit/41cc7a7b18f226ca48a82aa1ec4d37af1a09204c) Add opt-in automatic T3 restart for experiments (@Faelayis)
+
+### Maintenance
+
+- [`71c5e47`](https://github.com/Faelayis/t3code-jcode-acp/commit/71c5e47f5474452caae58bd152a7e877b4ced834) Avoid ETXTBSY in parallel agy-shim tests (@Faelayis)
+
+**Full Changelog**: [`v0.4.0-beta.2...v0.4.0-beta.3`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.0-beta.2...v0.4.0-beta.3)
 ## [v0.4.0-beta.2] - 2026-12-08
 
 ### Compatibility
