@@ -7,8 +7,9 @@
 // Ref: refs/t3code/packages/provider-acp-registry/src/server/authenticationState.ts (acp-auth-<hash>.json)
 
 use crate::commands::setup::{clear_model_caches, model_cache_paths, parse_json_lenient};
-use crate::core::config::get_acp_config_path;
+use crate::core::config::{get_acp_config_path, read_acp_config};
 use crate::core::paths::{AppPaths, atomic_write_json_pretty};
+use crate::core::t3_patch::revert_t3_patch;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -37,7 +38,7 @@ Usage:
   t3code-jcode-acp uninstall [options]
 
 Options:
-  --purge       Also remove wrapper config & state files (acp-config.json, tokens-config.json, ag-active.json, t3-mcp-bridge.json)
+  --purge       Also remove wrapper config & state files (acp-config.json, tokens-config.json, ag-active.json, t3-mcp-bridge.json, t3-quota.json)
   --dry-run     Show what would be removed without modifying files
   --quiet, -q   Suppress output
   --help, -h    Show this help"
@@ -183,13 +184,25 @@ pub fn run_uninstall(args: &[String], paths: &AppPaths) -> UninstallResult {
         removed_files.extend(clear_model_caches(paths));
     }
 
-    // 5. Optionally purge wrapper config/state while keeping `antigravity_oauth.json` untouched.
+    // 5. Revert any T3 server.asar experimental patch backup if present.
+    let exp_override = read_acp_config(&paths.jcode_dir)
+        .experiments
+        .t3_resources_dir;
+    if let Ok(report) = revert_t3_patch(exp_override.as_deref(), dry_run)
+        && report.changed
+        && let Some(asar_path) = report.asar_path
+    {
+        removed_files.push(asar_path);
+    }
+
+    // 6. Optionally purge wrapper config/state while keeping `antigravity_oauth.json` untouched.
     if purge {
         for target in [
             get_acp_config_path(&paths.jcode_dir),
             paths.jcode_dir.join("tokens-config.json"),
             paths.jcode_dir.join("ag-active.json"),
             paths.jcode_dir.join("t3-mcp-bridge.json"),
+            crate::core::quota::quota_cache_path(&paths.jcode_dir),
         ] {
             if target.exists() {
                 if !dry_run {

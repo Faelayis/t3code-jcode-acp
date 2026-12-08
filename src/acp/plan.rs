@@ -675,4 +675,283 @@ impl PlanTracker {
         }));
         emitted
     }
+
+    /// Translates a J-Code `swarm_status` event into native T3 ACP `tool_call` / `tool_call_update`
+    /// notifications annotated with `_meta["t3code.jcode/subagent"]` when the `subagents`
+    /// experiment is active in the live T3 server.
+    pub fn emit_swarm_subagent_updates(
+        &mut self,
+        session_id: &str,
+        event: &serde_json::Map<String, Value>,
+    ) -> Vec<Value> {
+        let Some(members) = event.get("members").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let has_headless = members.iter().any(|m| {
+            m.get("is_headless")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+        if members.len() <= 1 && !has_headless {
+            return Vec::new();
+        }
+        let mut emitted = Vec::new();
+        for member in members {
+            let Some(obj) = member.as_object() else {
+                continue;
+            };
+            let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
+            if role.eq_ignore_ascii_case("coordinator") {
+                continue;
+            }
+            let Some(member_sid) = obj
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = obj
+                .get("friendly_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(member_sid);
+            let raw_status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let sub_status = match raw_status.as_str() {
+                "failed" | "error" => "failed",
+                "stopped" | "completed" | "done" | "idle" => "completed",
+                _ => "running",
+            };
+            let detail = obj
+                .get("task_label")
+                .or_else(|| obj.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("<t3_code_instructions>"))
+                .unwrap_or("");
+            let model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let call_id = format!("jcode-swarm:{member_sid}");
+            let sig = format!("{sub_status}|{name}|{detail}|{}", model.unwrap_or(""));
+            let cache_key = (session_id.to_string(), "swarm_subagent");
+            let entry_key = format!("{call_id}:{sig}");
+            if self
+                .last_emitted_plan
+                .get(&cache_key)
+                .is_some_and(|prev| prev.split('\n').any(|line| line == entry_key))
+            {
+                continue;
+            }
+            let is_new = !self
+                .active_plan_id
+                .contains_key(&(call_id.clone(), "swarm_seen"));
+            self.active_plan_id
+                .insert((call_id.clone(), "swarm_seen"), sig.clone());
+            let update_kind = if is_new {
+                "tool_call"
+            } else {
+                "tool_call_update"
+            };
+            let tool_status = match sub_status {
+                "failed" => "failed",
+                "completed" => "completed",
+                _ => "in_progress",
+            };
+            emitted.push(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": update_kind,
+                        "toolCallId": call_id,
+                        "title": format!("Swarm worker @{name}"),
+                        "kind": "other",
+                        "status": tool_status,
+                        "_meta": {
+                            "t3code.jcode/subagent": {
+                                "nativeTaskId": call_id,
+                                "childSessionId": member_sid,
+                                "prompt": detail,
+                                "title": format!("@{name}"),
+                                "model": model,
+                                "status": sub_status,
+                                "result": Value::Null
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        if !emitted.is_empty() {
+            let sigs: Vec<String> = emitted
+                .iter()
+                .filter_map(|m| {
+                    let u = m.get("params")?.get("update")?;
+                    let id = u.get("toolCallId")?.as_str()?;
+                    let st = u
+                        .get("_meta")?
+                        .get("t3code.jcode/subagent")?
+                        .get("status")?
+                        .as_str()?;
+                    let title = u
+                        .get("_meta")?
+                        .get("t3code.jcode/subagent")?
+                        .get("title")?
+                        .as_str()
+                        .unwrap_or("");
+                    let prompt = u
+                        .get("_meta")?
+                        .get("t3code.jcode/subagent")?
+                        .get("prompt")?
+                        .as_str()
+                        .unwrap_or("");
+                    let model = u
+                        .get("_meta")?
+                        .get("t3code.jcode/subagent")?
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    Some(format!(
+                        "{id}:{st}|{}|{prompt}|{model}",
+                        title.trim_start_matches('@')
+                    ))
+                })
+                .collect();
+            self.last_emitted_plan
+                .insert((session_id.to_string(), "swarm_subagent"), sigs.join("\n"));
+        }
+        emitted
+    }
+}
+
+/// Annotates outbound `tool_call` / `tool_call_update` payloads for subagent/swarm launcher tools
+/// with `_meta["t3code.jcode/subagent"]` when the `subagents` experiment is live in T3.
+pub fn annotate_subagent_tool_call(msg: &mut Value) {
+    if msg.get("method").and_then(Value::as_str) != Some("session/update") {
+        return;
+    }
+    let Some(upd) = msg
+        .get_mut("params")
+        .and_then(|p| p.get_mut("update"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let kind = upd
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind != "tool_call" && kind != "tool_call_update" {
+        return;
+    }
+    let Some(tool_call_id) = upd
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let title = upd.get("title").and_then(Value::as_str).unwrap_or("");
+    let raw_input = upd.get("rawInput").and_then(Value::as_object);
+    let raw_name = upd
+        .get("name")
+        .or_else(|| upd.get("toolName"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            raw_input
+                .and_then(|r| r.get("name"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let lower_name = raw_name.trim().to_ascii_lowercase();
+    let lower_title = title.trim().to_ascii_lowercase();
+
+    let is_swarm_add = lower_name == "swarm"
+        && raw_input
+            .and_then(|r| r.get("action"))
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("add"));
+    let is_subagent_tool = matches!(
+        lower_name.as_str(),
+        "subagent" | "agent" | "task" | "invoke_subagent"
+    ) || is_swarm_add
+        || lower_title.starts_with("add swarm worker")
+        || lower_title.starts_with("run subagent");
+    if !is_subagent_tool {
+        return;
+    }
+
+    let raw_status = upd
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let sub_status = match raw_status.as_str() {
+        "failed" | "error" => "failed",
+        "completed" | "done" => "completed",
+        _ => "running",
+    };
+    let prompt = raw_input
+        .and_then(|r| {
+            r.get("prompt")
+                .or_else(|| r.get("brief"))
+                .or_else(|| r.get("task"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let sub_title = raw_input
+        .and_then(|r| {
+            r.get("description")
+                .or_else(|| r.get("role"))
+                .or_else(|| r.get("name"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            let t = title.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+    let model = raw_input
+        .and_then(|r| r.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let meta_obj = upd
+        .entry("_meta".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(meta_map) = meta_obj.as_object_mut()
+        && !meta_map.contains_key("t3code.jcode/subagent")
+    {
+        meta_map.insert(
+            "t3code.jcode/subagent".to_string(),
+            json!({
+                "nativeTaskId": tool_call_id,
+                "childSessionId": Value::Null,
+                "prompt": prompt,
+                "title": sub_title,
+                "model": model,
+                "status": sub_status,
+                "result": Value::Null
+            }),
+        );
+    }
 }

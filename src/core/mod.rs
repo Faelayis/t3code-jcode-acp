@@ -10,6 +10,8 @@
 //! - [`providers`]: Builtin and live `jcode` provider registry, alias canonicalization,
 //!   allowlist/denylist filtering, custom ordering, and `/usage` heading matching.
 
+/// Pure-Rust Electron ASAR archive reader and streaming rewriter.
+pub mod asar;
 /// Persistent ACP proxy configuration, account-source modes, and catalog cache fingerprinting.
 pub mod config;
 /// Three-layer model display-name resolution, `models.dev` cache refresh, and token casing.
@@ -18,3 +20,7 @@ pub mod model_names;
 pub mod paths;
 /// Provider metadata registry, alias normalization, menu/short labels, and `/usage` matching.
 pub mod providers;
+/// Quota snapshot aggregation from `jcode usage` and explicit cached Antigravity limits.
+pub mod quota;
+/// Discovery, inspection, and idempotent pattern-based patching of T3 Code's `server.asar`.
+pub mod t3_patch;

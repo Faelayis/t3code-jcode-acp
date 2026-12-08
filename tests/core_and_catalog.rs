@@ -9,24 +9,28 @@ use t3code_jcode_acp::accounts::discovery::{
 };
 use t3code_jcode_acp::accounts::switch_ag::{parse_agy_usage_json, sort_antigravity_usage_windows};
 use t3code_jcode_acp::acp::catalog::{
-    bound_models_for_t3, build_model_reasoning_meta, load_catalog,
+    bound_models_for_t3, bound_models_for_t3_with_limit, build_model_reasoning_meta, load_catalog,
 };
 use t3code_jcode_acp::acp::labels::{
     compare_model_names, extract_effort_from_raw_model, format_effort_label,
     is_antigravity_broken_pipe_error, is_likely_auth_error_message,
     is_unsupported_reasoning_effort_error, normalize_merge_key, to_title_case_label,
 };
-use t3code_jcode_acp::acp::plan::{PlanTracker, extract_plan_title, normalize_plan_priority};
+use t3code_jcode_acp::acp::plan::{
+    PlanTracker, annotate_subagent_tool_call, extract_plan_title, normalize_plan_priority,
+};
 use t3code_jcode_acp::acp::skills::{
     build_normalized_available_commands, parse_skill_frontmatter, rewrite_dollar_skills_in_text,
 };
 use t3code_jcode_acp::acp::tokens::TokenTracker;
 use t3code_jcode_acp::acp::types::{
     CatalogCachePayload, JcodeModelRoute, ModelCatalog, ProviderRoute, T3_ACP_MAX_MODELS,
-    UnifiedModelEntry,
+    T3_EXP_MAX_MODELS, UnifiedModelEntry,
 };
+use t3code_jcode_acp::core::asar::{AsarArchive, write_minimal_asar};
 use t3code_jcode_acp::core::config::{
-    AcpConfig, CatalogFingerprintParams, compute_catalog_fingerprint, read_acp_config,
+    AcpConfig, CatalogFingerprintParams, EffectiveExperiments, ExperimentsConfig,
+    compute_catalog_fingerprint, parse_experiment_args, read_acp_config,
 };
 use t3code_jcode_acp::core::model_names::{
     clean_registry_display_name, create_model_name_resolver, format_model_display_name,
@@ -38,6 +42,9 @@ use t3code_jcode_acp::core::paths::{
 use t3code_jcode_acp::core::providers::{
     JcodeProviderInfo, build_provider_registry, filter_and_order_providers, matches_usage_heading,
     resolve_provider_id, resolve_usage_target_provider,
+};
+use t3code_jcode_acp::core::t3_patch::{
+    T3PatchState, apply_t3_patch, inspect_t3_patch, parse_patch_marker, revert_t3_patch,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -141,6 +148,7 @@ fn providers_resolution_filtering_and_usage_matching() {
         disabled_providers: vec!["zai".to_string()],
         provider_order: vec!["zai".to_string(), "openai".to_string()],
         models_dev_sync: true,
+        ..AcpConfig::default()
     };
     let ordered = filter_and_order_providers(
         &[
@@ -1551,4 +1559,253 @@ fn plan_tracker_isolates_todo_swarm_plan_and_swarm_status_slots() {
         "plan_removed"
     );
     assert_eq!(cleared[0]["params"]["update"]["planId"], "Swarm smoke test");
+}
+
+#[test]
+fn experiments_config_and_arg_parsing() {
+    let raw_args = vec![
+        "--foo".to_string(),
+        "--experiment".to_string(),
+        "--bar=1".to_string(),
+    ];
+    let (spec, fwd) = parse_experiment_args(&raw_args);
+    assert_eq!(spec.as_deref(), Some("all"));
+    assert_eq!(fwd, vec!["--foo".to_string(), "--bar=1".to_string()]);
+
+    let (spec2, fwd2) = parse_experiment_args(&[
+        "--experiment=subagents,subproviders,-limits".to_string(),
+        "keep".to_string(),
+    ]);
+    assert_eq!(spec2.as_deref(), Some("subagents,subproviders,-limits"));
+    assert_eq!(fwd2, vec!["keep".to_string()]);
+
+    let mut cfg = ExperimentsConfig::default();
+    assert!(cfg.is_default());
+    cfg.apply_spec("subagents,subproviders,-limits").unwrap();
+    assert!(cfg.subagents);
+    assert!(cfg.sub_providers);
+    assert!(!cfg.acp_limits);
+
+    let mut eff = EffectiveExperiments::default();
+    eff.apply_spec("all,no-mcp").unwrap();
+    assert!(eff.subagents && eff.sub_providers && eff.acp_limits && eff.auto_patch);
+    assert!(!eff.mcp_exposure);
+}
+
+#[test]
+fn asar_round_trip_and_t3_patch_apply_revert() {
+    let tmp = make_temp_dir("asar-patch");
+    let res_dir = tmp.join("resources");
+    fs::create_dir_all(&res_dir).unwrap();
+    let asar_path = res_dir.join("server.asar");
+
+    // Synthetic minified JS matching the exact T3 server.asar anchors, including a leading shebang.
+    let synthetic_runtime = concat!(
+        "#!/usr/bin/env node\n",
+        "function normalizedModel(e,t){return{id:e,name:boundedText(t.name,160)||e,description:t.description===null?null:boundedText(t.description,Cb)||null}}",
+        "function normalizeModels(e,t){let n=new Set,r=[];for(let t of e){if(r.length===256)break;r.push(t)}if(t!==null&&r.length===256&&!n.has(t)){let n=e.find(e=>e.id===t);n!==void 0&&(r[255]=normalizedModel(t,n))}return r}",
+        "function selectChoices(e){let t=new Set,n=[];for(let r of e){if(n.push({id:r}),n.length===64)break}return n}",
+        "function acpProviderOptionDescriptors(e){let t=[];for(let a of e.configOptions??[]){if(t.length===16)return t}return t.slice(0,16)}",
+        "function normalizeAcpRegistryLiveConfiguration(e,t,n,r){let i=x,o=i===void 0?(n?.availableModels??[]).map(e=>({id:e.modelId,name:e.name,description:e.description??null})):flattenSelectChoices(i.options).map(e=>({id:e.value,name:e.name,description:e.description??null}));return o}",
+        "function withUsageLimits(e,t){if(e.usageLimits===t)return e;let{usageLimits:n,...r}=e;return t?{...r,usageLimits:t}:r}",
+        "function makeAcpRegistryAdapterV2(){const resolve=(e,t,n)=>({distribution:`local`,spawn:{command:i.isAbsolute(o)?o:`${i.resolve(s)}${i.sep}${o.slice(s.length)}`,args:e.commandArgs,cwd:t,env:a,shell:!1}});return yield*J6({instanceId:e.instanceId,flavor:x,selfInvocation:e.selfInvocation})}",
+        "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
+        "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
+        "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
+        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Sde,getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}"
+    );
+    let side_file = b"hello-unchanged-bytes";
+    write_minimal_asar(
+        &[
+            ("apps/server/dist/other.mjs", side_file, true),
+            (
+                "apps/server/dist/runtimeLayer-TEST.mjs",
+                synthetic_runtime.as_bytes(),
+                true,
+            ),
+        ],
+        &asar_path,
+    )
+    .unwrap();
+
+    let mut eff = EffectiveExperiments::default();
+    eff.set_all(true);
+    let res_str = res_dir.to_string_lossy().into_owned();
+    let before = inspect_t3_patch(Some(&res_str), &eff);
+    assert_eq!(before.state, T3PatchState::Unpatched);
+
+    let applied = apply_t3_patch(Some(&res_str), &eff, false).unwrap();
+    assert!(applied.changed);
+    assert!(applied.has_backup);
+    assert_eq!(
+        applied.state,
+        T3PatchState::Patched(vec![
+            "limits".to_string(),
+            "mcp".to_string(),
+            "quota".to_string(),
+            "subagents".to_string(),
+            "subproviders".to_string(),
+        ])
+    );
+
+    // Re-applying with identical flags must be a no-op.
+    let reapplied = apply_t3_patch(Some(&res_str), &eff, false).unwrap();
+    assert!(!reapplied.changed);
+
+    // Verify unchanged sibling file survived repack intact and patched chunk has marker & expanded limits.
+    let patched_archive = AsarArchive::open(&asar_path).unwrap();
+    assert_eq!(
+        patched_archive
+            .read_file("apps/server/dist/other.mjs")
+            .unwrap()
+            .as_deref(),
+        Some(side_file.as_slice())
+    );
+    let patched_js = String::from_utf8(
+        patched_archive
+            .read_file("apps/server/dist/runtimeLayer-TEST.mjs")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(patched_js.starts_with("#!/usr/bin/env node\n"));
+    assert!(parse_patch_marker(&patched_js).is_some());
+    assert!(patched_js.contains("T3CODE_JCODE_PATCHED_CAPS"));
+    assert!(patched_js.contains("t3code.jcode/subagent"));
+    assert!(patched_js.contains("__t3jcodeAttachSubProviders"));
+    assert!(patched_js.contains("===1024"));
+    assert!(patched_js.contains("===256)"));
+    assert!(patched_js.contains("===32)"));
+    assert!(patched_js.contains("__t3jcodeQuotaFor"));
+    assert!(patched_js.contains("t3-quota.json"));
+    assert!(patched_js.contains("const __q=__t3jcodeQuotaFor(e);if(__q)t=__q;"));
+    assert!(patched_js.contains("initialSnapshot:()=>{const __s=Ub(x);"));
+
+    // Revert must restore exact original bytes.
+    let reverted = revert_t3_patch(Some(&res_str), false).unwrap();
+    assert!(reverted.changed);
+    assert!(!reverted.has_backup);
+    let restored_archive = AsarArchive::open(&asar_path).unwrap();
+    let restored_js = String::from_utf8(
+        restored_archive
+            .read_file("apps/server/dist/runtimeLayer-TEST.mjs")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_js, synthetic_runtime);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn proxy_experiments_limits_and_subagent_annotations() {
+    // 1. Expanded model cap retains 300 models when limit = T3_EXP_MAX_MODELS (1024).
+    let models: Vec<_> = (0..300)
+        .map(|i| json!({ "modelId": format!("m-{i}"), "name": format!("Model {i}") }))
+        .collect();
+    let capped_default = bound_models_for_t3(models.clone(), "modelId", "m-299");
+    assert_eq!(capped_default.len(), T3_ACP_MAX_MODELS);
+    let capped_exp = bound_models_for_t3_with_limit(models, "modelId", "m-299", T3_EXP_MAX_MODELS);
+    assert_eq!(capped_exp.len(), 300);
+
+    // 2. annotate_subagent_tool_call injects `_meta["t3code.jcode/subagent"]` for swarm add / subagent calls.
+    let mut tool_msg = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "name": "swarm",
+                "title": "Add swarm worker @alpha",
+                "status": "in_progress",
+                "rawInput": {
+                    "action": "add",
+                    "name": "alpha",
+                    "brief": "Audit tests",
+                    "model": "claude-sonnet-4"
+                }
+            }
+        }
+    });
+    annotate_subagent_tool_call(&mut tool_msg);
+    let meta = &tool_msg["params"]["update"]["_meta"]["t3code.jcode/subagent"];
+    assert_eq!(meta["nativeTaskId"], "call_1");
+    assert_eq!(meta["title"], "alpha");
+    assert_eq!(meta["prompt"], "Audit tests");
+    assert_eq!(meta["model"], "claude-sonnet-4");
+    assert_eq!(meta["status"], "running");
+
+    // 3. PlanTracker::emit_swarm_subagent_updates emits native subagent tool_call + update.
+    let mut plan = PlanTracker::new();
+    let swarm_ev = json!({
+        "members": [
+            { "session_id": "coord", "role": "coordinator", "status": "working" },
+            { "session_id": "w1", "friendly_name": "worker-1", "status": "working", "task_label": "Build ASAR", "model": "gpt-5" }
+        ]
+    });
+    let first = plan.emit_swarm_subagent_updates("s1", swarm_ev.as_object().unwrap());
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["params"]["update"]["sessionUpdate"], "tool_call");
+    assert_eq!(
+        first[0]["params"]["update"]["_meta"]["t3code.jcode/subagent"]["childSessionId"],
+        "w1"
+    );
+    assert_eq!(
+        first[0]["params"]["update"]["_meta"]["t3code.jcode/subagent"]["status"],
+        "running"
+    );
+}
+
+#[test]
+fn quota_parse_and_cache_round_trip() {
+    use t3code_jcode_acp::core::quota::{
+        T3UsageLimitsSnapshot, parse_jcode_usage_to_windows, quota_cache_path, write_quota_cache,
+    };
+
+    let now = chrono::Utc::now();
+    let raw = concat!(
+        "Claude\n",
+        "------\n",
+        "Session: ███░░░░░░░  35%  (resets in 2h 10m)\n",
+        "Weekly: ██░░░░░░░░  20%  (resets in 3d 4h)\n",
+        "\n",
+        "Antigravity\n",
+        "-----------\n",
+        "Gemini 5h: ██████░░░░  60%  (resets in 1h)\n"
+    );
+    let windows = parse_jcode_usage_to_windows(raw, now);
+    // Antigravity sections are intentionally skipped (cache-only, no background `agy` probe).
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].kind, "session");
+    assert_eq!(windows[0].used_percent, 35.0);
+    assert_eq!(windows[0].window_duration_mins, Some(300));
+    assert!(windows[0].resets_at.is_some());
+    assert_eq!(windows[1].kind, "weekly");
+    assert_eq!(windows[1].used_percent, 20.0);
+    assert_eq!(windows[1].window_duration_mins, Some(10_080));
+    assert_ne!(windows[0].id, windows[1].id);
+
+    let tmp = make_temp_dir("quota-cache");
+    // Empty snapshots must never clobber previously known bars.
+    let empty = T3UsageLimitsSnapshot {
+        checked_at: now.to_rfc3339(),
+        windows: Vec::new(),
+        unavailable: None,
+    };
+    write_quota_cache(&tmp, &empty).unwrap();
+    assert!(!quota_cache_path(&tmp).exists());
+
+    let snapshot = T3UsageLimitsSnapshot {
+        checked_at: now.to_rfc3339(),
+        windows: windows.clone(),
+        unavailable: None,
+    };
+    write_quota_cache(&tmp, &snapshot).unwrap();
+    let written = fs::read_to_string(quota_cache_path(&tmp)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(parsed["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["windows"][0]["usedPercent"], 35.0);
+    let _ = fs::remove_dir_all(&tmp);
 }

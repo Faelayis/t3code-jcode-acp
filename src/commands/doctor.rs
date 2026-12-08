@@ -7,14 +7,16 @@
 use crate::accounts::discovery::{
     list_selectable_antigravity_accounts, resolve_active_antigravity_account,
 };
+use crate::commands::experiments::format_patch_state;
 use crate::commands::setup::parse_json_lenient;
 use crate::commands::update::{InstallMethod, detect_current_install_method};
-use crate::core::config::read_acp_config;
+use crate::core::config::{read_acp_config, resolve_effective_experiments};
 use crate::core::model_names::load_models_dev_cache;
 use crate::core::paths::{
     AppPaths, CommandSearchEnv, command_exists_or_on_path, is_windows_batch_shim, package_version,
     resolve_t3_visible_command_on_path, unix_millis_now,
 };
+use crate::core::t3_patch::inspect_t3_patch;
 use std::fs;
 use std::path::Path;
 
@@ -98,6 +100,18 @@ pub fn run_doctor(paths: &AppPaths) {
     let mcp_path = paths.jcode_dir.join("mcp.json");
     let cache_path = paths.t3_dir.join("caches").join("jcode.json");
     let acp_config = read_acp_config(&paths.jcode_dir);
+    let eff_exp = resolve_effective_experiments(&acp_config, None);
+    let patch_report = inspect_t3_patch(eff_exp.t3_resources_dir.as_deref(), &eff_exp);
+    let exp_text = if eff_exp.any_enabled() {
+        let tags = eff_exp.active_feature_tags();
+        if tags.is_empty() {
+            "autopatch only".to_string()
+        } else {
+            format!("enabled [{}]", tags.join(", "))
+        }
+    } else {
+        "off (pass --experiment in T3 Arguments or run `experiments enable all`)".to_string()
+    };
     let accounts = list_selectable_antigravity_accounts(paths);
     let active_acc = resolve_active_antigravity_account(None, paths);
 
@@ -210,6 +224,8 @@ pub fn run_doctor(paths: &AppPaths) {
             ),
         ),
         ("Provider Filter", filter_text),
+        ("Experiments", exp_text),
+        ("T3 server.asar", format_patch_state(&patch_report.state)),
         ("models.dev Cache", mdev_text),
         (
             "T3_DIR",

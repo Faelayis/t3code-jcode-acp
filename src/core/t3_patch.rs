@@ -1,0 +1,798 @@
+//! Discovery, inspection, and idempotent pattern-based patching of T3 Code's `server.asar`.
+//!
+//! Unlocks full `acpRegistry` integration for `t3code-jcode-acp` when experiments are enabled:
+//! - Injects `T3CODE_JCODE_PATCHED_CAPS` into spawned `t3code-jcode-acp` processes so the proxy
+//!   knows whether the currently running T3 server has the patch loaded in memory.
+//! - Enables `subagents` (`extractSubagentUpdate` reading `_meta["t3code.jcode/subagent"]`,
+//!   `wakeOnDetachedRequest`, `enablePostSettleContinuation`, `deferFinalizeForBackgroundWork`).
+//! - Enables `subProviders` passthrough from ACP `_meta.subProvider` into T3 `ServerProviderModel`
+//!   and `ServerProvider.subProviders`.
+//! - Expands T3 `acpRegistry` bounds (`MAX_MODELS`: 256 -> 1024, `MAX_OPTION_CHOICES`: 64 -> 256,
+//!   `MAX_OPTION_DESCRIPTORS`: 16 -> 32).
+//! - Tunes `mcpExposure` by removing deferred MCP tool filtering (`delete flavor.deferMcpTools`).
+//! - Enables `quota` by attaching `ServerProvider.usageLimits` read from `<jcode_dir>/t3-quota.json`
+//!   to matching `acpRegistry` provider snapshots for T3's sidebar `/usage` panel.
+
+use crate::core::asar::AsarArchive;
+use crate::core::config::EffectiveExperiments;
+use crate::core::paths::{AppPaths, expand_home_path, non_empty_env};
+use regex::{Captures, Regex};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Path + provider instance IDs used by the `quota` experiment to inject
+/// `ServerProvider.usageLimits` into T3's sidebar `/usage` panel.
+#[derive(Debug, Clone)]
+pub struct QuotaPatchContext {
+    /// Absolute path of the `<jcode_dir>/t3-quota.json` snapshot the proxy refreshes.
+    pub cache_path: PathBuf,
+    /// T3 `providerInstances` ids that launch `t3code-jcode-acp` (empty = any `acpRegistry`).
+    pub instance_ids: Vec<String>,
+}
+
+impl QuotaPatchContext {
+    /// Builds the patch context from resolved host paths and T3 `userdata/settings.json`.
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self {
+            cache_path: crate::core::quota::quota_cache_path(&paths.jcode_dir),
+            instance_ids: read_quota_instance_ids(&paths.t3_dir),
+        }
+    }
+}
+
+/// Reads T3 Code `providerInstances` ids whose `config.commandPath` points at this binary.
+fn read_quota_instance_ids(t3_dir: &Path) -> Vec<String> {
+    let settings_path = t3_dir.join("userdata").join("settings.json");
+    let Ok(raw) = fs::read_to_string(&settings_path) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(instances) = root.get("providerInstances").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for (id, entry) in instances {
+        let Some(config) = entry.get("config") else {
+            continue;
+        };
+        let command_stem = config
+            .get("commandPath")
+            .and_then(|v| v.as_str())
+            .map(|p| {
+                Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let launches_this_binary =
+            command_stem == "t3code-jcode-acp" || command_stem == "jcode-t3-acp";
+        let passes_experiment_flag = config
+            .get("commandArgs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|args| {
+                args.iter().any(|a| {
+                    a.as_str().is_some_and(|s| {
+                        let t = s.trim();
+                        t == "--experiment" || t.starts_with("--experiment=")
+                    })
+                })
+            });
+        if launches_this_binary || passes_experiment_flag {
+            ids.push(id.clone());
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// Prefix of the marker comment embedded at the top of patched `runtimeLayer-*.mjs` chunks.
+const PATCH_MARKER_PREFIX: &str = "/*t3jcode-patched:";
+/// Suffix of the marker comment embedded at the top of patched `runtimeLayer-*.mjs` chunks.
+const PATCH_MARKER_SUFFIX: &str = "*/";
+
+/// Current state of T3 Code's `server.asar` relative to the desired experiment flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum T3PatchState {
+    /// T3 Code `server.asar` was not found on this machine.
+    NotFound,
+    /// `server.asar` is clean upstream code with no `t3code-jcode-acp` patch marker.
+    Unpatched,
+    /// `server.asar` is patched and matches the requested capabilities exactly.
+    Patched(Vec<String>),
+    /// `server.asar` carries a patch for a different capability set than requested.
+    DifferentCaps {
+        /// Capabilities currently patched in `server.asar`.
+        current: Vec<String>,
+        /// Capabilities currently requested.
+        desired: Vec<String>,
+    },
+}
+
+/// Summary returned by T3 ASAR inspection, patch application, and revert operations.
+#[derive(Debug, Clone)]
+pub struct T3PatchReport {
+    /// Path to `server.asar`, if located.
+    pub asar_path: Option<PathBuf>,
+    /// Path to the clean upstream backup (`server.asar.t3jcode-bak`), if computed.
+    pub backup_path: Option<PathBuf>,
+    /// Archive-relative chunk path inside `server.asar` (e.g. `apps/server/dist/runtimeLayer-*.mjs`).
+    pub chunk_path: Option<String>,
+    /// Detected state before (or after) the operation.
+    pub state: T3PatchState,
+    /// Whether `server.asar` on disk was modified by this call.
+    pub changed: bool,
+    /// Whether an existing `.t3jcode-bak` backup is present.
+    pub has_backup: bool,
+}
+
+/// Locates T3 Code's `resources/` directory containing `server.asar` (or `app.asar`).
+pub fn find_t3_resources_dir(override_dir: Option<&str>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let paths = AppPaths::from_env();
+    if let Some(dir) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(expand_home_path(dir, &paths.home_dir));
+    }
+    if let Some(env_dir) = non_empty_env("T3CODE_RESOURCES_DIR") {
+        candidates.push(expand_home_path(&env_dir, &paths.home_dir));
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = non_empty_env("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app).join("Programs");
+            for app_dir in ["t3code", "T3 Code (Beta)", "T3 Code"] {
+                candidates.push(base.join(app_dir).join("resources"));
+            }
+        }
+        if let Some(prog_files) = non_empty_env("ProgramFiles") {
+            for app_dir in ["T3 Code", "T3 Code (Beta)", "t3code"] {
+                candidates.push(PathBuf::from(&prog_files).join(app_dir).join("resources"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from(
+            "/Applications/T3 Code.app/Contents/Resources",
+        ));
+        candidates.push(PathBuf::from(
+            "/Applications/T3 Code (Beta).app/Contents/Resources",
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        candidates.push(paths.home_dir.join(".local/share/t3code/resources"));
+        candidates.push(PathBuf::from("/opt/T3 Code/resources"));
+        candidates.push(PathBuf::from("/opt/t3code/resources"));
+        candidates.push(PathBuf::from("/usr/lib/t3code/resources"));
+    }
+
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("server.asar").is_file())
+}
+
+/// Returns the backup path (`server.asar.t3jcode-bak`) paired with `asar_path`.
+pub fn backup_path_for(asar_path: &Path) -> PathBuf {
+    let name = asar_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("server.asar");
+    asar_path.with_file_name(format!("{name}.t3jcode-bak"))
+}
+
+/// Finds the `apps/server/dist/*.mjs` chunk inside `archive` that hosts `makeAcpRegistryAdapterV2`.
+fn find_runtime_layer_chunk(archive: &AsarArchive) -> Result<Option<(String, String)>, String> {
+    let files = archive.list_dir("apps/server/dist");
+    // Prioritize `runtimeLayer-*.mjs` chunks first so inspection touches only one ~4 MB entry.
+    let mut ordered: Vec<String> = files
+        .into_iter()
+        .filter(|name| name.ends_with(".mjs"))
+        .collect();
+    ordered.sort_by_key(|name| (!name.starts_with("runtimeLayer"), name.clone()));
+
+    for name in ordered {
+        let rel = format!("apps/server/dist/{name}");
+        let Ok(Some(bytes)) = archive.read_file(&rel) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if text.contains("makeAcpRegistryAdapterV2")
+            && text.contains("normalizeAcpRegistryLiveConfiguration")
+            && text.contains("modelsFromDiscovery")
+        {
+            return Ok(Some((rel, text)));
+        }
+    }
+    Ok(None)
+}
+
+/// Extracts the sorted list of capability tags from a `/*t3jcode-patched:...*/` marker, if present.
+pub fn parse_patch_marker(source: &str) -> Option<Vec<String>> {
+    let start = source.find(PATCH_MARKER_PREFIX)?;
+    let after_prefix = &source[start + PATCH_MARKER_PREFIX.len()..];
+    let end = after_prefix.find(PATCH_MARKER_SUFFIX)?;
+    let raw = &after_prefix[..end];
+    let mut caps: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "none")
+        .collect();
+    caps.sort();
+    caps.dedup();
+    Some(caps)
+}
+
+/// Parses `T3CODE_JCODE_PATCHED_CAPS` from the live process environment (set by patched T3 server).
+pub fn read_live_patched_caps_from_env() -> Option<Vec<String>> {
+    let raw = non_empty_env("T3CODE_JCODE_PATCHED_CAPS")?;
+    let mut caps: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    caps.sort();
+    caps.dedup();
+    Some(caps)
+}
+
+/// Inspects the installed T3 `server.asar` without modifying disk.
+pub fn inspect_t3_patch(
+    override_dir: Option<&str>,
+    desired: &EffectiveExperiments,
+) -> T3PatchReport {
+    let Some(res_dir) = find_t3_resources_dir(override_dir) else {
+        return T3PatchReport {
+            asar_path: None,
+            backup_path: None,
+            chunk_path: None,
+            state: T3PatchState::NotFound,
+            changed: false,
+            has_backup: false,
+        };
+    };
+    let asar_path = res_dir.join("server.asar");
+    let bak_path = backup_path_for(&asar_path);
+    let has_backup = bak_path.is_file();
+
+    let Ok(archive) = AsarArchive::open(&asar_path) else {
+        return T3PatchReport {
+            asar_path: Some(asar_path),
+            backup_path: Some(bak_path),
+            chunk_path: None,
+            state: T3PatchState::NotFound,
+            changed: false,
+            has_backup,
+        };
+    };
+
+    let desired_caps: Vec<String> = desired
+        .active_feature_tags()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let Ok(Some((chunk_path, text))) = find_runtime_layer_chunk(&archive) else {
+        return T3PatchReport {
+            asar_path: Some(asar_path),
+            backup_path: Some(bak_path),
+            chunk_path: None,
+            state: T3PatchState::Unpatched,
+            changed: false,
+            has_backup,
+        };
+    };
+
+    let state = match parse_patch_marker(&text) {
+        None => T3PatchState::Unpatched,
+        Some(current) if current == desired_caps => T3PatchState::Patched(current),
+        Some(current) => T3PatchState::DifferentCaps {
+            current,
+            desired: desired_caps,
+        },
+    };
+
+    T3PatchReport {
+        asar_path: Some(asar_path),
+        backup_path: Some(bak_path),
+        chunk_path: Some(chunk_path),
+        state,
+        changed: false,
+        has_backup,
+    }
+}
+
+/// Helper replacing the single match of `re` using `replacer`, returning an error if `re` matched
+/// zero or more than one location.
+fn replace_unique(
+    input: &str,
+    name: &str,
+    re: &Regex,
+    replacer: impl Fn(&Captures<'_>) -> String,
+) -> Result<String, String> {
+    let matches: Vec<_> = re.find_iter(input).collect();
+    if matches.len() != 1 {
+        return Err(format!(
+            "T3 server.asar pattern '{name}' expected 1 match, found {}",
+            matches.len()
+        ));
+    }
+    let out = re.replace(input, |caps: &Captures<'_>| replacer(caps));
+    Ok(out.into_owned())
+}
+
+/// Patches one unpatched `runtimeLayer-*.mjs` JS source string according to `desired`.
+pub fn patch_runtime_layer_js(
+    source: &str,
+    desired: &EffectiveExperiments,
+    quota: Option<&QuotaPatchContext>,
+) -> Result<String, String> {
+    if parse_patch_marker(source).is_some() {
+        return Err("Source already contains a t3jcode patch marker".to_string());
+    }
+    let tags = desired.active_feature_tags();
+    if tags.is_empty() {
+        return Err("No T3 server.asar experiment flags are enabled".to_string());
+    }
+    let caps_csv = tags.join(",");
+    let mut out = source.to_string();
+
+    // 1. Always inject `T3CODE_JCODE_PATCHED_CAPS` into spawned `t3code-jcode-acp` processes
+    //    so the proxy knows with certainty whether the live T3 server loaded this patch.
+    let spawn_re = Regex::new(
+        r"command:([A-Za-z0-9_$]+)\.isAbsolute\(([A-Za-z0-9_$]+)\)\?[A-Za-z0-9_$]+:`[^`]+`,args:([A-Za-z0-9_$]+)\.commandArgs,cwd:([A-Za-z0-9_$]+),env:([A-Za-z0-9_$]+),shell:!1",
+    )
+    .map_err(|e| e.to_string())?;
+    out = replace_unique(&out, "spawn_env", &spawn_re, |caps| {
+        let full = &caps[0];
+        let cmd_var = &caps[2];
+        let env_var = &caps[5];
+        let needle = format!(",env:{env_var},shell:!1");
+        let replacement = format!(
+            ",env:/(?:^|[\\\\/])(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({cmd_var})?{{...{env_var},T3CODE_JCODE_PATCHED_CAPS:\"{caps_csv}\"}}:{env_var},shell:!1"
+        );
+        full.replacen(&needle, &replacement, 1)
+    })?;
+
+    // 2. Patch `makeAcpRegistryAdapterV2` flavor for `t3code-jcode-acp` (`subagents` + `mcpExposure`).
+    if desired.subagents || desired.mcp_exposure {
+        let adapter_re = Regex::new(
+            r"return yield\*([A-Za-z0-9_$]+)\(\{instanceId:([A-Za-z0-9_$]+)\.instanceId,flavor:([A-Za-z0-9_$]+),selfInvocation:([A-Za-z0-9_$]+)\.selfInvocation",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut snippet_parts = vec![format!(
+            "{flavor}.reportsPerTurnPromptUsage=!0",
+            flavor = "$3"
+        )];
+        if desired.subagents {
+            snippet_parts.push(format!(
+                "{flavor}.capabilities={{...{flavor}.capabilities,subagents:{{...{flavor}.capabilities.subagents,supportsSubagents:!0,emitsSubagentLifecycle:!0}}}};\
+{flavor}.extractSubagentUpdate=(__t)=>{{const __m=__t?.data?.meta?.[\"t3code.jcode/subagent\"];return __m&&typeof __m===\"object\"&&typeof __m.nativeTaskId===\"string\"?__m:void 0}};\
+{flavor}.wakeOnDetachedRequest=!0;{flavor}.enablePostSettleContinuation=!0;{flavor}.deferFinalizeForBackgroundWork=!0",
+                flavor = "$3"
+            ));
+        }
+        if desired.mcp_exposure {
+            snippet_parts.push(format!("delete {flavor}.deferMcpTools", flavor = "$3"));
+        }
+        let body_template = snippet_parts.join(";");
+        out = replace_unique(&out, "adapter_return", &adapter_re, |caps| {
+            let opt_var = &caps[2];
+            let flavor_var = &caps[3];
+            let body = body_template.replace("$3", flavor_var);
+            format!(
+                "if({opt_var}.settings.source===\"local\"&&/^(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({opt_var}.settings.commandPath.split(/[\\\\/]/).pop()??\"\")){{{body}}}{}",
+                &caps[0]
+            )
+        })?;
+    }
+
+    // 3. Patch `subProviders` passthrough from ACP `_meta.subProvider`.
+    let mut subprovider_helper: Option<&'static str> = None;
+    if desired.sub_providers {
+        subprovider_helper = Some(
+            "const __t3jcodeSubProviders=(__m)=>{const __s=[],__seen=new Set();for(const __x of __m||[]){const __sp=typeof __x?.subProvider===\"string\"?__x.subProvider.trim():\"\";if(__sp&&!__seen.has(__sp)){__seen.add(__sp);__s.push({name:__sp});}}return __s.length>0?{subProviders:__s}:{};};\
+const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(__m)});",
+        );
+
+        let norm_live_re = Regex::new(
+            r"\?\(([A-Za-z0-9_$]+)\?\.availableModels\?\?\[\]\)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.modelId,name:[A-Za-z0-9_$]+\.name,description:[A-Za-z0-9_$]+\.description\?\?null\}\)\):flattenSelectChoices\(([A-Za-z0-9_$]+)\.options\)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.value,name:[A-Za-z0-9_$]+\.name,description:[A-Za-z0-9_$]+\.description\?\?null\}\)\)",
+        )
+        .map_err(|e| e.to_string())?;
+        out = replace_unique(&out, "norm_live_models", &norm_live_re, |caps| {
+            let avail_var = &caps[1];
+            let m1 = &caps[2];
+            let opt_var = &caps[3];
+            let m2 = &caps[4];
+            format!(
+                "?({avail_var}?.availableModels??[]).map({m1}=>({{id:{m1}.modelId,name:{m1}.name,description:{m1}.description??null,...typeof {m1}._meta?.subProvider===\"string\"&&{m1}._meta.subProvider.trim()?{{subProvider:{m1}._meta.subProvider.trim()}}:{{}}}})):flattenSelectChoices({opt_var}.options).map({m2}=>({{id:{m2}.value,name:{m2}.name,description:{m2}.description??null,...typeof {m2}._meta?.subProvider===\"string\"&&{m2}._meta.subProvider.trim()?{{subProvider:{m2}._meta.subProvider.trim()}}:{{}}}}))"
+            )
+        })?;
+
+        let norm_model_re = Regex::new(
+            r"function normalizedModel\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{return\{id:[A-Za-z0-9_$]+,name:boundedText\([A-Za-z0-9_$]+\.name,160\)\|\|[A-Za-z0-9_$]+,description:[A-Za-z0-9_$]+\.description===null\?null:boundedText\([A-Za-z0-9_$]+\.description,([A-Za-z0-9_$]+)\)\|\|null\}\}",
+        )
+        .map_err(|e| e.to_string())?;
+        out = replace_unique(&out, "normalized_model", &norm_model_re, |caps| {
+            let id_var = &caps[1];
+            let obj_var = &caps[2];
+            let max_desc = &caps[3];
+            format!(
+                "function normalizedModel({id_var},{obj_var}){{return{{id:{id_var},name:boundedText({obj_var}.name,160)||{id_var},description:{obj_var}.description===null?null:boundedText({obj_var}.description,{max_desc})||null,...typeof {obj_var}.subProvider===\"string\"&&{obj_var}.subProvider.trim()?{{subProvider:{obj_var}.subProvider.trim()}}:{{}}}}}}"
+            )
+        })?;
+
+        let disc_re = Regex::new(
+            r"([A-Za-z0-9_$]+)\.map\(([A-Za-z0-9_$]+)=>\(\{slug:[A-Za-z0-9_$]+\.id,name:[A-Za-z0-9_$]+\.name,isCustom:!1,\.\.\.[A-Za-z0-9_$]+\.id===([A-Za-z0-9_$]+)\?\.currentModelId\?\{isDefault:!0\}:\{\},capabilities:capabilitiesFor\([A-Za-z0-9_$]+\)\}\)\)",
+        )
+        .map_err(|e| e.to_string())?;
+        out = replace_unique(&out, "models_from_discovery", &disc_re, |caps| {
+            let arr_var = &caps[1];
+            let item_var = &caps[2];
+            let disc_var = &caps[3];
+            format!(
+                "{arr_var}.map({item_var}=>({{slug:{item_var}.id,name:{item_var}.name,isCustom:!1,...{item_var}.subProvider?{{subProvider:{item_var}.subProvider}}:{{}},...{item_var}.id==={disc_var}?.currentModelId?{{isDefault:!0}}:{{}},capabilities:capabilitiesFor({item_var})}}))"
+            )
+        })?;
+
+        let base_snap_re = Regex::new(
+            r"models:modelsFromDiscovery\(([A-Za-z0-9_$]+)\.probe\?\.probe,([A-Za-z0-9_$]+)\.settings\.customModels\)",
+        )
+        .map_err(|e| e.to_string())?;
+        out = replace_unique(&out, "base_snapshot", &base_snap_re, |caps| {
+            format!(
+                "...__t3jcodeAttachSubProviders(modelsFromDiscovery({}.probe?.probe,{}.settings.customModels))",
+                &caps[1], &caps[2]
+            )
+        })?;
+
+        let apply_live_re = Regex::new(
+            r"models:!([A-Za-z0-9_$]+)&&([A-Za-z0-9_$]+)\.configOptions\.length===0\?withAcpRegistryDefaultModel\(([A-Za-z0-9_$]+)\.models,([A-Za-z0-9_$]+)\):modelsFromDiscovery\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\.filter\(([A-Za-z0-9_$]+)=>![A-Za-z0-9_$]+\.isCustom\)\)",
+        )
+        .map_err(|e| e.to_string())?;
+        out = replace_unique(&out, "apply_live_cfg", &apply_live_re, |caps| {
+            let inner = &caps[0]["models:".len()..];
+            format!("...__t3jcodeAttachSubProviders({inner})")
+        })?;
+    }
+
+    // 4. Patch `acpLimits` (MAX_MODELS 256 -> 1024, MAX_OPTION_CHOICES 64 -> 256, MAX_OPTION_DESCRIPTORS 16 -> 32).
+    if desired.acp_limits {
+        out = patch_scoped_limits(&out)?;
+    }
+
+    // 5. Patch `quota`: inject `ServerProvider.usageLimits` read from `<jcode_dir>/t3-quota.json`
+    //    so T3's sidebar `/usage` renders J-Code + cached Antigravity bars like a built-in driver.
+    let quota_helper = if desired.quota {
+        let ctx = quota.ok_or_else(|| {
+            "Quota experiment needs a QuotaPatchContext (cache path + T3 provider instances)"
+                .to_string()
+        })?;
+        out = patch_quota_usage_limits(&out)?;
+        Some(quota_helper_js(ctx))
+    } else {
+        None
+    };
+
+    // Preserve any leading `#!` shebang on line 1 so ESM/Node parsers never choke on a shifted shebang.
+    let mut preamble = format!("{PATCH_MARKER_PREFIX}{caps_csv}{PATCH_MARKER_SUFFIX}\n");
+    if let Some(helper) = subprovider_helper {
+        preamble.push_str(helper);
+        preamble.push('\n');
+    }
+    if let Some(helper) = quota_helper {
+        preamble.push_str(&helper);
+        preamble.push('\n');
+    }
+    if out.starts_with("#!")
+        && let Some(nl) = out.find('\n')
+    {
+        let (shebang, rest) = out.split_at(nl + 1);
+        Ok(format!("{shebang}{preamble}{rest}"))
+    } else {
+        Ok(format!("{preamble}{out}"))
+    }
+}
+
+/// Builds the JS preamble helper that reads the quota cache and matches provider snapshots.
+fn quota_helper_js(ctx: &QuotaPatchContext) -> String {
+    let cache_literal = serde_json::to_string(&ctx.cache_path.to_string_lossy())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let ids = ctx
+        .instance_ids
+        .iter()
+        .map(|id| serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let any_acp = if ctx.instance_ids.is_empty() {
+        "!0"
+    } else {
+        "!1"
+    };
+    let template = r#"const __t3jcodeQuotaCache=%CACHE%;
+const __t3jcodeQuotaIds=new Set([%IDS%]);
+const __t3jcodeQuotaAnyAcp=%ANY%;
+let __t3jcodeQuotaMemo={stamp:``,value:void 0};
+const __t3jcodeQuota=()=>{try{const __fsMod=process.getBuiltinModule?.(`node:fs`);if(!__fsMod)return void 0;const __st=__fsMod.statSync(__t3jcodeQuotaCache);const __stamp=String(__st.mtimeMs)+`:`+String(__st.size);if(__t3jcodeQuotaMemo.stamp===__stamp)return __t3jcodeQuotaMemo.value;const __parsed=JSON.parse(__fsMod.readFileSync(__t3jcodeQuotaCache,`utf8`));const __value=__parsed&&Array.isArray(__parsed.windows)&&__parsed.windows.length>0?__parsed:void 0;__t3jcodeQuotaMemo={stamp:__stamp,value:__value};return __value;}catch{return void 0}};
+const __t3jcodeQuotaFor=(__snapshot)=>{try{const __match=__t3jcodeQuotaAnyAcp?__snapshot?.driver===`acpRegistry`:__t3jcodeQuotaIds.has(__snapshot?.instanceId);return __match?__t3jcodeQuota():void 0;}catch{return void 0}};"#;
+    template
+        .replace("%CACHE%", &cache_literal)
+        .replace("%IDS%", &ids)
+        .replace("%ANY%", any_acp)
+}
+
+/// Attaches quota `usageLimits` at both T3 snapshot entry points (managed provider + initial).
+fn patch_quota_usage_limits(source: &str) -> Result<String, String> {
+    let with_re =
+        Regex::new(r"function withUsageLimits\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{if\(")
+            .map_err(|e| e.to_string())?;
+    let out = replace_unique(source, "with_usage_limits", &with_re, |caps| {
+        format!(
+            "function withUsageLimits({e},{t}){{const __q=__t3jcodeQuotaFor({e});if(__q){t}=__q;if(",
+            e = &caps[1],
+            t = &caps[2]
+        )
+    })?;
+    let init_re = Regex::new(r"initialSnapshot:\(\)=>([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)")
+        .map_err(|e| e.to_string())?;
+    replace_unique(&out, "initial_snapshot_quota", &init_re, |caps| {
+        format!(
+            "initialSnapshot:()=>{{const __s={f}({a});const __q=__t3jcodeQuotaFor(__s);return __q?{{...__s,usageLimits:__q}}:__s}}",
+            f = &caps[1],
+            a = &caps[2]
+        )
+    })
+}
+
+/// Applies expanded ACP bounds (`1024` models, `256` choices, `32` descriptors) within the exact
+/// helper function slices inside `runtimeLayer-*.mjs`.
+fn patch_scoped_limits(source: &str) -> Result<String, String> {
+    let mut out = source.to_string();
+
+    // `normalizeModels`: 256 -> 1024 and 255 -> 1023
+    let norm_start = out
+        .find("function normalizeModels(")
+        .ok_or_else(|| "Could not find normalizeModels in server.asar".to_string())?;
+    let norm_end = (norm_start + 500).min(out.len());
+    let norm_slice = &out[norm_start..norm_end];
+    if !norm_slice.contains("===256") || !norm_slice.contains("[255]=") {
+        return Err("Unexpected normalizeModels bounds in server.asar".to_string());
+    }
+    let norm_patched = norm_slice
+        .replace("===256", "===1024")
+        .replace("[255]=", "[1023]=");
+    out.replace_range(norm_start..norm_end, &norm_patched);
+
+    // `selectChoices`: 64 -> 256
+    let sel_start = out
+        .find("function selectChoices(")
+        .ok_or_else(|| "Could not find selectChoices in server.asar".to_string())?;
+    let sel_end = (sel_start + 500).min(out.len());
+    let sel_slice = &out[sel_start..sel_end];
+    if !sel_slice.contains("===64)") {
+        return Err("Unexpected selectChoices bounds in server.asar".to_string());
+    }
+    let sel_patched = sel_slice.replacen("===64)", "===256)", 1);
+    out.replace_range(sel_start..sel_end, &sel_patched);
+
+    // `acpProviderOptionDescriptors`: 16 -> 32
+    let desc_start = out
+        .find("function acpProviderOptionDescriptors(")
+        .ok_or_else(|| "Could not find acpProviderOptionDescriptors in server.asar".to_string())?;
+    let desc_end = out[desc_start..]
+        .find(".slice(0,16)}")
+        .map(|rel| desc_start + rel + ".slice(0,16)}".len())
+        .ok_or_else(|| {
+            "Could not find acpProviderOptionDescriptors tail in server.asar".to_string()
+        })?;
+    let desc_slice = &out[desc_start..desc_end];
+    if !desc_slice.contains("===16)") || !desc_slice.contains(".slice(0,16)") {
+        return Err("Unexpected acpProviderOptionDescriptors bounds in server.asar".to_string());
+    }
+    let desc_patched = desc_slice
+        .replace("===16)", "===32)")
+        .replace(".slice(0,16)", ".slice(0,32)");
+    out.replace_range(desc_start..desc_end, &desc_patched);
+
+    Ok(out)
+}
+
+/// Applies the requested T3 `server.asar` experiment patches atomically with clean upstream backup.
+///
+/// Always sources the clean JS from `server.asar` when unpatched (refreshing `.t3jcode-bak` whenever
+/// T3 updates replaced `server.asar`), or from `.t3jcode-bak` when changing experiment flags on an
+/// already-patched `server.asar`.
+pub fn apply_t3_patch(
+    override_dir: Option<&str>,
+    desired: &EffectiveExperiments,
+    dry_run: bool,
+) -> Result<T3PatchReport, String> {
+    if !desired.needs_asar_patch() {
+        return Err("No server.asar experiment flags are enabled".to_string());
+    }
+    let inspection = inspect_t3_patch(override_dir, desired);
+    let Some(asar_path) = inspection.asar_path.clone() else {
+        return Err("T3 Code server.asar was not found".to_string());
+    };
+    let bak_path = inspection
+        .backup_path
+        .clone()
+        .unwrap_or_else(|| backup_path_for(&asar_path));
+
+    if matches!(inspection.state, T3PatchState::Patched(_)) {
+        return Ok(inspection);
+    }
+
+    // Decide clean source archive: if current `server.asar` is unpatched (including after a T3 update),
+    // treat it as the fresh upstream baseline and refresh `.t3jcode-bak`.
+    let current_archive = AsarArchive::open(&asar_path)
+        .map_err(|e| format!("Failed to open {}: {e}", asar_path.display()))?;
+    let Some((chunk_path, current_text)) = find_runtime_layer_chunk(&current_archive)? else {
+        return Err("Could not locate runtimeLayer chunk in T3 server.asar".to_string());
+    };
+
+    let (source_archive, source_text, need_backup_write) =
+        if parse_patch_marker(&current_text).is_none() {
+            (current_archive, current_text, true)
+        } else {
+            if !bak_path.is_file() {
+                return Err(format!(
+                    "{} is patched with different capabilities and backup {} is missing",
+                    asar_path.display(),
+                    bak_path.display()
+                ));
+            }
+            let bak_archive = AsarArchive::open(&bak_path)
+                .map_err(|e| format!("Failed to open backup {}: {e}", bak_path.display()))?;
+            let Some((_, bak_text)) = find_runtime_layer_chunk(&bak_archive)? else {
+                return Err("Backup server.asar is missing runtimeLayer chunk".to_string());
+            };
+            if parse_patch_marker(&bak_text).is_some() {
+                return Err("Backup server.asar is unexpectedly already patched".to_string());
+            }
+            (bak_archive, bak_text, false)
+        };
+
+    let quota_ctx = if desired.quota {
+        Some(QuotaPatchContext::from_paths(&AppPaths::from_env()))
+    } else {
+        None
+    };
+    let patched_text = patch_runtime_layer_js(&source_text, desired, quota_ctx.as_ref())?;
+    let desired_caps: Vec<String> = desired
+        .active_feature_tags()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    if dry_run {
+        let has_backup = bak_path.is_file() || need_backup_write;
+        return Ok(T3PatchReport {
+            asar_path: Some(asar_path),
+            backup_path: Some(bak_path),
+            chunk_path: Some(chunk_path),
+            state: T3PatchState::Patched(desired_caps),
+            changed: true,
+            has_backup,
+        });
+    }
+
+    if need_backup_write {
+        let bak_tmp = bak_path.with_extension("t3jcode-bak.tmp");
+        fs::copy(&asar_path, &bak_tmp)
+            .map_err(|e| format!("Failed to create backup {}: {e}", bak_path.display()))?;
+        fs::rename(&bak_tmp, &bak_path).map_err(|e| {
+            let _ = fs::remove_file(&bak_tmp);
+            format!("Failed to finalize backup {}: {e}", bak_path.display())
+        })?;
+    }
+
+    let mut replacements = HashMap::new();
+    replacements.insert(chunk_path.clone(), patched_text.into_bytes());
+    let tmp_asar = asar_path.with_extension("asar.t3jcode-tmp");
+    if let Err(err) = source_archive.rewrite_with_replacements(&replacements, &tmp_asar) {
+        let _ = fs::remove_file(&tmp_asar);
+        return Err(format!("Failed to pack patched server.asar: {err}"));
+    }
+
+    replace_file_atomically(&tmp_asar, &asar_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_asar);
+        format!(
+            "Failed to replace {} (close T3 Code and retry): {e}",
+            asar_path.display()
+        )
+    })?;
+
+    Ok(T3PatchReport {
+        asar_path: Some(asar_path),
+        backup_path: Some(bak_path),
+        chunk_path: Some(chunk_path),
+        state: T3PatchState::Patched(desired_caps),
+        changed: true,
+        has_backup: true,
+    })
+}
+
+/// Restores `server.asar` from `server.asar.t3jcode-bak` if present.
+pub fn revert_t3_patch(override_dir: Option<&str>, dry_run: bool) -> Result<T3PatchReport, String> {
+    let inspection = inspect_t3_patch(override_dir, &EffectiveExperiments::default());
+    let Some(asar_path) = inspection.asar_path.clone() else {
+        return Ok(inspection);
+    };
+    let bak_path = inspection
+        .backup_path
+        .clone()
+        .unwrap_or_else(|| backup_path_for(&asar_path));
+    if !bak_path.is_file() {
+        return Ok(T3PatchReport {
+            asar_path: Some(asar_path),
+            backup_path: Some(bak_path),
+            chunk_path: inspection.chunk_path,
+            state: inspection.state,
+            changed: false,
+            has_backup: false,
+        });
+    }
+
+    if dry_run {
+        return Ok(T3PatchReport {
+            asar_path: Some(asar_path),
+            backup_path: Some(bak_path),
+            chunk_path: inspection.chunk_path,
+            state: T3PatchState::Unpatched,
+            changed: true,
+            has_backup: true,
+        });
+    }
+
+    let tmp_restore = asar_path.with_extension("asar.t3jcode-restore");
+    fs::copy(&bak_path, &tmp_restore)
+        .map_err(|e| format!("Failed to stage restore from {}: {e}", bak_path.display()))?;
+    replace_file_atomically(&tmp_restore, &asar_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_restore);
+        format!(
+            "Failed to restore {} (close T3 Code and retry): {e}",
+            asar_path.display()
+        )
+    })?;
+    let _ = fs::remove_file(&bak_path);
+
+    Ok(T3PatchReport {
+        asar_path: Some(asar_path),
+        backup_path: Some(bak_path),
+        chunk_path: inspection.chunk_path,
+        state: T3PatchState::Unpatched,
+        changed: true,
+        has_backup: false,
+    })
+}
+
+/// Replaces `dst` with `src` atomically, handling Windows existing-target semantics.
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let old = dst.with_extension("asar.t3jcode-old");
+    let _ = fs::remove_file(&old);
+    if dst.exists() {
+        fs::rename(dst, &old)?;
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(&old);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(&old, dst);
+            Err(err)
+        }
+    }
+}

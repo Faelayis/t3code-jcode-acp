@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 /// Maximum number of models accepted by T3 Code's ACP probe (`probe.ts` `MAX_MODELS`).
 pub const T3_ACP_MAX_MODELS: usize = 256;
+/// Expanded model limit when the `acpLimits` experiment is active in patched T3 `server.asar`.
+pub const T3_EXP_MAX_MODELS: usize = 1024;
 /// Maximum byte/character length for ACP model IDs and command names (`probe.ts` `MAX_ID_LENGTH`).
 pub const T3_ACP_MAX_ID_LENGTH: usize = 128;
 /// Maximum length for ACP session `configOptions` identifiers and option values (`sessionConfig.ts` `MAX_OPTION_ID_LENGTH`).
@@ -22,8 +24,12 @@ pub const T3_ACP_MAX_NAME_LENGTH: usize = 160;
 pub const T3_ACP_MAX_DESCRIPTION_LENGTH: usize = 1024;
 /// Maximum number of `configOptions` descriptors advertised per ACP session (`sessionConfig.ts` `MAX_OPTION_DESCRIPTORS`).
 pub const T3_ACP_MAX_OPTION_DESCRIPTORS: usize = 16;
+/// Expanded `configOptions` descriptor limit when `acpLimits` experiment is active.
+pub const T3_EXP_MAX_OPTION_DESCRIPTORS: usize = 32;
 /// Maximum number of selectable choices in a single ACP `configOptions` dropdown (`sessionConfig.ts` `MAX_OPTION_CHOICES`).
 pub const T3_ACP_MAX_OPTION_CHOICES: usize = 64;
+/// Expanded select-option choice limit when `acpLimits` experiment is active.
+pub const T3_EXP_MAX_OPTION_CHOICES: usize = 256;
 
 /// Standard JSON-RPC 2.0 parse error code (`-32700`).
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;

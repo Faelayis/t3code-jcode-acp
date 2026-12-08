@@ -44,8 +44,27 @@ pub const PROJECT_SKILL_SUBDIRS: &[&[&str]] = &[
 /// commands (`ag`, `usage`, `tokens`, `close`, `status`, etc.); all other discovered commands
 /// are normalized with a `$` prefix for T3 Code's skill menu.
 pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
-    "ag", "usage", "tokens", "close", "status", "help", "reload", "clear", "skills", "provider",
-    "auth", "doctor", "mcp", "version", "model", "models", "effort", "swarm", "compact", "memory",
+    "ag",
+    "usage",
+    "tokens",
+    "close",
+    "status",
+    "help",
+    "reload",
+    "clear",
+    "skills",
+    "provider",
+    "experiments",
+    "auth",
+    "doctor",
+    "mcp",
+    "version",
+    "model",
+    "models",
+    "effort",
+    "swarm",
+    "compact",
+    "memory",
 ];
 
 /// Returns `true` if `name` matches one of `BUILTIN_SLASH_COMMANDS` (case-insensitive).
@@ -137,6 +156,11 @@ pub fn extra_slash_commands() -> Vec<AvailableCommand> {
             "provider",
             "Inspect or configure J-Code providers (0 tokens)",
             Some("[list | enable <id> | disable <id> | only <ids> | reset]"),
+        ),
+        (
+            "experiments",
+            "Inspect or toggle experimental T3 integrations (0 tokens)",
+            Some("[status | enable <flag> | disable <flag>]"),
         ),
         (
             "swarm",

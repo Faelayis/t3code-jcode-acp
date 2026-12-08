@@ -580,14 +580,23 @@ pub fn bounded_opaque_id(value: &str, max_len: usize) -> Option<&str> {
 // Ref: refs/t3code/packages/provider-acp-registry/src/server/probe.ts (normalizeModels)
 /// Caps serialized ACP model lists to `T3_ACP_MAX_MODELS` (`256`) and drops invalid IDs exceeding
 /// `T3_ACP_MAX_ID_LENGTH` (`128`), guaranteeing `current_model_id` survives truncation.
-///
-/// Mirrors T3 Code's `probe.ts` `MAX_MODELS = 256` limit (while select-option dropdowns are
-/// separately capped to `T3_ACP_MAX_OPTION_CHOICES` = `64` in the proxy).
 pub fn bound_models_for_t3(
     models: Vec<serde_json::Value>,
     id_key: &str,
     current_model_id: &str,
 ) -> Vec<serde_json::Value> {
+    bound_models_for_t3_with_limit(models, id_key, current_model_id, T3_ACP_MAX_MODELS)
+}
+
+/// Caps serialized ACP model lists to `max_models` while retaining `current_model_id` and
+/// dropping invalid IDs exceeding `T3_ACP_MAX_ID_LENGTH` (`128`).
+pub fn bound_models_for_t3_with_limit(
+    models: Vec<serde_json::Value>,
+    id_key: &str,
+    current_model_id: &str,
+    max_models: usize,
+) -> Vec<serde_json::Value> {
+    let limit = max_models.max(1);
     let mut seen = HashSet::new();
     let mut bounded = Vec::new();
     let mut current_candidate: Option<serde_json::Value> = None;
@@ -604,20 +613,38 @@ pub fn bound_models_for_t3(
         if !current_model_id.is_empty() && id == current_model_id && current_candidate.is_none() {
             current_candidate = Some(item.clone());
         }
-        if bounded.len() < T3_ACP_MAX_MODELS && seen.insert(id) {
+        if bounded.len() < limit && seen.insert(id) {
             bounded.push(item);
         }
     }
 
-    // Preserve the active model at the final slot if it fell past the 256-entry cutoff.
+    // Preserve the active model at the final slot if it fell past the cutoff.
     if !current_model_id.is_empty()
-        && bounded.len() == T3_ACP_MAX_MODELS
+        && bounded.len() == limit
         && !seen.contains(current_model_id)
         && let Some(cur_item) = current_candidate
     {
-        bounded[T3_ACP_MAX_MODELS - 1] = cur_item;
+        bounded[limit - 1] = cur_item;
     }
     bounded
+}
+
+/// Resolves the T3 `subProvider` group label for `entry`'s primary provider, if any.
+pub fn model_subprovider_label(
+    entry: &UnifiedModelEntry,
+    registry: &ProviderRegistry,
+) -> Option<String> {
+    let prov = entry.primary_provider.trim();
+    if prov.is_empty() {
+        return None;
+    }
+    let label = get_provider_menu_label(prov, Some(registry), None);
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Computes optional static `_meta` reasoning metadata for an `availableModels` entry.

@@ -12,7 +12,7 @@ use std::path::Path;
 use t3code_jcode_acp::accounts::switch_ag;
 use t3code_jcode_acp::acp::proxy;
 use t3code_jcode_acp::bridge::{agy_shim, mcp_bridge};
-use t3code_jcode_acp::commands::{config, doctor, setup, uninstall, update};
+use t3code_jcode_acp::commands::{config, doctor, experiments, setup, uninstall, update};
 use t3code_jcode_acp::core::paths::{AppPaths, package_version};
 
 /// Prints the CLI usage banner and supported subcommands to stdout.
@@ -23,10 +23,13 @@ fn print_help() {
 Usage:
   t3code-jcode-acp              Run ACP wrapper over stdio (used by T3 Code)
   t3code-jcode-acp install      Configure T3 Code settings.json, ~/.jcode/mcp.json, & agy-shim
-                                [--no-models-dev] [--use-binary-path]
+                                [--no-models-dev] [--use-binary-path] [--experiment[=<spec>]]
   t3code-jcode-acp setup        Alias for install
   t3code-jcode-acp uninstall    Remove T3 Code & MCP wiring [--purge] [--dry-run]
   t3code-jcode-acp config       Manage provider filters, ordering, & models.dev sync
+  t3code-jcode-acp experiments  Manage opt-in T3 experiments & server.asar patching
+  t3code-jcode-acp quota-snapshot
+                                Print & cache T3 `/usage` quota limits JSON (used by experiments)
   t3code-jcode-acp update       Self-update binary from GitHub Releases & re-run install
   t3code-jcode-acp clear        Clear J-Code & T3 Code model/account caches
   t3code-jcode-acp doctor       Check binary, PATH, accounts, and config paths
@@ -97,6 +100,10 @@ async fn dispatch_subcommand(args: &[String]) -> i32 {
             0
         }
         "config" => config::run_config(rest).await,
+        "experiments" | "experiment" => experiments::run_experiments(rest).await,
+        "quota-snapshot" | "quota" => {
+            t3code_jcode_acp::core::quota::run_quota_snapshot_cli(rest).await
+        }
         "update" | "upgrade" => update::run_update(rest).await,
         "clear" | "clear-cache" => {
             let paths = AppPaths::from_env();

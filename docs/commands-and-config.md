@@ -8,9 +8,11 @@
 | `install` / `setup` | Wire `providerInstances.jcode` in T3 Code `userdata/settings.json`, `servers["t3-code"]` in `~/.jcode/mcp.json`, install `agy-shim`, clear caches, and prime `models.dev`. |
 | `uninstall` / `remove` | Remove T3 provider wiring (global and `projectSettingsOverrides`), `servers["t3-code"]`, `agy-shim`, `.old.*` backups, and caches. |
 | `config` | Manage `~/.jcode/acp-config.json` provider filters, ordering, and `models.dev` sync. |
+| `experiments` | Inspect/toggle opt-in T3 experiment flags and apply/revert `server.asar` patches (`server.asar.t3jcode-bak` backup). |
+| `quota-snapshot` | Print T3 `ServerProviderUsageLimits` JSON and refresh `~/.jcode/t3-quota.json` (the `quota` experiment's sidebar `/usage` source; never probes `agy`). |
 | `update` / `upgrade` | Self-update standalone binaries from GitHub Releases (`.sha256` verified) and re-run `install`; for package-manager installs (`npm`, `bun`, `pnpm`, `yarn`, `volta`, `mise`, `cargo`), prints the native upgrade command unless `--self` is passed. |
 | `clear` / `clear-cache` | Delete the 5 managed J-Code / T3 Code model, auth, and `models.dev` caches. |
-| `doctor` | Print diagnostics for binary path, install method, T3 `PATH` visibility, `settings.json`, `JCODE_BIN`, `AGY_BIN`, `AGY_SHIM`, accounts, and caches. |
+| `doctor` | Print diagnostics for binary path, install method, T3 `PATH` visibility, `settings.json`, `JCODE_BIN`, `AGY_BIN`, `AGY_SHIM`, experiments/`server.asar` state, accounts, and caches. |
 | `switch-ag` | Manually list, inspect live/cached quota, or switch Antigravity accounts. |
 | `mcp-bridge` | Run the HTTP/SSE -> stdio MCP multiplexer directly. |
 | `agy-shim` | Run the isolated `agy` CLI shim directly. |
@@ -20,6 +22,7 @@
 
 - **`install` / `setup`**:
   - `--models-dev` / `--no-models-dev` — enable or disable `models.dev` background name sync
+  - `--experiment[=<spec>]` / `--no-experiment` — enable/persist `--experiment` in `providerInstances.jcode.config.commandArgs`, update `acp-config.json`, and apply (or revert) `server.asar` patch
   - `--use-binary-path` / `--use-runtime-path` — write the explicit executable path instead of bare `t3code-jcode-acp`
   - `--quiet` / `-q` — suppress output
 - **`uninstall` / `remove`**:
@@ -33,6 +36,14 @@
   - `order <id1,id2,...>` — set provider priority order (omit IDs to reset to built-in default order)
   - `models-dev <on|off|refresh>`
   - `reset`
+- **`experiments`**:
+  - `status` / `show` / `list` (default) — print active flags, live `T3CODE_JCODE_PATCHED_CAPS`, and `server.asar` patch status
+  - `enable <all|subagents|subproviders|limits|mcp|quota|autopatch>` — persist flags in `acp-config.json`
+  - `disable <all|subagents|subproviders|limits|mcp|quota|autopatch>` — disable flags in `acp-config.json`
+  - `apply [--all] [--t3-resources-dir <dir>] [--dry-run]` — patch T3 Code's `server.asar` (creates `server.asar.t3jcode-bak`)
+  - `revert [--t3-resources-dir <dir>] [--dry-run]` — restore clean `server.asar` from backup
+  - `set-t3-dir <dir>` / `clear-t3-dir` — override or clear custom T3 `resources/` directory
+  - `reset` — reset all experiment flags to `false` and revert any `server.asar` patch
 - **`update` / `upgrade`**:
   - `--check` / `--dry-run` — check latest GitHub Release without installing
   - `--force` / `-f` — reinstall even if already up to date
@@ -55,6 +66,7 @@ Answered directly by the ACP proxy without starting a model turn:
 - `/ag [list | --live | <alias|email|number|jcode> | sync]` — list or switch Antigravity account
 - `/usage [all | <provider>]` — show live provider quota limits
 - `/provider [list | enable <id> | disable <id> | only <ids> | reset]` — inspect or configure exposed providers
+- `/experiments [status | enable <flag|all> | disable <flag|all>]` — inspect or toggle opt-in T3 experiment flags (run `t3code-jcode-acp experiments apply` in a terminal if `server.asar` is locked)
 - `/tokens [on | off | status]` — toggle per-turn token summary footer (`~/.jcode/tokens-config.json`)
 - `/skills [project | all | <filter>]` — list discovered project and global skills
 - `/status` — show active session, model, effort, account, and skills count
@@ -90,7 +102,16 @@ Lenient YAML frontmatter (including multiline `|` descriptions) is parsed, and `
   "enabledProviders": [],
   "disabledProviders": [],
   "providerOrder": [],
-  "modelsDevSync": true
+  "modelsDevSync": true,
+  "experiments": {
+    "enabled": false,
+    "subagents": false,
+    "subProviders": false,
+    "acpLimits": false,
+    "mcpExposure": false,
+    "quota": false,
+    "autoPatch": false
+  }
 }
 ```
 
@@ -98,6 +119,7 @@ Lenient YAML frontmatter (including multiline `|` descriptions) is parsed, and `
 - `disabledProviders`: denylist applied after `enabledProviders`
 - `providerOrder`: preferred provider order ahead of built-in defaults
 - `modelsDevSync`: toggle background 24h `models.dev` name refresh
+- `experiments`: opt-in T3 integration flags (all `false` by default; `t3ResourcesDir` optional override for custom T3 `resources/` path). `quota` injects `~/.jcode/t3-quota.json` windows into the patched sidebar `/usage` panel; the proxy refreshes it at startup, on `/usage`, and at most every 2 minutes during prompts (`jcode usage --no-update` only, no `agy` probes).
 
 ## Environment Variables
 
@@ -125,4 +147,7 @@ All `T3CODE_JCODE_*` variables fall back to their legacy `JCODE_*` names when un
 | `T3CODE_JCODE_NO_SETUP=1` | — | Skip automatic `t3code-jcode-acp install` in `install.sh` / `install.ps1`. |
 | `T3CODE_JCODE_PURGE=1` | — | Pass `--purge` automatically in `uninstall.sh` / `uninstall.ps1`. |
 | `T3CODE_JCODE_DRY_RUN=1` | — | Pass `--dry-run` automatically in `uninstall.sh` / `uninstall.ps1`. |
+| `T3CODE_JCODE_EXPERIMENTS` | `JCODE_EXPERIMENTS` | Comma-separated experiment override (`all`, `off`, `subagents,subproviders,limits,mcp,autopatch`). |
+| `T3CODE_RESOURCES_DIR` | — | Override T3 Code `resources/` directory containing `server.asar`. |
+| `T3CODE_JCODE_PATCHED_CAPS` | — | Set automatically by patched T3 `server.asar` when spawning `t3code-jcode-acp` so the proxy only activates patched features when the live T3 server supports them. |
 | `T3CODE_JCODE_REQUIRE_REFS=1` | — | Fail `refs_compatibility` tests if `refs/` submodules are missing. |

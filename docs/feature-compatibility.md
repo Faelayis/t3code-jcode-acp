@@ -34,7 +34,7 @@ The stdio ACP proxy ([`src/acp/proxy.rs`](../src/acp/proxy.rs)) implements T3 Co
 All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]` MCP entry managed by [`mcp-bridge`](architecture.md#mcp-bridge-multiplexer).
 
 - **Long-running call timeout**: `t3code-jcode-acp install` writes `timeout_secs: 600` to `servers["t3-code"]` in `~/.jcode/mcp.json` (matching `MCP_BRIDGE_CALL_TIMEOUT_MS=600000`) so interactive prompts, CI log fetches, and device/preview actions do not hit J-Code's 30-second default MCP timeout.
-- **Tool exposure filtering**: Preserves T3 Code's `t3-tool-exposure` HTTP header so T3 Code controls which tools are visible for the active runtime/interaction mode.
+- **Tool exposure filtering**: Preserves T3 Code's `t3-tool-exposure` HTTP header so T3 Code controls which tools are visible for the active runtime/interaction mode (or disables `deferMcpTools` filtering when `--experiment` `mcp` is active in patched `server.asar`).
 
 | Group | Status | Exposed T3 MCP Tools |
 | --- | --- | --- |
@@ -77,10 +77,11 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 - Registers a dedicated **J-Code** provider tab in T3 Code (`providerInstances.jcode`).
 - Exposes live `configOptions` selectors for **Model**, **Provider**, **Account**, and **Reasoning Effort** (`session/update` `config_option_update`).
 - Enforces T3 Code's ACP protocol limits ([`src/acp/types.rs`](../src/acp/types.rs)) while always retaining the active model:
-  - `T3_ACP_MAX_MODELS = 256`
-  - `T3_ACP_MAX_OPTION_CHOICES = 64`
-  - `T3_ACP_MAX_OPTION_DESCRIPTORS = 16`
+  - `T3_ACP_MAX_MODELS = 256` (`1024` with `--experiment` `limits` in patched `server.asar`)
+  - `T3_ACP_MAX_OPTION_CHOICES = 64` (`256` with `--experiment` `limits`)
+  - `T3_ACP_MAX_OPTION_DESCRIPTORS = 16` (`32` with `--experiment` `limits`)
   - `T3_ACP_MAX_ID_LENGTH = 128`, `T3_ACP_MAX_NAME_LENGTH = 160`, `T3_ACP_MAX_OPTION_ID_LENGTH = 256`, `T3_ACP_MAX_DESCRIPTION_LENGTH = 1024`
+- **Structured `subProviders` (`--experiment` `subproviders`)**: Emits `_meta.subProvider` on models and passes `subProvider` / `subProviders` cleanly into T3 Code's model picker when patched `server.asar` advertises `subproviders` via `T3CODE_JCODE_PATCHED_CAPS`.
 
 ### Tasks, Inline Tokens & Compaction — ✅ Full
 
@@ -105,9 +106,9 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 - **Antigravity (isolated mode)**: `agy-shim` mirrors `agy acp` `session/update` notifications (thinking chunks, tool calls, plans, usage updates) and `session/prompt` `result.usage` over a per-instance loopback sideband tap so T3 Code renders live thinking, tool cards, and turn token footers (with cache hit `%`).
 - Selecting `Reasoning Effort` in T3 Code's menu always forwards the requested reasoning level to the underlying model.
 
-### Sidebar Quota Panel — ⚠️ Workaround
+### Sidebar Quota Panel — ⚠️ Workaround (✅ with `experiments quota`)
 
-- T3 Code's built-in sidebar quota widget only probes first-party built-in drivers (`Claude Code`, `Codex`, `Antigravity`, etc.), not custom `acpRegistry` providers.
+- T3 Code's built-in sidebar quota widget only probes first-party built-in drivers (`Claude Code`, `Codex`, `Antigravity`, etc.), not custom `acpRegistry` providers. Enable the `quota` experiment (`t3code-jcode-acp experiments enable quota` then `apply`, or `--experiment` in T3 Arguments) and patch `server.asar` once to render J-Code and cached Antigravity bars directly in the sidebar `/usage` panel from `~/.jcode/t3-quota.json` (the proxy refreshes it at startup, on `/usage`, and at most every 2 minutes during prompts using `jcode usage --no-update` only, never `agy`; bars update on the next provider refresh or the panel's Refresh action, and a missing/empty cache never clears them).
 - **Workarounds** (zero tokens):
   - Run `/usage` or `/usage all` in any thread for live provider quota limits.
   - Run `/ag --live` in-thread or `t3code-jcode-acp switch-ag limits` in a terminal for parallel live `agy usage --json` quota probes.
@@ -130,7 +131,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 ### Slash Commands & `$skill` — ✅ Full
 
-- **14 zero-token proxy commands**: `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/close`.
+- **15 zero-token proxy commands**: `/ag`, `/usage`, `/provider`, `/tokens`, `/skills`, `/status`, `/version`, `/help`, `/clear`, `/reload`, `/doctor`, `/mcp`, `/auth`, `/experiments`, `/close`.
 - **6 forwarded J-Code commands**: `/compact`, `/memory`, `/swarm`, `/model`, `/models`, `/effort`.
 - **Leading-space escape**: Prefix with a space (`" /status"`, `" $brainstorming"`) to pass the text literally to the model.
 - **`$skill` discovery**: Scans 8 workspace roots (`.jcode/skills`, `.agents/skills`, `.claude/skills`, `.claude/commands`, `.codex/skills`, `.gemini/skills`, `.cursor/skills`, `.opencode/skills`), 4 global roots, and Skillshare directories, with lenient multiline YAML frontmatter parsing. See [Commands, Skills & Configuration](commands-and-config.md).
@@ -144,10 +145,11 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 - Full passthrough of T3 Code's multi-thread and cross-provider orchestration tools via `t3-code` MCP: `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_cancel`, `create_threads`, `t3_thread_send`/`wait`/`read`/`interrupt`, and `t3_workflow_stop`.
 - Works across linked remote environments (`t3_environment_links`) and worktree strategies managed by T3 Code.
 
-### J-Code & Antigravity Native Swarm — ⚠️ Workaround
+### J-Code & Antigravity Native Swarm — ⚠️ Workaround (✅ Full with `--experiment`)
 
 - **Execution**: Supports J-Code's in-harness `/swarm` (inside the thread's J-Code daemon) and Antigravity native `/swarm` (`agy acp`), independent of T3 Code's thread orchestrator.
-- **UI workaround**: T3 Code's native `subagent` worker cards and Swarm Overview Panel are restricted to first-party built-in drivers (`antigravity`), not custom `acpRegistry` providers. Instead, `t3code-jcode-acp` maps J-Code `swarm_plan`/`swarm_status` (plus live daemon `todos` push sync) and Antigravity's on-disk `swarm/members.json` roster into isolated T3 Tasks checklist cards (`plan_update`) and normalizes Antigravity swarm tool card titles (`Set swarm title`, `Add swarm worker @name`, `Read swarm board`, `Post to swarm board`, `Stop swarm worker @name`, etc.). For full native child-thread UI in T3 Code, use `delegate_task` above.
+- **Default UI workaround**: Without `--experiment`, T3 Code's native `subagent` worker cards and Swarm Overview Panel are restricted to first-party built-in drivers (`antigravity`), not custom `acpRegistry` providers. Instead, `t3code-jcode-acp` maps J-Code `swarm_plan`/`swarm_status` (plus live daemon `todos` push sync) and Antigravity's on-disk `swarm/members.json` roster into isolated T3 Tasks checklist cards (`plan_update`) and normalizes Antigravity swarm tool card titles (`Set swarm title`, `Add swarm worker @name`, `Read swarm board`, `Post to swarm board`, `Stop swarm worker @name`, etc.). For full native child-thread UI without patching, use `delegate_task` above.
+- **Full native mode (`--experiment` `subagents`)**: When `server.asar` is patched and the live T3 server advertises `subagents` in `T3CODE_JCODE_PATCHED_CAPS`, `t3code-jcode-acp` annotates subagent tools and swarm events with `_meta["t3code.jcode/subagent"]` (`extractSubagentUpdate`, `supportsSubagents`, `emitsSubagentLifecycle`, `wakeOnDetachedRequest`, `enablePostSettleContinuation`, `deferFinalizeForBackgroundWork`) to render native T3 subagent cards directly.
 
 ---
 

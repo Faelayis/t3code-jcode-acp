@@ -19,6 +19,8 @@
 pub mod config;
 /// Host diagnostics subcommand (`t3code-jcode-acp doctor`).
 pub mod doctor;
+/// Experimental feature management and T3 `server.asar` patching (`t3code-jcode-acp experiments`).
+pub mod experiments;
 /// Installation, cache-clearing, and lenient JSON/JSONC helpers (`install`, `setup`, `clear`).
 pub mod setup;
 /// Uninstallation subcommand (`t3code-jcode-acp uninstall` / `remove`).

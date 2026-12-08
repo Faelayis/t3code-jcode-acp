@@ -8,10 +8,257 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+/// Experimental T3 Code integration flags persisted under `experiments` in `acp-config.json`.
+///
+/// All flags default to `false` (opt-in). Can also be enabled via `--experiment` in T3 Code's
+/// `Arguments` field, `t3code-jcode-acp experiments ...`, or `T3CODE_JCODE_EXPERIMENTS`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExperimentsConfig {
+    /// Master preset switch (`true` enables all experimental flags unless individually disabled).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Enable native T3 ACP subagent worker cards & lifecycle tracking (`subagent_update`).
+    #[serde(default)]
+    pub subagents: bool,
+    /// Expose structured `subProvider` / `subProviders` model grouping in T3 Code's model picker.
+    #[serde(default)]
+    pub sub_providers: bool,
+    /// Expand T3 `acpRegistry` bounds (models: 1024, choices: 256, descriptors: 32).
+    #[serde(default)]
+    pub acp_limits: bool,
+    /// Enable full/proxy MCP tool exposure tuning in patched T3 `server.asar`.
+    #[serde(default)]
+    pub mcp_exposure: bool,
+    /// Expose J-Code / cached Antigravity quota limits in T3 Code's `/usage` panel.
+    #[serde(default)]
+    pub quota: bool,
+    /// Automatically patch T3 `server.asar` on `--experiment` launch when missing or stale.
+    #[serde(default)]
+    pub auto_patch: bool,
+    /// Optional explicit path to T3 Code's `resources/` directory containing `server.asar`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_resources_dir: Option<String>,
+}
+
+impl ExperimentsConfig {
+    /// Returns `true` when every boolean flag is `false` and `t3_resources_dir` is unset.
+    pub fn is_default(&self) -> bool {
+        !self.enabled
+            && !self.subagents
+            && !self.sub_providers
+            && !self.acp_limits
+            && !self.mcp_exposure
+            && !self.quota
+            && !self.auto_patch
+            && self.t3_resources_dir.is_none()
+    }
+
+    /// Enables all experimental flags including `auto_patch`.
+    pub fn enable_all(&mut self) {
+        self.enabled = true;
+        self.subagents = true;
+        self.sub_providers = true;
+        self.acp_limits = true;
+        self.mcp_exposure = true;
+        self.quota = true;
+        self.auto_patch = true;
+    }
+
+    /// Disables all experimental boolean flags while preserving `t3_resources_dir`.
+    pub fn disable_all(&mut self) {
+        self.enabled = false;
+        self.subagents = false;
+        self.sub_providers = false;
+        self.acp_limits = false;
+        self.mcp_exposure = false;
+        self.quota = false;
+        self.auto_patch = false;
+    }
+
+    /// Materializes `EffectiveExperiments` without transient env or CLI overrides.
+    pub fn to_effective(&self) -> EffectiveExperiments {
+        EffectiveExperiments {
+            subagents: self.enabled || self.subagents,
+            sub_providers: self.enabled || self.sub_providers,
+            acp_limits: self.enabled || self.acp_limits,
+            mcp_exposure: self.enabled || self.mcp_exposure,
+            quota: self.enabled || self.quota,
+            auto_patch: self.enabled || self.auto_patch,
+            t3_resources_dir: self
+                .t3_resources_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+
+    /// Applies a spec string (`all`, `off`, or comma-separated flag names) onto this persisted struct.
+    pub fn apply_spec(&mut self, spec: &str) -> Result<(), String> {
+        let mut eff = self.to_effective();
+        eff.apply_spec(spec)?;
+        self.subagents = eff.subagents;
+        self.sub_providers = eff.sub_providers;
+        self.acp_limits = eff.acp_limits;
+        self.mcp_exposure = eff.mcp_exposure;
+        self.quota = eff.quota;
+        self.auto_patch = eff.auto_patch;
+        self.enabled = eff.all_features_enabled() && eff.auto_patch;
+        Ok(())
+    }
+}
+
+/// Resolved runtime experiment flags after merging `acp-config.json`, `T3CODE_JCODE_EXPERIMENTS`,
+/// and CLI `--experiment` arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EffectiveExperiments {
+    /// Emit native ACP subagent metadata / cards.
+    pub subagents: bool,
+    /// Expose structured `subProvider` / `subProviders` metadata on models.
+    pub sub_providers: bool,
+    /// Expand ACP model/option bounds when T3 supports them.
+    pub acp_limits: bool,
+    /// Tune MCP tool exposure (`deferMcpTools: "proxy"`) in patched T3.
+    pub mcp_exposure: bool,
+    /// Expose J-Code / cached Antigravity quota limits in T3 Code's `/usage` panel.
+    pub quota: bool,
+    /// Auto-patch T3 `server.asar` when launching with experiments active.
+    pub auto_patch: bool,
+    /// Explicit T3 `resources/` override directory, if configured.
+    pub t3_resources_dir: Option<String>,
+}
+
+impl EffectiveExperiments {
+    /// Returns `true` if any T3-facing experiment feature is enabled.
+    pub fn needs_asar_patch(&self) -> bool {
+        self.subagents || self.sub_providers || self.acp_limits || self.mcp_exposure || self.quota
+    }
+
+    /// Returns `true` if any experiment flag (including `auto_patch`) is enabled.
+    pub fn any_enabled(&self) -> bool {
+        self.needs_asar_patch() || self.auto_patch
+    }
+
+    /// Returns `true` if all five T3 feature experiments are enabled.
+    pub fn all_features_enabled(&self) -> bool {
+        self.subagents && self.sub_providers && self.acp_limits && self.mcp_exposure && self.quota
+    }
+
+    /// Sets all six experiment flags at once.
+    pub fn set_all(&mut self, val: bool) {
+        self.subagents = val;
+        self.sub_providers = val;
+        self.acp_limits = val;
+        self.mcp_exposure = val;
+        self.quota = val;
+        self.auto_patch = val;
+    }
+
+    /// Deterministic sorted list of enabled feature names (for patch markers & diagnostics).
+    pub fn active_feature_tags(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.acp_limits {
+            out.push("limits");
+        }
+        if self.mcp_exposure {
+            out.push("mcp");
+        }
+        if self.quota {
+            out.push("quota");
+        }
+        if self.subagents {
+            out.push("subagents");
+        }
+        if self.sub_providers {
+            out.push("subproviders");
+        }
+        out
+    }
+
+    /// Applies an experiment spec (`all`, `off`, or comma-separated tokens like `subagents,-limits`).
+    pub fn apply_spec(&mut self, spec: &str) -> Result<(), String> {
+        for raw in spec.split([',', '+']) {
+            let tok = raw.trim().to_ascii_lowercase();
+            if tok.is_empty() {
+                continue;
+            }
+            let (negated, name) = if let Some(rest) = tok.strip_prefix("no-") {
+                (true, rest)
+            } else if let Some(rest) = tok.strip_prefix('-') {
+                (true, rest)
+            } else {
+                (false, tok.as_str())
+            };
+            let val = !negated;
+            match name {
+                "all" | "on" | "1" | "true" => self.set_all(val),
+                "off" | "none" | "0" | "false" => self.set_all(negated),
+                "subagent" | "subagents" | "swarm" => self.subagents = val,
+                "subprovider" | "subproviders" | "sub-provider" | "sub-providers" | "icons" => {
+                    self.sub_providers = val;
+                }
+                "limit" | "limits" | "acp-limits" | "acplimits" => self.acp_limits = val,
+                "mcp" | "mcp-exposure" | "mcpexposure" | "tools" => self.mcp_exposure = val,
+                "quota" | "usage" | "usage-limits" | "usagelimits" => self.quota = val,
+                "autopatch" | "auto-patch" | "patch" | "asar" => self.auto_patch = val,
+                other => return Err(format!("Unknown experiment flag '{other}'")),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Extracts `--experiment` / `--experiments` (and `=<spec>`) flags from launch args without
+/// forwarding them to downstream `jcode acp` processes.
+pub fn parse_experiment_args(args: &[String]) -> (Option<String>, Vec<String>) {
+    let mut specs = Vec::new();
+    let mut forwarded = Vec::with_capacity(args.len());
+    for arg in args {
+        let trimmed = arg.trim();
+        if trimmed == "--experiment" || trimmed == "--experiments" {
+            specs.push("all".to_string());
+        } else if let Some(val) = trimmed
+            .strip_prefix("--experiment=")
+            .or_else(|| trimmed.strip_prefix("--experiments="))
+        {
+            let v = val.trim();
+            specs.push(if v.is_empty() {
+                "all".to_string()
+            } else {
+                v.to_string()
+            });
+        } else {
+            forwarded.push(arg.clone());
+        }
+    }
+    let merged = if specs.is_empty() {
+        None
+    } else {
+        Some(specs.join(","))
+    };
+    (merged, forwarded)
+}
+
+/// Resolves effective runtime experiments by layering `acp-config.json` -> `T3CODE_JCODE_EXPERIMENTS` -> CLI flags.
+pub fn resolve_effective_experiments(
+    config: &AcpConfig,
+    cli_spec: Option<&str>,
+) -> EffectiveExperiments {
+    let mut eff = config.experiments.to_effective();
+    if let Some(env_val) = env_with_fallback("T3CODE_JCODE_EXPERIMENTS", "JCODE_EXPERIMENTS") {
+        let _ = eff.apply_spec(&env_val);
+    }
+    if let Some(cli) = cli_spec {
+        let _ = eff.apply_spec(cli);
+    }
+    eff
+}
+
 /// Serialized settings stored in `~/.jcode/acp-config.json`.
 ///
-/// Controls how the ACP proxy filters and orders J-Code providers exposed to T3 Code and whether
-/// background `models.dev` name sync is enabled.
+/// Controls how the ACP proxy filters and orders J-Code providers exposed to T3 Code, whether
+/// background `models.dev` name sync is enabled, and opt-in experimental T3 integrations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpConfig {
@@ -27,6 +274,9 @@ pub struct AcpConfig {
     /// Whether `models-dev-names-cache.json` may refresh asynchronously in the background (`true` by default).
     #[serde(default = "default_models_dev_sync")]
     pub models_dev_sync: bool,
+    /// Experimental T3 integration flags (all `false` by default).
+    #[serde(default, skip_serializing_if = "ExperimentsConfig::is_default")]
+    pub experiments: ExperimentsConfig,
 }
 
 /// Serde default helper returning `true` when `modelsDevSync` is omitted from `acp-config.json`.
@@ -42,6 +292,7 @@ impl Default for AcpConfig {
             disabled_providers: Vec::new(),
             provider_order: Vec::new(),
             models_dev_sync: true,
+            experiments: ExperimentsConfig::default(),
         }
     }
 }
@@ -59,6 +310,8 @@ pub struct AcpConfigPatch {
     pub provider_order: Option<Vec<String>>,
     /// Replacement `models.dev` background sync flag (`None` keeps the current setting).
     pub models_dev_sync: Option<bool>,
+    /// Replacement experimental feature configuration (`None` keeps the current settings).
+    pub experiments: Option<ExperimentsConfig>,
 }
 
 /// Returns the canonical path to the persisted ACP configuration file (`<jcode_dir>/acp-config.json`).
@@ -99,6 +352,8 @@ struct RawAcpConfig {
     provider_order: Option<Vec<String>>,
     /// Raw `modelsDevSync` toggle (`None` defaults to `true`).
     models_dev_sync: Option<bool>,
+    /// Raw `experiments` configuration (`None` defaults to all disabled).
+    experiments: Option<ExperimentsConfig>,
 }
 
 /// Reads and normalizes `<jcode_dir>/acp-config.json` without applying runtime environment overrides.
@@ -126,6 +381,7 @@ fn read_persisted_config(jcode_dir: &Path) -> AcpConfig {
             .map(normalize_provider_id_list)
             .unwrap_or_default(),
         models_dev_sync: raw.models_dev_sync.unwrap_or(true),
+        experiments: raw.experiments.unwrap_or_default(),
     }
 }
 
@@ -157,6 +413,7 @@ pub fn write_acp_config(config: &AcpConfig, jcode_dir: &Path) -> std::io::Result
         disabled_providers: normalize_provider_id_list(&config.disabled_providers),
         provider_order: normalize_provider_id_list(&config.provider_order),
         models_dev_sync: config.models_dev_sync,
+        experiments: config.experiments.clone(),
     };
     atomic_write_json_pretty(&get_acp_config_path(jcode_dir), &sanitized)
 }
@@ -181,6 +438,7 @@ pub fn update_acp_config(patch: AcpConfigPatch, jcode_dir: &Path) -> std::io::Re
             .map(normalize_provider_id_list)
             .unwrap_or(cur.provider_order),
         models_dev_sync: patch.models_dev_sync.unwrap_or(cur.models_dev_sync),
+        experiments: patch.experiments.unwrap_or(cur.experiments),
     };
     write_acp_config(&next, jcode_dir)?;
     Ok(next)

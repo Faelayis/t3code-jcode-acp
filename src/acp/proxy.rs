@@ -44,8 +44,8 @@ use crate::accounts::discovery::{
 };
 use crate::accounts::switch_ag::execute_switch_ag;
 use crate::acp::catalog::{
-    LoadedCatalogBundle, bound_models_for_t3, build_model_reasoning_meta,
-    format_exposed_model_name, load_catalog,
+    LoadedCatalogBundle, bound_models_for_t3_with_limit, build_model_reasoning_meta,
+    format_exposed_model_name, load_catalog, model_subprovider_label,
 };
 use crate::acp::labels::{
     EFFORT_SORT_ORDER, PREFERRED_EFFORT_ORDER, extract_bare_model_slug,
@@ -54,7 +54,7 @@ use crate::acp::labels::{
     is_unsupported_reasoning_effort_error, load_t3_model_reasoning_map, normalize_merge_key,
     to_title_case_label,
 };
-use crate::acp::plan::PlanTracker;
+use crate::acp::plan::{PlanTracker, annotate_subagent_tool_call};
 use crate::acp::skills::{
     PROJECT_SKILL_SUBDIRS, ag_command, build_normalized_available_commands,
     discover_skills_in_roots, extra_slash_commands, get_project_skill_roots,
@@ -63,8 +63,8 @@ use crate::acp::skills::{
 use crate::acp::tokens::{TokenTracker, read_tokens_config, write_tokens_config};
 use crate::acp::types::{
     InFlightPrompt, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR,
-    PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_OPTION_CHOICES,
-    T3ReasoningSpec,
+    PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_MODELS,
+    T3_ACP_MAX_OPTION_CHOICES, T3_EXP_MAX_MODELS, T3_EXP_MAX_OPTION_CHOICES, T3ReasoningSpec,
 };
 use crate::bridge::agy_shim::AGY_EVENT_TAP_ENV;
 use crate::bridge::elicitation::{
@@ -75,9 +75,11 @@ use crate::bridge::mcp_state::{
     ExtraMcpServer, find_header_ignore_case, merge_headers_case_insensitive, parse_acp_mcp_servers,
     read_configured_jcode_mcp_names_for_cwd,
 };
+use crate::commands::experiments::format_patch_state;
 use crate::commands::setup::clear_model_caches;
 use crate::core::config::{
-    AcpConfigPatch, normalize_provider_id_list, read_acp_config, update_acp_config,
+    AcpConfigPatch, EffectiveExperiments, normalize_provider_id_list, parse_experiment_args,
+    read_acp_config, resolve_effective_experiments, update_acp_config,
 };
 use crate::core::model_names::maybe_background_refresh_models_dev;
 use crate::core::paths::{
@@ -87,6 +89,9 @@ use crate::core::paths::{
 use crate::core::providers::{
     get_provider_menu_label, get_provider_short_label, matches_usage_heading, resolve_provider_id,
     resolve_usage_target_provider,
+};
+use crate::core::t3_patch::{
+    T3PatchState, apply_t3_patch, inspect_t3_patch, read_live_patched_caps_from_env,
 };
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
@@ -110,6 +115,12 @@ use tokio::sync::oneshot;
 /// `<N>% left`) so non-Antigravity bars match `/ag` quota output formatting.
 static USAGE_BAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([█░]+)(\s+)(\d+)%").expect("valid regex"));
+
+/// Minimum seconds between background `<jcode_dir>/t3-quota.json` refreshes for T3's `/usage`.
+///
+/// `/usage` forces a refresh; `session/prompt` and proxy startup respect this debounce so a busy
+/// thread never re-runs `jcode usage --no-update` on every turn.
+const QUOTA_REFRESH_MIN_INTERVAL_SECS: u64 = 120;
 
 /// T3 Code MCP bridge credentials, workspace path, and external session servers captured inbound.
 ///
@@ -263,20 +274,18 @@ fn is_thought_config_option(obj: &serde_json::Map<String, Value>) -> bool {
         || is_reasoning_option_id(id)
 }
 
-/// Caps a `configOptions` choice list to `T3_ACP_MAX_OPTION_CHOICES` (`64`) entries for T3 Code.
-///
-/// If `current_val` is non-empty and falls outside the first 64 choices, replaces the final slot
-/// (`options[T3_ACP_MAX_OPTION_CHOICES - 1]`) with the active choice so T3's UI never drops the
-/// selected value.
-fn bound_select_options_for_t3(options: Vec<Value>, current_val: &str) -> Vec<Value> {
-    if options.len() <= T3_ACP_MAX_OPTION_CHOICES {
+/// Caps a `configOptions` choice list to `max_choices` entries for T3 Code,
+/// preserving `current_val` in the final slot if it fell outside the cutoff.
+fn bound_select_options_for_t3(
+    options: Vec<Value>,
+    current_val: &str,
+    max_choices: usize,
+) -> Vec<Value> {
+    let limit = max_choices.max(1);
+    if options.len() <= limit {
         return options;
     }
-    let mut bounded: Vec<Value> = options
-        .iter()
-        .take(T3_ACP_MAX_OPTION_CHOICES)
-        .cloned()
-        .collect();
+    let mut bounded: Vec<Value> = options.iter().take(limit).cloned().collect();
     if !current_val.is_empty()
         && !bounded
             .iter()
@@ -285,7 +294,7 @@ fn bound_select_options_for_t3(options: Vec<Value>, current_val: &str) -> Vec<Va
             .iter()
             .find(|o| o.get("value").and_then(|v| v.as_str()) == Some(current_val))
     {
-        bounded[T3_ACP_MAX_OPTION_CHOICES - 1] = cur.clone();
+        bounded[limit - 1] = cur.clone();
     }
     bounded
 }
@@ -512,13 +521,21 @@ struct ProxyState {
     known_commands: HashSet<String>,
     /// Last raw `availableCommands` payload received from J-Code for zero-round-trip `/reload`.
     last_raw_available_commands: Vec<Value>,
+    /// Canonical JSON signature of the last `available_commands_update` emitted per `sessionId`,
+    /// used to suppress redundant notifications while auto-syncing newly added `$skills`.
+    last_emitted_commands_sig_by_session: HashMap<String, String>,
+    /// Session ID queued for post-response `available_commands_update` sync after `new`/`load`/`resume`/`fork`.
+    pending_commands_sync_session: Option<String>,
 
     /// Most recent non-empty workspace `cwd` seen across session requests.
     current_session_cwd: String,
     /// Per-session workspace `cwd` map updated on session setup/responses and cleared on `session/close`.
     session_cwd_by_session_id: HashMap<String, String>,
-    /// Pending `session/new` and `session/fork` request IDs mapped to their `cwd` until `sessionId` returns.
+    /// Pending `session/new` / `load` / `resume` / `fork` request IDs mapped to their `cwd` until `sessionId` returns.
     pending_session_new_cwd_by_req_id: HashMap<String, String>,
+    /// Request IDs for `session/load` / `session/resume` / `session/fork` so the proxy auto-syncs
+    /// `available_commands_update` after reply (since `jcode acp` may not emit one on load/resume).
+    pending_commands_sync_req_ids: HashSet<String>,
 
     /// Last observed Antigravity account state for detecting external switches before `session/prompt`.
     session_ag_account: ActiveAccountState,
@@ -545,11 +562,75 @@ struct ProxyState {
     next_elicitation_seq: u64,
     /// Outstanding reverse `elicitation/create` requests keyed by canonical `json_id_key`.
     pending_elicitations: HashMap<String, PendingElicitation>,
+    /// Effective experimental feature flags (`acp-config.json` + env + `--experiment` arg).
+    experiments: EffectiveExperiments,
+    /// Capabilities advertised by the live T3 server process via `T3CODE_JCODE_PATCHED_CAPS`.
+    live_patched_caps: Vec<String>,
+    /// Optional one-time notice shown on the first `session/prompt` when auto-patch needs a T3 restart.
+    pending_restart_notice: Option<String>,
+    /// Last time `<jcode_dir>/t3-quota.json` was refreshed for T3's sidebar `/usage` panel.
+    last_quota_refresh: Option<std::time::Instant>,
     /// Unbounded channel sender feeding serialized JSON-RPC lines to the stdout writer task.
     out_tx: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl ProxyState {
+    /// Returns `true` if the live T3 server process confirmed capability `cap` via `T3CODE_JCODE_PATCHED_CAPS`.
+    fn live_has_cap(&self, cap: &str) -> bool {
+        self.live_patched_caps.iter().any(|c| c == cap)
+    }
+
+    /// Returns the effective max model count allowed by the live T3 server process.
+    fn effective_max_models(&self) -> usize {
+        if self.experiments.acp_limits && self.live_has_cap("limits") {
+            T3_EXP_MAX_MODELS
+        } else {
+            T3_ACP_MAX_MODELS
+        }
+    }
+
+    /// Returns the effective max select-option choice count allowed by the live T3 server process.
+    fn effective_max_option_choices(&self) -> usize {
+        if self.experiments.acp_limits && self.live_has_cap("limits") {
+            T3_EXP_MAX_OPTION_CHOICES
+        } else {
+            T3_ACP_MAX_OPTION_CHOICES
+        }
+    }
+
+    /// Returns `true` when `subProviders` is enabled and loaded in the live T3 server process.
+    fn live_subproviders_enabled(&self) -> bool {
+        self.experiments.sub_providers && self.live_has_cap("subproviders")
+    }
+
+    /// Returns `true` when `subagents` is enabled and loaded in the live T3 server process.
+    fn live_subagents_enabled(&self) -> bool {
+        self.experiments.subagents && self.live_has_cap("subagents")
+    }
+
+    /// Refreshes `<jcode_dir>/t3-quota.json` for T3's sidebar `/usage` when the `quota` experiment is on.
+    ///
+    /// Debounced to at most once per [`QUOTA_REFRESH_MIN_INTERVAL_SECS`] unless `force` is set, and
+    /// never spawns `agy` (Antigravity bars come only from explicit `--live` caches).
+    fn schedule_quota_refresh(&mut self, force: bool) {
+        if !self.experiments.quota {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && self.last_quota_refresh.is_some_and(|prev| {
+                now.duration_since(prev) < Duration::from_secs(QUOTA_REFRESH_MIN_INTERVAL_SECS)
+            })
+        {
+            return;
+        }
+        self.last_quota_refresh = Some(now);
+        let paths = self.paths.clone();
+        tokio::spawn(async move {
+            let _ = crate::core::quota::refresh_quota_cache(&paths).await;
+        });
+    }
+
     /// Serializes `val` as compact JSON and sends it to the stdout writer task, ignoring channel errors.
     fn emit_json(&self, val: &Value) {
         if let Ok(s) = serde_json::to_string(val) {
@@ -634,7 +715,13 @@ impl ProxyState {
                 }
             }
             Some("swarm_status") => {
-                for msg in self.plan_tracker.emit_swarm_status(session_id, event) {
+                let msgs = if self.live_subagents_enabled() {
+                    self.plan_tracker
+                        .emit_swarm_subagent_updates(session_id, event)
+                } else {
+                    self.plan_tracker.emit_swarm_status(session_id, event)
+                };
+                for msg in msgs {
                     self.emit_json(&msg);
                 }
             }
@@ -1922,9 +2009,10 @@ impl ProxyState {
                         .into_iter()
                         .map(|k| json!({ "value": k, "name": format_effort_label(&k, None) }))
                         .collect();
+                    let max_choices = self.effective_max_option_choices();
                     next.insert(
                         "options".to_string(),
-                        Value::Array(bound_select_options_for_t3(opts, cur_eff_str)),
+                        Value::Array(bound_select_options_for_t3(opts, cur_eff_str, max_choices)),
                     );
                     other_options.push(Value::Object(next));
                     continue;
@@ -1983,9 +2071,14 @@ impl ProxyState {
                         "name".to_string(),
                         Value::String(to_title_case_label(opt_name)),
                     );
+                    let max_choices = self.effective_max_option_choices();
                     next.insert(
                         "options".to_string(),
-                        Value::Array(bound_select_options_for_t3(formatted_opts, cur_eff_str)),
+                        Value::Array(bound_select_options_for_t3(
+                            formatted_opts,
+                            cur_eff_str,
+                            max_choices,
+                        )),
                     );
                     other_options.push(Value::Object(next));
                     continue;
@@ -2052,9 +2145,14 @@ impl ProxyState {
                         .get("currentValue")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
+                    let max_choices = self.effective_max_option_choices();
                     next.insert(
                         "options".to_string(),
-                        Value::Array(bound_select_options_for_t3(mapped_opts, cur_val)),
+                        Value::Array(bound_select_options_for_t3(
+                            mapped_opts,
+                            cur_val,
+                            max_choices,
+                        )),
                     );
                     other_options.push(Value::Object(next));
                 } else {
@@ -2073,12 +2171,22 @@ impl ProxyState {
                 rewritten_model_opt = Some(Value::Object(next));
                 continue;
             }
+            let use_sp = self.live_subproviders_enabled();
             let mut options: Vec<Value> = self
                 .bundle
                 .catalog
                 .exposed_list
                 .iter()
-                .map(|e| json!({ "value": e.id, "name": e.name }))
+                .map(|e| {
+                    let mut item = json!({ "value": e.id, "name": e.name });
+                    if use_sp
+                        && let Some(sp) = model_subprovider_label(e, &self.bundle.provider_registry)
+                        && let Some(obj_m) = item.as_object_mut()
+                    {
+                        obj_m.insert("_meta".to_string(), json!({ "subProvider": sp }));
+                    }
+                    item
+                })
                 .collect();
             if !active_model_for_config.is_empty()
                 && !options.iter().any(|o| {
@@ -2098,7 +2206,13 @@ impl ProxyState {
                     }),
                 );
             }
-            let bounded_opts = bound_models_for_t3(options, "value", &active_model_for_config);
+            let max_models = self.effective_max_models();
+            let bounded_opts = bound_models_for_t3_with_limit(
+                options,
+                "value",
+                &active_model_for_config,
+                max_models,
+            );
             let mut next = obj.clone();
             next.insert(
                 "currentValue".to_string(),
@@ -2188,6 +2302,7 @@ impl ProxyState {
             return Value::Object(next);
         }
 
+        let use_sp = self.live_subproviders_enabled();
         let mut available_models: Vec<Value> = self
             .bundle
             .catalog
@@ -2203,10 +2318,17 @@ impl ProxyState {
                 let mut item = serde_json::Map::new();
                 item.insert("modelId".to_string(), Value::String(entry.id.clone()));
                 item.insert("name".to_string(), Value::String(entry.name.clone()));
-                if let Some(m) = meta
-                    && let Ok(mv) = serde_json::to_value(m)
+                let mut meta_val = meta
+                    .and_then(|m| serde_json::to_value(m).ok())
+                    .unwrap_or_else(|| json!({}));
+                if use_sp
+                    && let Some(sp) = model_subprovider_label(entry, &self.bundle.provider_registry)
+                    && let Some(m_obj) = meta_val.as_object_mut()
                 {
-                    item.insert("_meta".to_string(), mv);
+                    m_obj.insert("subProvider".to_string(), Value::String(sp));
+                }
+                if meta_val.as_object().is_some_and(|m| !m.is_empty()) {
+                    item.insert("_meta".to_string(), meta_val);
                 }
                 Value::Object(item)
             })
@@ -2230,7 +2352,13 @@ impl ProxyState {
             );
         }
 
-        let bounded_models = bound_models_for_t3(available_models, "modelId", &mapped_current);
+        let max_models = self.effective_max_models();
+        let bounded_models = bound_models_for_t3_with_limit(
+            available_models,
+            "modelId",
+            &mapped_current,
+            max_models,
+        );
         let mut next = models.clone();
         next.insert("currentModelId".to_string(), Value::String(mapped_current));
         next.insert("availableModels".to_string(), Value::Array(bounded_models));
@@ -2370,10 +2498,17 @@ impl ProxyState {
             {
                 self.restore_and_reconcile_antigravity_session(sid);
             }
-            // Remember the requested `cwd` by request ID until J-Code assigns `sessionId` in the reply.
-            if matches!(method, "session/new" | "session/fork")
-                && let Some(id_key) = msg.get("id").and_then(json_id_key)
-                && let Some(cwd) = params
+            // Remember the requested `cwd` by request ID until J-Code assigns `sessionId` in the reply,
+            // and flag `load`/`resume`/`fork` replies for automatic `available_commands_update` sync.
+            if matches!(
+                method,
+                "session/new" | "session/load" | "session/resume" | "session/fork"
+            ) && let Some(id_key) = msg.get("id").and_then(json_id_key)
+            {
+                if matches!(method, "session/load" | "session/resume" | "session/fork") {
+                    self.pending_commands_sync_req_ids.insert(id_key.clone());
+                }
+                if let Some(cwd) = params
                     .get("cwd")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
@@ -2381,9 +2516,10 @@ impl ProxyState {
                         (!self.current_session_cwd.is_empty())
                             .then_some(self.current_session_cwd.as_str())
                     })
-            {
-                self.pending_session_new_cwd_by_req_id
-                    .insert(id_key, cwd.to_string());
+                {
+                    self.pending_session_new_cwd_by_req_id
+                        .insert(id_key, cwd.to_string());
+                }
             }
             if params
                 .get("mcpServers")
@@ -2402,6 +2538,7 @@ impl ProxyState {
         // Refresh `BridgeState` on each prompt in case headers or env changed mid-session.
         if method == "session/prompt" {
             self.sync_t3_mcp_bridge_state();
+            self.schedule_quota_refresh(false);
         }
 
         // Translate `configOptions` mutations (`provider`, `reasoning_effort`, `model`) to J-Code targets.
@@ -2570,6 +2707,9 @@ impl ProxyState {
             session_cwd,
             &self.paths,
         );
+        let sig = serde_json::to_string(&available).unwrap_or_default();
+        self.last_emitted_commands_sig_by_session
+            .insert(session_id.to_string(), sig);
         self.emit_json(&json!({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -2582,6 +2722,37 @@ impl ProxyState {
             }
         }));
         available
+    }
+
+    /// Re-scans commands and workspace/global `$skills` and emits `available_commands_update`
+    /// only if the normalized list differs from what was last emitted for `session_id`.
+    fn maybe_emit_available_commands_if_changed(&mut self, session_id: &str, session_cwd: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let available = build_normalized_available_commands(
+            Some(&self.last_raw_available_commands),
+            &mut self.known_commands,
+            session_cwd,
+            &self.paths,
+        );
+        let sig = serde_json::to_string(&available).unwrap_or_default();
+        if self.last_emitted_commands_sig_by_session.get(session_id) == Some(&sig) {
+            return;
+        }
+        self.last_emitted_commands_sig_by_session
+            .insert(session_id.to_string(), sig);
+        self.emit_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": available
+                }
+            }
+        }));
     }
 
     /// Formats the combined `<proxy_ver>+jcode.<jcode_ver>` string advertised in `agentInfo.version`.
@@ -2653,14 +2824,20 @@ impl ProxyState {
                 .filter(|s| !s.is_empty())
             {
                 self.active_session_id = sid.to_string();
-                if let Some(id_key) = msg.get("id").and_then(json_id_key)
-                    && let Some(pending_cwd) =
+                let mut should_sync_commands = false;
+                if let Some(id_key) = msg.get("id").and_then(json_id_key) {
+                    if let Some(pending_cwd) =
                         self.pending_session_new_cwd_by_req_id.remove(&id_key)
-                {
-                    self.session_cwd_by_session_id
-                        .insert(sid.to_string(), pending_cwd);
+                    {
+                        self.session_cwd_by_session_id
+                            .insert(sid.to_string(), pending_cwd);
+                    }
+                    should_sync_commands = self.pending_commands_sync_req_ids.remove(&id_key);
                 }
                 self.persist_session_antigravity_account(sid);
+                if should_sync_commands {
+                    self.pending_commands_sync_session = Some(sid.to_string());
+                }
             }
 
             let mut next_result = res_obj.clone();
@@ -2738,10 +2915,13 @@ impl ProxyState {
                     == Some("available_commands_update")
                     && let Some(raw_cmds) = upd.get("availableCommands").and_then(|v| v.as_array())
                 {
-                    let session_cwd = params
+                    let sid_str = params
                         .get("sessionId")
                         .and_then(|v| v.as_str())
-                        .and_then(|sid| self.session_cwd_by_session_id.get(sid))
+                        .unwrap_or("");
+                    let session_cwd = (!sid_str.is_empty())
+                        .then(|| self.session_cwd_by_session_id.get(sid_str))
+                        .flatten()
                         .cloned()
                         .unwrap_or_else(|| self.current_session_cwd.clone());
                     self.last_raw_available_commands = raw_cmds.clone();
@@ -2751,6 +2931,11 @@ impl ProxyState {
                         &session_cwd,
                         &self.paths,
                     );
+                    if !sid_str.is_empty() && !session_cwd.is_empty() {
+                        let sig = serde_json::to_string(&available).unwrap_or_default();
+                        self.last_emitted_commands_sig_by_session
+                            .insert(sid_str.to_string(), sig);
+                    }
                     if let Some(upd_mut) = msg
                         .get_mut("params")
                         .and_then(|v| v.get_mut("update"))
@@ -2961,15 +3146,27 @@ impl ProxyState {
         };
         self.current_exposed_model_id = active_model.clone();
 
-        let model_options: Vec<Value> = bound_models_for_t3(
+        let use_sp = self.live_subproviders_enabled();
+        let max_models = self.effective_max_models();
+        let model_options: Vec<Value> = bound_models_for_t3_with_limit(
             self.bundle
                 .catalog
                 .exposed_list
                 .iter()
-                .map(|e| json!({ "value": e.id, "name": e.name }))
+                .map(|e| {
+                    let mut item = json!({ "value": e.id, "name": e.name });
+                    if use_sp
+                        && let Some(sp) = model_subprovider_label(e, &self.bundle.provider_registry)
+                        && let Some(obj_m) = item.as_object_mut()
+                    {
+                        obj_m.insert("_meta".to_string(), json!({ "subProvider": sp }));
+                    }
+                    item
+                })
                 .collect(),
             "value",
             &active_model,
+            max_models,
         );
         let base: Vec<Value> = self
             .build_fallback_config_options()
@@ -3455,6 +3652,7 @@ impl ProxyState {
         let is_clear = matches_cmd("/clear");
         let is_skills = matches_cmd("/skills");
         let is_provider = matches_cmd("/provider");
+        let is_experiments = matches_cmd("/experiments");
 
         if !(is_ag
             || is_usage
@@ -3469,7 +3667,8 @@ impl ProxyState {
             || is_reload
             || is_clear
             || is_skills
-            || is_provider)
+            || is_provider
+            || is_experiments)
         {
             return None;
         }
@@ -3574,6 +3773,20 @@ impl ProxyState {
                 format!(
                     "Token Footer:   {}",
                     if tokens_cfg.footer { "ON" } else { "OFF" }
+                ),
+                format!(
+                    "Experiments:    {}",
+                    if self.experiments.any_enabled() {
+                        let tags = self.experiments.active_feature_tags();
+                        let live = if self.live_patched_caps.is_empty() {
+                            "proxy-only / awaiting T3 restart"
+                        } else {
+                            "live-patched"
+                        };
+                        format!("{} ({live})", tags.join(", "))
+                    } else {
+                        "OFF".to_string()
+                    }
                 ),
                 format!("Workspace:      {ws}"),
                 format!(
@@ -3861,6 +4074,7 @@ impl ProxyState {
                         disabled_providers: Some(Vec::new()),
                         provider_order: Some(Vec::new()),
                         models_dev_sync: None,
+                        ..AcpConfigPatch::default()
                     },
                     &self.paths.jcode_dir,
                 );
@@ -3872,6 +4086,92 @@ impl ProxyState {
                 );
             } else {
                 output = self.format_provider_summary_lines();
+            }
+        } else if is_experiments {
+            let raw_arg = text.strip_prefix("/experiments").unwrap_or("").trim();
+            let parts: Vec<&str> = raw_arg.split_whitespace().collect();
+            let sub = parts
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "status".to_string());
+            let rest = if parts.len() > 1 {
+                parts[1..].join(",")
+            } else {
+                String::new()
+            };
+            if (sub == "enable" || sub == "disable") && !rest.is_empty() {
+                let spec = if sub == "disable" {
+                    rest.split(',')
+                        .map(|t| format!("no-{}", t.trim().trim_start_matches("no-")))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    rest
+                };
+                let mut exp = read_acp_config(&self.paths.jcode_dir).experiments;
+                match exp.apply_spec(&spec) {
+                    Ok(()) => {
+                        let _ = update_acp_config(
+                            AcpConfigPatch {
+                                experiments: Some(exp),
+                                ..AcpConfigPatch::default()
+                            },
+                            &self.paths.jcode_dir,
+                        );
+                        self.experiments = resolve_effective_experiments(
+                            &read_acp_config(&self.paths.jcode_dir),
+                            None,
+                        );
+                        output = format!(
+                            "Updated experiments ({}). Run `t3code-jcode-acp experiments apply` or restart T3 Code if server.asar changed.",
+                            self.experiments.active_feature_tags().join(", ")
+                        );
+                    }
+                    Err(err) => {
+                        output = format!("Error: {err}");
+                    }
+                }
+            } else {
+                let report = inspect_t3_patch(
+                    self.experiments.t3_resources_dir.as_deref(),
+                    &self.experiments,
+                );
+                let live = if self.live_patched_caps.is_empty() {
+                    "not loaded (unpatched T3 process)".to_string()
+                } else {
+                    format!("active [{}]", self.live_patched_caps.join(", "))
+                };
+                output = format!(
+                    "subagents:     {}\nsubProviders:  {}\nacpLimits:     {}\nmcpExposure:   {}\nquota:         {}\nautoPatch:     {}\nLive T3:       {}\nT3 server.asar: {}\n\nUsage: /experiments [status | enable <flag|all> | disable <flag|all>]",
+                    if self.experiments.subagents {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if self.experiments.sub_providers {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if self.experiments.acp_limits {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if self.experiments.mcp_exposure {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if self.experiments.quota { "on" } else { "off" },
+                    if self.experiments.auto_patch {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    live,
+                    format_patch_state(&report.state),
+                );
             }
         } else if is_tokens {
             let arg = text
@@ -3975,6 +4275,7 @@ impl ProxyState {
                 }
             }
         } else if is_usage {
+            self.schedule_quota_refresh(true);
             // Aggregate Antigravity `limits` (via `switch-ag`) and/or `jcode usage --no-update`
             // (with inverted `% left` progress bars split by provider heading groups).
             let usage_arg = text
@@ -4143,8 +4444,9 @@ impl ProxyState {
 /// - **Teardown**: kills/reaps `jcode acp` and runs `IsolationCleanupGuard::cleanup` on `/close`,
 ///   stdin EOF, child exit, or `Ctrl+C`, returning the child process exit code (or `1` on early
 ///   spawn failure).
-pub async fn run_cli(extra_args: &[String]) -> i32 {
+pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
     let paths = AppPaths::from_env();
+    let (cli_exp_spec, extra_args) = parse_experiment_args(raw_extra_args);
     // Inject `agy-shim` via `JCODE_ANTIGRAVITY_CLI` unless the caller already overrode it.
     let jcode_cli_env: Vec<(String, String)> =
         if non_empty_env("JCODE_ANTIGRAVITY_CLI").is_none() && paths.agy_shim_path.exists() {
@@ -4157,6 +4459,32 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         };
 
     let acp_cfg_boot = read_acp_config(&paths.jcode_dir);
+    let experiments = resolve_effective_experiments(&acp_cfg_boot, cli_exp_spec.as_deref());
+    let live_patched_caps = read_live_patched_caps_from_env().unwrap_or_default();
+    let mut pending_restart_notice: Option<String> = None;
+
+    if experiments.auto_patch && experiments.needs_asar_patch() && live_patched_caps.is_empty() {
+        match apply_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments, false) {
+            Ok(report) if report.changed => {
+                pending_restart_notice = Some(format!(
+                    "Auto-patched T3 server.asar [{}] — restart T3 Code once to activate full UI support (falling back safely until restart).",
+                    experiments.active_feature_tags().join(", ")
+                ));
+            }
+            Ok(report) if matches!(report.state, T3PatchState::Patched(_)) => {
+                pending_restart_notice = Some(
+                    "T3 server.asar patch is ready on disk — restart T3 Code once to activate full UI support.".to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                pending_restart_notice = Some(format!(
+                    "Experiment auto-patch deferred ({err}). Close T3 Code and run `t3code-jcode-acp experiments apply` once."
+                ));
+            }
+        }
+    }
+
     maybe_background_refresh_models_dev(&acp_cfg_boot, &paths.jcode_dir);
 
     // Isolate socket + state files per proxy instance unless shared mode or `--socket` is active.
@@ -4408,8 +4736,24 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
     });
 
     let known_commands: HashSet<String> = [
-        "ag", "usage", "tokens", "close", "status", "help", "reload", "clear", "skills",
-        "provider", "swarm", "compact", "memory", "auth", "doctor", "mcp", "version",
+        "ag",
+        "usage",
+        "tokens",
+        "close",
+        "status",
+        "help",
+        "reload",
+        "clear",
+        "skills",
+        "provider",
+        "experiments",
+        "swarm",
+        "compact",
+        "memory",
+        "auth",
+        "doctor",
+        "mcp",
+        "version",
     ]
     .into_iter()
     .map(str::to_string)
@@ -4450,9 +4794,12 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         advertised_jcode_effort_options: Vec::new(),
         known_commands,
         last_raw_available_commands: Vec::new(),
+        last_emitted_commands_sig_by_session: HashMap::new(),
+        pending_commands_sync_session: None,
         current_session_cwd: String::new(),
         session_cwd_by_session_id: HashMap::new(),
         pending_session_new_cwd_by_req_id: HashMap::new(),
+        pending_commands_sync_req_ids: HashSet::new(),
         session_ag_account,
         in_flight_prompts: HashMap::new(),
         active_prompt_sessions: Vec::new(),
@@ -4465,10 +4812,15 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
         active_session_id: String::new(),
         next_elicitation_seq: 0,
         pending_elicitations: HashMap::new(),
+        experiments,
+        live_patched_caps,
+        pending_restart_notice,
+        last_quota_refresh: None,
         out_tx,
     };
 
     state.sync_t3_mcp_bridge_state();
+    state.schedule_quota_refresh(false);
 
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
     let mut child_lines = BufReader::new(child_stdout).lines();
@@ -4502,14 +4854,26 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             if state.handle_inbound_response(&raw_msg) {
                                 continue;
                             }
-                            // 1. Expand `$skill` invocations using the session's workspace `cwd`.
-                            let session_cwd = raw_msg
+                            // 1. Refresh commands/skills on prompt if disk state changed, then expand `$skill`.
+                            let prompt_sid = raw_msg
                                 .get("params")
                                 .and_then(|p| p.get("sessionId"))
                                 .and_then(|v| v.as_str())
-                                .and_then(|sid| state.session_cwd_by_session_id.get(sid))
+                                .unwrap_or("");
+                            let session_cwd = (!prompt_sid.is_empty())
+                                .then(|| state.session_cwd_by_session_id.get(prompt_sid))
+                                .flatten()
                                 .cloned()
                                 .unwrap_or_else(|| state.current_session_cwd.clone());
+                            if raw_msg.get("method").and_then(Value::as_str)
+                                == Some("session/prompt")
+                                && !prompt_sid.is_empty()
+                            {
+                                state.maybe_emit_available_commands_if_changed(
+                                    prompt_sid,
+                                    &session_cwd,
+                                );
+                            }
                             let parsed = rewrite_prompt_dollar_skills(
                                 &raw_msg,
                                 &state.known_commands,
@@ -4558,6 +4922,9 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                             {
                                 state.session_cwd_by_session_id.remove(close_sid);
                                 state
+                                    .last_emitted_commands_sig_by_session
+                                    .remove(close_sid);
+                                state
                                     .in_flight_prompts
                                     .retain(|_, entry| entry.session_id != close_sid);
                                 state
@@ -4602,6 +4969,14 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                             session_id: sid.clone(),
                                             retried_after_switch: false,
                                         },
+                                    );
+                                }
+                                if !sid.is_empty()
+                                    && let Some(notice) = state.pending_restart_notice.take()
+                                {
+                                    state.emit_chat_chunk(
+                                        &sid,
+                                        &format!("> ℹ️ **Experiments:** {notice}\n\n"),
                                     );
                                 }
                                 state.token_tracker.record_prompt_start(id_val, &sid);
@@ -4770,10 +5145,24 @@ pub async fn run_cli(extra_args: &[String]) -> i32 {
                                 }
                             }
 
-                            let transformed = state.transform_outbound(parsed);
+                            let mut transformed = state.transform_outbound(parsed);
+                            if state.live_subagents_enabled() {
+                                annotate_subagent_tool_call(&mut transformed);
+                            }
                             let plan_source = transformed.clone();
                             let (out_msg, extras) = state.token_tracker.apply_tool_inline_tokens(transformed);
                             state.emit_json(&out_msg);
+                            if let Some(sync_sid) = state.pending_commands_sync_session.take() {
+                                let sync_cwd = state
+                                    .session_cwd_by_session_id
+                                    .get(&sync_sid)
+                                    .cloned()
+                                    .unwrap_or_else(|| state.current_session_cwd.clone());
+                                state.maybe_emit_available_commands_if_changed(
+                                    &sync_sid,
+                                    &sync_cwd,
+                                );
+                            }
                             for extra in extras {
                                 state.emit_json(&extra);
                             }

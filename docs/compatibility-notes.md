@@ -30,7 +30,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | --- | :---: | --- |
 | **T3 Built-in Drivers** | ✅ | Managed directly by T3 Code's MCP gateway. |
 | **Standalone J-Code** | ⚠️ | Requires manual server entries in `~/.jcode/mcp.json`. |
-| **T3 + `t3code-jcode-acp` (J-Code Providers)** | ✅ | Automatically multiplexes `t3-code`, T3 MCP Gateway `/mcp/up/<name>`, and extra Streamable HTTP/SSE/stdio servers via `mcp-bridge`. |
+| **T3 + `t3code-jcode-acp` (J-Code Providers)** | ✅ | Automatically multiplexes `t3-code`, T3 MCP Gateway `/mcp/up/<name>`, and extra Streamable HTTP/SSE/stdio servers via `mcp-bridge`. With `--experiment` (`mcp`), patched `server.asar` also clears `deferMcpTools` filtering so all tools stay immediately available. |
 | **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | `agy-shim` injects `t3-code` and non-duplicate extra MCP servers into `session/new`, `load`, `resume`, and `fork` in both T3 profile and native `jcode` account modes. |
 
 - See [MCP details](feature-compatibility.md#mcp).
@@ -44,7 +44,9 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | **T3 + `t3code-jcode-acp` (J-Code Providers)** | ✅ | Live `Model`, `Provider`, `Account`, and `Reasoning Effort` menus; synthetic `ask_question` interactive cards (`elicitation/create`); `plan_update` Tasks UI + live daemon `todos` push; inline tool token badges + turn footers (`/tokens`); real + `>= 35%` `compaction_update` sync. |
 | **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | Same menus & token footers, plus native `elicitation/create` relay, `update_steps` / `plan_update` streaming, and live tool updates via `agy-shim` sideband. |
 
-- **ACP protocol bounds**: `256` models, `64` choices per option, `16` descriptors (active model always retained). See [UI details](feature-compatibility.md#ui).
+| **T3 + `t3code-jcode-acp` (`--experiment`)** | ✅ | Expands `acpRegistry` bounds to `1024` models / `256` choices / `32` descriptors (`limits`), groups models via structured `_meta.subProvider` -> `subProviders` (`subproviders`), and sets `reportsPerTurnPromptUsage` in patched `server.asar`. |
+
+- **ACP protocol bounds**: `256` models, `64` choices per option, `16` descriptors by default (expanded to `1024` / `256` / `32` when `--experiment` `limits` is active in patched `server.asar`; active model always retained). See [UI details](feature-compatibility.md#ui).
 
 ## 5. Providers, Pools, and ToS-Safe Antigravity
 
@@ -64,7 +66,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | --- | :---: | --- |
 | **T3 Built-in Drivers** | ⚠️ | Slash command and skill discovery support varies by driver. |
 | **Standalone J-Code** | ✅ | Native TUI slash commands and `.jcode` / `.agents` skills. |
-| **T3 + `t3code-jcode-acp`** | ✅ | 14 zero-token proxy commands (`/usage`, `/provider`, `/tokens`, `/ag`, `/doctor`, …), 6 forwarded J-Code commands (`/compact`, `/memory`, `/swarm`, …), and `$skill` discovery across 8+ workspace/global/Skillshare roots. |
+| **T3 + `t3code-jcode-acp`** | ✅ | 15 zero-token proxy commands (`/usage`, `/provider`, `/tokens`, `/ag`, `/doctor`, `/experiments`, …), 6 forwarded J-Code commands (`/compact`, `/memory`, `/swarm`, …), and `$skill` discovery across 8+ workspace/global/Skillshare roots. |
 
 - **Literal escape**: Prefix with a leading space (`" /cmd"`, `" $skill"`) to bypass proxy handling and send text literally to the model. See [Commands, Skills & Configuration](commands-and-config.md).
 
@@ -75,7 +77,8 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | **T3 Built-in Drivers** | ✅ | ✅ | Native T3 multi-thread orchestration (`delegate_task`) plus native `subagent` worker cards and Swarm Overview Panel on the built-in Antigravity driver. |
 | **Standalone J-Code** | ❌ | ✅ | No T3 thread orchestrator; supports J-Code's in-harness `/swarm` with native TUI status and plan views. |
 | **T3 + `t3code-jcode-acp` (J-Code Providers)** | ✅ | ⚠️ | Full `delegate_task` child threads via `t3-code` MCP. In-harness `/swarm` runs normally and maps `swarm_plan`, `swarm_status`, and live daemon `todos` pushes into isolated Tasks checklist cards (workaround — no native T3 `subagent` cards). |
-| **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | ⚠️ | Full `delegate_task` child threads via `t3-code` MCP. Native `/swarm` runs normally; `agy-shim` normalizes swarm tool card titles and reads `swarm/members.json` into an isolated `agy-swarm` checklist card (workaround — Swarm Overview Panel is built-in driver only). |
+| **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | ⚠️ | Full `delegate_task` child threads via `t3-code` MCP. Native `/swarm` runs normally; `agy-shim` normalizes swarm tool card titles and reads `swarm/members.json` into an isolated `agy-swarm` checklist card (workaround — Swarm Overview Panel is built-in driver only unless `--experiment` is active). |
+| **T3 + `t3code-jcode-acp` (`--experiment`)** | ✅ | ✅ | Patched `server.asar` enables `supportsSubagents`, `emitsSubagentLifecycle`, `extractSubagentUpdate` (`_meta["t3code.jcode/subagent"]`), `wakeOnDetachedRequest`, `enablePostSettleContinuation`, and `deferFinalizeForBackgroundWork` so J-Code & Antigravity swarm workers render native T3 subagent cards (with automatic `plan_update` fallback if unpatched). |
 
 - See [Subagent details](feature-compatibility.md#subagent).
 
@@ -106,6 +109,6 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | --- | :---: | --- |
 | **T3 Built-in Drivers** | ✅ | Built-in sidebar quota widget probes first-party drivers directly. |
 | **Standalone J-Code** | — | No T3 Code sidebar UI (use TUI usage commands). |
-| **T3 + `t3code-jcode-acp`** | ⚠️ | T3 Code's sidebar quota widget does not probe custom `acpRegistry` providers. Use zero-token `/usage` (`/usage all`) and `/ag --live` inside any thread instead. |
+| **T3 + `t3code-jcode-acp`** | ⚠️ | Without experiments, T3 Code's sidebar quota widget does not probe custom `acpRegistry` providers: use zero-token `/usage` (`/usage all`) and `/ag --live` inside any thread. With `experiments quota` + a patched `server.asar`, J-Code and cached Antigravity bars render directly in the sidebar `/usage` panel (proxy refreshes `~/.jcode/t3-quota.json`; never background-polls `agy`). |
 
 - See [Sidebar Quota Panel](feature-compatibility.md#ui).

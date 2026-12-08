@@ -15,12 +15,15 @@
 // Ref: refs/jcode/crates/jcode-base/src/mcp/client.rs (DEFAULT_MCP_REQUEST_TIMEOUT = 30s -> timeout_secs: 600)
 
 use crate::accounts::discovery::{get_t3_acp_auth_cache_path, get_t3_acp_model_options_cache_path};
-use crate::core::config::{AcpConfigPatch, read_acp_config, update_acp_config};
+use crate::core::config::{
+    AcpConfigPatch, read_acp_config, resolve_effective_experiments, update_acp_config,
+};
 use crate::core::model_names::{get_models_dev_cache_path, refresh_models_dev_cache};
 use crate::core::paths::{
     AppPaths, CommandSearchEnv, atomic_write_bytes, atomic_write_json_pretty,
     is_windows_batch_shim, resolve_t3_visible_command_on_path,
 };
+use crate::core::t3_patch::{T3PatchState, apply_t3_patch, revert_t3_patch};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -313,6 +316,8 @@ pub struct SetupOptions {
 ///
 /// Supported flags in `args`:
 /// - `--models-dev` / `--no-models-dev`: enable or disable `models.dev` name sync in `acp-config.json`.
+/// - `--experiment` / `--experiment=<spec>` / `--no-experiment`: enable or disable experimental T3
+///   `Arguments` wiring (`commandArgs`), `acp-config.json` flags, and best-effort `server.asar` patching.
 /// - `--use-binary-path` / `--use-runtime-path`: force explicit `current_exe` paths instead of bare `PATH` commands.
 /// - `--quiet` / `-q`: suppress stdout summary output.
 ///
@@ -332,6 +337,7 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
         .unwrap_or_else(|_| "t3code-jcode-acp".to_string());
 
     let mut models_dev_flag: Option<bool> = None;
+    let mut experiment_flag: Option<Option<String>> = None; // Some(Some(spec)) = enable, Some(None) = disable
     let mut use_binary_path = false;
     let mut quiet = options.quiet;
 
@@ -342,6 +348,20 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
             models_dev_flag = Some(false);
         } else if arg == "--models-dev" {
             models_dev_flag = Some(true);
+        } else if arg == "--experiment" || arg == "--experiments" {
+            experiment_flag = Some(Some("all".to_string()));
+        } else if let Some(val) = arg
+            .strip_prefix("--experiment=")
+            .or_else(|| arg.strip_prefix("--experiments="))
+        {
+            let spec = if val.trim().is_empty() {
+                "all".to_string()
+            } else {
+                val.trim().to_string()
+            };
+            experiment_flag = Some(Some(spec));
+        } else if arg == "--no-experiment" || arg == "--no-experiments" {
+            experiment_flag = Some(None);
         } else if arg == "--use-binary-path" || arg == "--use-runtime-path" {
             use_binary_path = true;
         } else if arg == "--quiet" || arg == "-q" {
@@ -351,16 +371,34 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
     }
 
     // Persist CLI config overrides first so effective settings drive cache priming below.
-    if models_dev_flag.is_some() {
+    if models_dev_flag.is_some() || experiment_flag.is_some() {
+        let updated_exp = match experiment_flag {
+            Some(Some(ref spec)) => {
+                let mut exp = read_acp_config(&paths.jcode_dir).experiments;
+                if let Err(err) = exp.apply_spec(spec) {
+                    eprintln!("Invalid --experiment spec '{spec}': {err}");
+                    return 1;
+                }
+                Some(exp)
+            }
+            Some(None) => {
+                let mut exp = read_acp_config(&paths.jcode_dir).experiments;
+                exp.disable_all();
+                Some(exp)
+            }
+            None => None,
+        };
         let _ = update_acp_config(
             AcpConfigPatch {
                 models_dev_sync: models_dev_flag,
+                experiments: updated_exp,
                 ..AcpConfigPatch::default()
             },
             &paths.jcode_dir,
         );
     }
     let acp_config = read_acp_config(&paths.jcode_dir);
+    let eff_experiments = resolve_effective_experiments(&acp_config, None);
 
     let search_env = CommandSearchEnv::from_process();
     let resolved_cmds = resolve_setup_commands(&ResolveSetupCommandsParams {
@@ -449,10 +487,36 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
             "commandPath".to_string(),
             Value::String(resolved_cmds.acp_command_path.clone()),
         );
-        cfg_obj.insert(
-            "commandArgs".to_string(),
-            json!(resolved_cmds.acp_command_args),
-        );
+        let existing_exp_args: Vec<String> = cfg_obj
+            .get("commandArgs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| {
+                        let t = s.trim();
+                        t == "--experiment"
+                            || t == "--experiments"
+                            || t.starts_with("--experiment=")
+                            || t.starts_with("--experiments=")
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut final_acp_args = resolved_cmds.acp_command_args.clone();
+        match &experiment_flag {
+            Some(Some(spec)) => {
+                if spec == "all" {
+                    final_acp_args.push("--experiment".to_string());
+                } else {
+                    final_acp_args.push(format!("--experiment={spec}"));
+                }
+            }
+            Some(None) => {}
+            None => final_acp_args.extend(existing_exp_args),
+        }
+        cfg_obj.insert("commandArgs".to_string(), json!(final_acp_args));
         jcode_entry.insert("config".to_string(), Value::Object(cfg_obj));
 
         providers.insert("jcode".to_string(), Value::Object(jcode_entry));
@@ -546,6 +610,32 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
         "disabled".to_string()
     };
 
+    // 6. Best-effort T3 server.asar patch / revert when experiments are explicitly toggled or auto_patch is on.
+    let exp_patch_status = if matches!(experiment_flag, Some(None)) {
+        match revert_t3_patch(eff_experiments.t3_resources_dir.as_deref(), false) {
+            Ok(r) if r.changed => Some("reverted server.asar patch (restart T3 Code)".to_string()),
+            _ => None,
+        }
+    } else if eff_experiments.auto_patch && eff_experiments.needs_asar_patch() {
+        match apply_t3_patch(
+            eff_experiments.t3_resources_dir.as_deref(),
+            &eff_experiments,
+            false,
+        ) {
+            Ok(r) if r.changed => Some(format!(
+                "patched server.asar [{}] — restart T3 Code once to activate",
+                eff_experiments.active_feature_tags().join(", ")
+            )),
+            Ok(r) => match r.state {
+                T3PatchState::Patched(caps) => Some(format!("active [{}]", caps.join(", "))),
+                _ => None,
+            },
+            Err(err) => Some(format!("patch deferred ({err})")),
+        }
+    } else {
+        None
+    };
+
     if !quiet {
         let acp_display = if resolved_cmds.acp_command_args.is_empty() {
             resolved_cmds.acp_command_path.clone()
@@ -576,6 +666,9 @@ pub async fn run_setup(args: &[String], options: SetupOptions) -> i32 {
         println!("  T3 settings:    {}", t3_settings_path.display());
         println!("  J-Code MCP:     {}", mcp_path.display());
         println!("  AGY Shim:       {shim_status}");
+        if let Some(ref exp_msg) = exp_patch_status {
+            println!("  Experiments:    {exp_msg}");
+        }
         if let Some(ref w) = resolved_cmds.warning {
             println!("  Note:           {w}");
         }

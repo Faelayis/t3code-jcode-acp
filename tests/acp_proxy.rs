@@ -1603,3 +1603,177 @@ fn acp_proxy_relays_reverse_elicitation_and_handles_cancel() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_auto_syncs_commands_and_new_skills_without_reload() {
+    let tmp = make_temp_dir("t3j-acp-auto-reload");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // Seed one initial workspace skill before session/load.
+    let skill_a_dir = ws.join(".claude").join("skills").join("alpha-skill");
+    fs::create_dir_all(&skill_a_dir).unwrap();
+    fs::write(
+        skill_a_dir.join("SKILL.md"),
+        "---\nname: alpha-skill\ndescription: Initial workspace skill\n---\nBody\n",
+    )
+    .unwrap();
+
+    let log_file = tmp.join("mock.log");
+    let mut child = Command::new(bin_exe())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let read_until_id = |r: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Value {
+        loop {
+            let mut line = String::new();
+            let n = r.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for id {target_id}");
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            if v.get("id") == Some(&json!(target_id)) {
+                return v;
+            }
+        }
+    };
+
+    // 1. Initialize.
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _init_resp = read_until_id(&mut reader, 1);
+
+    // 2. `session/load` (even though mock_cli emits no available_commands_update on load,
+    //    the proxy auto-emits normalized commands + `$alpha-skill` right after the reply).
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/load",
+            "params": {
+                "sessionId": "sess-loaded-1",
+                "cwd": ws.to_string_lossy(),
+                "mcpServers": []
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let load_resp = read_until_id(&mut reader, 2);
+    assert_eq!(load_resp["result"]["sessionId"], "sess-loaded-1");
+
+    let mut first_cmds_line = String::new();
+    reader.read_line(&mut first_cmds_line).unwrap();
+    let first_cmds: Value = serde_json::from_str(first_cmds_line.trim()).unwrap();
+    assert_eq!(
+        first_cmds["params"]["update"]["sessionUpdate"],
+        "available_commands_update"
+    );
+    let first_names: Vec<&str> = first_cmds["params"]["update"]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert!(first_names.contains(&"$alpha-skill"));
+    assert!(first_names.contains(&"experiments"));
+
+    // 3. Add a brand-new skill on disk while the session is already open (no `/reload` run!).
+    let skill_b_dir = ws.join(".agents").join("skills").join("fresh-skill");
+    fs::create_dir_all(&skill_b_dir).unwrap();
+    fs::write(
+        skill_b_dir.join("SKILL.md"),
+        "---\nname: fresh-skill\ndescription: Added mid-session\n---\nBody\n",
+    )
+    .unwrap();
+
+    // 4. Send `session/prompt` using `$fresh-skill`: proxy auto-emits refreshed commands AND
+    //    expands `$fresh-skill` without requiring `/reload`.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-loaded-1",
+                "prompt": [{ "type": "text", "text": "Please run $fresh-skill now" }]
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut saw_refreshed_fresh_skill = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for prompt reply");
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("params")
+            .and_then(|p| p.get("update"))
+            .and_then(|u| u.get("sessionUpdate"))
+            .and_then(|s| s.as_str())
+            == Some("available_commands_update")
+        {
+            let names: Vec<&str> = v["params"]["update"]["availableCommands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["name"].as_str())
+                .collect();
+            if names.contains(&"$fresh-skill") {
+                saw_refreshed_fresh_skill = true;
+            }
+        }
+        if v.get("id") == Some(&json!(3)) {
+            break;
+        }
+    }
+    assert!(
+        saw_refreshed_fresh_skill,
+        "proxy must auto-emit available_commands_update with $fresh-skill without /reload"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    let log_str = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log_str.contains("Load and use skill") && log_str.contains("fresh-skill"),
+        "prompt must expand newly added $fresh-skill without /reload: {log_str}"
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}
