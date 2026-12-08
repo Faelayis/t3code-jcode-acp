@@ -84,7 +84,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 ### Tasks, Inline Tokens & Compaction — ✅ Full
 
-- **Tasks panel (`plan_update`)**: [`src/acp/plan.rs`](../src/acp/plan.rs) maps J-Code `todo` tool updates to deduplicated T3 `plan_update` / `plan_removed` notifications with normalized `priority` (`high`, `medium`, `low`).
+- **Tasks & Swarm checklists (`plan_update`)**: [`src/acp/plan.rs`](../src/acp/plan.rs) maps J-Code `todo` tool calls and live daemon `todos` push snapshots (`ServerEvent::Todos`), J-Code `swarm_plan` / `swarm_status`, and Antigravity on-disk `swarm/members.json` rosters into isolated T3 `plan_update` / `plan_removed` slots (`todo`, `swarm:<id>`, `jcode-swarm-members`, `agy-swarm`) with normalized `priority` (`high`, `medium`, `low`) so swarm cards never clobber the session's `todo` checklist.
 - **Inline tool token badges**: [`src/acp/tokens.rs`](../src/acp/tokens.rs) attaches estimated `~N tok` badges to completed tool calls and reconciles exact `+N tok` (single tool) or character-weighted `≈+N tok` (concurrent batch) deltas from `usage_update`.
 - **Turn usage footer**: Controlled via `/tokens on|off|status` (persisted in `~/.jcode/tokens-config.json`, enabled by default).
 - **Compaction UI sync**: Emits synthetic `compaction_update` notifications when `usage_update.used` drops by `>= 35%` from `>= 30k` tokens so T3 Code's timeline reflects context compaction.
@@ -144,9 +144,10 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 - Full passthrough of T3 Code's multi-thread and cross-provider orchestration tools via `t3-code` MCP: `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_cancel`, `create_threads`, `t3_thread_send`/`wait`/`read`/`interrupt`, and `t3_workflow_stop`.
 - Works across linked remote environments (`t3_environment_links`) and worktree strategies managed by T3 Code.
 
-### J-Code Native Swarm — ✅ Full
+### J-Code & Antigravity Native Swarm — ⚠️ Workaround
 
-- Supports J-Code's in-harness `/swarm` and native subagent execution inside the same thread's J-Code daemon, independent of T3 Code's thread orchestrator.
+- **Execution**: Supports J-Code's in-harness `/swarm` (inside the thread's J-Code daemon) and Antigravity native `/swarm` (`agy acp`), independent of T3 Code's thread orchestrator.
+- **UI workaround**: T3 Code's native `subagent` worker cards and Swarm Overview Panel are restricted to first-party built-in drivers (`antigravity`), not custom `acpRegistry` providers. Instead, `t3code-jcode-acp` maps J-Code `swarm_plan`/`swarm_status` (plus live daemon `todos` push sync) and Antigravity's on-disk `swarm/members.json` roster into isolated T3 Tasks checklist cards (`plan_update`) and normalizes Antigravity swarm tool card titles (`Set swarm title`, `Add swarm worker @name`, `Read swarm board`, `Post to swarm board`, `Stop swarm worker @name`, etc.). For full native child-thread UI in T3 Code, use `delegate_task` above.
 
 ---
 
