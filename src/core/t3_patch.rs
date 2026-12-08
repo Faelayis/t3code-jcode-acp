@@ -548,21 +548,14 @@ fn quota_helper_js(ctx: &QuotaPatchContext) -> String {
         .map(|id| serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()))
         .collect::<Vec<_>>()
         .join(",");
-    let any_acp = if ctx.instance_ids.is_empty() && ctx.global_enabled {
-        "!0"
-    } else {
-        "!1"
-    };
     let template = r#"const __t3jcodeQuotaCache=%CACHE%;
 const __t3jcodeQuotaIds=new Set([%IDS%]);
-const __t3jcodeQuotaAnyAcp=%ANY%;
 let __t3jcodeQuotaMemo={stamp:``,value:void 0};
 const __t3jcodeQuota=()=>{try{const __fsMod=process.getBuiltinModule?.(`node:fs`);if(!__fsMod)return void 0;const __st=__fsMod.statSync(__t3jcodeQuotaCache);const __stamp=String(__st.mtimeMs)+`:`+String(__st.size);if(__t3jcodeQuotaMemo.stamp===__stamp)return __t3jcodeQuotaMemo.value;const __parsed=JSON.parse(__fsMod.readFileSync(__t3jcodeQuotaCache,`utf8`));const __value=__parsed&&Array.isArray(__parsed.windows)&&__parsed.windows.length>0?__parsed:void 0;__t3jcodeQuotaMemo={stamp:__stamp,value:__value};return __value;}catch{return void 0}};
-const __t3jcodeQuotaFor=(__snapshot)=>{try{const __match=__t3jcodeQuotaAnyAcp?__snapshot?.driver===`acpRegistry`:__t3jcodeQuotaIds.has(__snapshot?.instanceId);return __match?__t3jcodeQuota():void 0;}catch{return void 0}};"#;
+const __t3jcodeQuotaFor=(__snapshot)=>{try{return __t3jcodeQuotaIds.has(__snapshot?.instanceId)?__t3jcodeQuota():void 0;}catch{return void 0}};"#;
     template
         .replace("%CACHE%", &cache_literal)
         .replace("%IDS%", &ids)
-        .replace("%ANY%", any_acp)
 }
 
 /// Attaches quota `usageLimits` at both T3 snapshot entry points (managed provider + initial).

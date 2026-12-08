@@ -346,6 +346,7 @@ fn t3code_probe_catalog_and_command_contract() {
         &mut known,
         project.to_string_lossy().as_ref(),
         &paths,
+        false,
     );
 
     let names: Vec<String> = normalized

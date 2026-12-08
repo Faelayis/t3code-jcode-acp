@@ -57,7 +57,7 @@ use crate::acp::labels::{
 use crate::acp::plan::{PlanTracker, annotate_subagent_tool_call};
 use crate::acp::skills::{
     PROJECT_SKILL_SUBDIRS, ag_command, build_normalized_available_commands,
-    discover_skills_in_roots, extra_slash_commands, get_project_skill_roots,
+    discover_skills_in_roots, experiments_command, extra_slash_commands, get_project_skill_roots,
     get_skill_search_roots, rewrite_prompt_dollar_skills, usage_command,
 };
 use crate::acp::tokens::{TokenTracker, read_tokens_config, write_tokens_config};
@@ -2726,6 +2726,7 @@ impl ProxyState {
             &mut self.known_commands,
             session_cwd,
             &self.paths,
+            self.experiments.any_enabled(),
         );
         let sig = serde_json::to_string(&available).unwrap_or_default();
         self.last_emitted_commands_sig_by_session
@@ -2755,6 +2756,7 @@ impl ProxyState {
             &mut self.known_commands,
             session_cwd,
             &self.paths,
+            self.experiments.any_enabled(),
         );
         let sig = serde_json::to_string(&available).unwrap_or_default();
         if self.last_emitted_commands_sig_by_session.get(session_id) == Some(&sig) {
@@ -2955,6 +2957,7 @@ impl ProxyState {
                         &mut self.known_commands,
                         &session_cwd,
                         &self.paths,
+                        self.experiments.any_enabled(),
                     );
                     if !sid_str.is_empty() && !session_cwd.is_empty() {
                         let sig = serde_json::to_string(&available).unwrap_or_default();
@@ -3765,7 +3768,7 @@ impl ProxyState {
             } else {
                 &session_cwd
             };
-            output = [
+            let mut status_lines = vec![
                 format!(
                     "Model:          {} ({})",
                     active_model,
@@ -3799,31 +3802,29 @@ impl ProxyState {
                     "Token Footer:   {}",
                     if tokens_cfg.footer { "ON" } else { "OFF" }
                 ),
-                format!(
-                    "Experiments:    {}",
-                    if self.experiments.any_enabled() {
-                        let tags = self.experiments.active_feature_tags();
-                        let live = if self.live_patched_caps.is_empty() {
-                            "proxy-only / awaiting T3 restart"
-                        } else {
-                            "live-patched"
-                        };
-                        format!("{} ({live})", tags.join(", "))
-                    } else {
-                        "OFF".to_string()
-                    }
-                ),
-                format!("Workspace:      {ws}"),
-                format!(
-                    "Skills:         {} project · {} total discovered",
-                    project_skills.len(),
-                    total_skills.len()
-                ),
-            ]
-            .join("\n");
+            ];
+            if self.experiments.any_enabled() {
+                let tags = self.experiments.active_feature_tags();
+                let live = if self.live_patched_caps.is_empty() {
+                    "proxy-only / awaiting T3 restart"
+                } else {
+                    "live-patched"
+                };
+                status_lines.push(format!("Experiments:    {} ({live})", tags.join(", ")));
+            }
+            status_lines.push(format!("Workspace:      {ws}"));
+            status_lines.push(format!(
+                "Skills:         {} project · {} total discovered",
+                project_skills.len(),
+                total_skills.len()
+            ));
+            output = status_lines.join("\n");
         } else if is_help {
             let mut all_slash = vec![ag_command(), usage_command()];
             all_slash.extend(extra_slash_commands());
+            if self.experiments.any_enabled() {
+                all_slash.push(experiments_command());
+            }
             let mut lines = vec!["J-Code Slash Commands (/):".to_string()];
             for c in all_slash {
                 lines.push(format!("  /{:<10} {}", c.name, c.description));

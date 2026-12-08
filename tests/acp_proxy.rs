@@ -1706,7 +1706,7 @@ fn acp_proxy_auto_syncs_commands_and_new_skills_without_reload() {
         .filter_map(|c| c["name"].as_str())
         .collect();
     assert!(first_names.contains(&"$alpha-skill"));
-    assert!(first_names.contains(&"experiments"));
+    assert!(!first_names.contains(&"experiments"));
 
     // 3. Add a brand-new skill on disk while the session is already open (no `/reload` run!).
     let skill_b_dir = ws.join(".agents").join("skills").join("fresh-skill");

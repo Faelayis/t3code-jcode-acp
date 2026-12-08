@@ -121,6 +121,17 @@ pub fn usage_command() -> AvailableCommand {
     }
 }
 
+/// Returns the `/experiments` slash command descriptor (advertised only when experiments are active).
+pub fn experiments_command() -> AvailableCommand {
+    AvailableCommand {
+        name: "experiments".to_string(),
+        description: "Inspect or toggle experimental T3 integrations (0 tokens)".to_string(),
+        input: Some(CommandInputHint {
+            hint: "[status | enable <flag> | disable <flag>]".to_string(),
+        }),
+    }
+}
+
 /// Builds the remaining local and J-Code-assisted slash command descriptors advertised to T3 Code.
 ///
 /// Commands labeled `(0 tokens)` are answered locally by the proxy without starting a model turn,
@@ -156,11 +167,6 @@ pub fn extra_slash_commands() -> Vec<AvailableCommand> {
             "provider",
             "Inspect or configure J-Code providers (0 tokens)",
             Some("[list | enable <id> | disable <id> | only <ids> | reset]"),
-        ),
-        (
-            "experiments",
-            "Inspect or toggle experimental T3 integrations (0 tokens)",
-            Some("[status | enable <flag> | disable <flag>]"),
         ),
         (
             "swarm",
@@ -541,6 +547,7 @@ pub fn build_normalized_available_commands(
     known_commands: &mut HashSet<String>,
     session_cwd: &str,
     paths: &AppPaths,
+    include_experiments: bool,
 ) -> Vec<Value> {
     let existing = raw_commands.unwrap_or(&[]);
     let mut normalized: Vec<Value> = Vec::with_capacity(existing.len());
@@ -649,6 +656,9 @@ pub fn build_normalized_available_commands(
     let mut injected = Vec::new();
     let mut all_local = vec![ag_command(), usage_command()];
     all_local.extend(extra_slash_commands());
+    if include_experiments {
+        all_local.push(experiments_command());
+    }
     for cmd in all_local {
         if !existing_names.contains(&cmd.name.to_ascii_lowercase())
             && let Ok(val) = serde_json::to_value(cmd)

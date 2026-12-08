@@ -278,8 +278,13 @@ fn skills_discovery_and_dollar_rewrites() {
 
     let mut known = HashSet::new();
     let raw = vec![json!({ "name": "brainstorming", "description": "Explore" })];
-    let cmds =
-        build_normalized_available_commands(Some(&raw), &mut known, &ws.to_string_lossy(), &paths);
+    let cmds = build_normalized_available_commands(
+        Some(&raw),
+        &mut known,
+        &ws.to_string_lossy(),
+        &paths,
+        false,
+    );
     assert!(cmds.iter().any(|c| c["name"] == "$brainstorming"));
     assert!(cmds.iter().any(|c| c["name"] == "ag"));
 
@@ -820,6 +825,7 @@ fn plan_skills_and_labels_protocol_edges() {
         &mut known,
         &ws.to_string_lossy(),
         &paths,
+        false,
     );
     for cmd in &cmds {
         assert!(
@@ -1591,6 +1597,27 @@ fn experiments_config_and_arg_parsing() {
     eff.apply_spec("all,no-mcp").unwrap();
     assert!(eff.subagents && eff.sub_providers && eff.acp_limits && eff.auto_patch);
     assert!(!eff.mcp_exposure);
+
+    // `/experiments` slash command must only be advertised when experiments are enabled.
+    let tmp = make_temp_dir("exp-cmd-gate");
+    let mut paths = AppPaths::from_env();
+    paths.home_dir = tmp.join("home");
+    paths.appdata = tmp.join("appdata");
+    paths.jcode_dir = tmp.join("jcode");
+    let mut known = HashSet::new();
+    let off_cmds = build_normalized_available_commands(None, &mut known, "", &paths, false);
+    assert!(
+        !off_cmds
+            .iter()
+            .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("experiments"))
+    );
+    let on_cmds = build_normalized_available_commands(None, &mut known, "", &paths, true);
+    assert!(
+        on_cmds
+            .iter()
+            .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("experiments"))
+    );
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

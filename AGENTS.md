@@ -5,7 +5,7 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 ## Overview
 
 - **Crate / Binary**: `t3code-jcode-acp` (MIT, Rust 2024 edition, `rust-version = "1.85"`)
-- **Single multi-call binary**: `src/main.rs` dispatches by `argv[0]` stem (`agy-shim`, `t3code-jcode-mcp-bridge`, `t3code-jcode-switch-ag`) or subcommand (`install`/`setup`, `uninstall`/`remove`, `config`, `doctor`, `clear`, `update`, `mcp-bridge`, `switch-ag`, `agy-shim`; default = ACP stdio proxy).
+- **Single multi-call binary**: `src/main.rs` dispatches by `argv[0]` stem (`agy-shim`, `t3code-jcode-mcp-bridge`, `t3code-jcode-switch-ag`) or subcommand (`install`/`setup`, `uninstall`/`remove`, `config`, `experiments`, `quota-snapshot`, `doctor`, `clear`, `update`, `mcp-bridge`, `switch-ag`, `agy-shim`; default = ACP stdio proxy).
 - **Release packaging**: `cargo-dist` configured in `dist-workspace.toml` -> `.github/workflows/release.yml`.
 - **Documentation**: [docs/README.md](docs/README.md) (architecture, commands/config, accounts/compatibility, development/releases).
 
@@ -13,17 +13,18 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 
 | Module | Responsibility |
 | --- | --- |
-| `src/core/` | Host paths & PATH probing (`paths.rs`), config & fingerprint (`config.rs`), provider registry (`providers.rs`), 3-layer `models.dev` model naming (`model_names.rs`) |
+| `src/core/` | Host paths & PATH probing (`paths.rs`), config & fingerprint (`config.rs`), provider registry (`providers.rs`), 3-layer `models.dev` model naming (`model_names.rs`), pure-Rust ASAR engine (`asar.rs`), opt-in `server.asar` patcher (`t3_patch.rs`), quota cache (`quota.rs`) |
 | `src/accounts/` | T3 & native Antigravity profile discovery (`discovery.rs`), manual-only account switcher & parallel `agy usage --json` probe (`switch_ag.rs`) |
-| `src/bridge/` | T3/extra MCP state parsing (`mcp_state.rs`), async Streamable HTTP/SSE + stdio MCP multiplexer (`mcp_bridge.rs`), multi-call `agy-shim` (`agy_shim.rs`) |
+| `src/bridge/` | T3/extra MCP state parsing (`mcp_state.rs`), async Streamable HTTP/SSE + stdio MCP multiplexer (`mcp_bridge.rs`), elicitation forwarding (`elicitation.rs`), multi-call `agy-shim` (`agy_shim.rs`) |
 | `src/acp/` | Unified catalog & effort variant grouping (`catalog.rs`), sorting/error classifiers (`labels.rs`), `$skill` discovery & rewrite (`skills.rs`), `plan_update` (`plan.rs`), inline/turn tokens + compaction (`tokens.rs`), isolated ACP proxy (`proxy.rs`) |
-| `src/commands/` | `install`/`setup`, `uninstall`, `config`, `doctor`, and GitHub Releases self-updater (`update.rs`) |
+| `src/commands/` | `install`/`setup`, `uninstall`, `config`, `experiments`, `doctor`, and GitHub Releases self-updater (`update.rs`) |
 
 ## Tooling & Code Standards
 
 1. **Zero native C/CMake/OpenSSL/SQLite build dependencies**: Keep TLS on `reqwest 0.12` (`rustls-tls` using `ring`), compression pure-Rust (`flate2`, `tar`, `zip` with `deflate` only), and zero SQLite crates so Windows MSVC and Linux ARM64 compile without external C build toolchains.
 2. **Clippy & Formatting**: Maintain zero warnings under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. Never use `unwrap()` on untrusted external input/JSON/IO paths in library or runtime code.
 3. **Critical Invariants**:
+   - **Preserve default (non-experiment) behavior**: Keep `experiments` (`--experiment`, `acp-config.json`, `server.asar` patching) strictly opt-in and off by default. Every fix or feature outside experiment-only capabilities must work cleanly in standard unpatched T3 Code without `--experiment`. Gate experiment-only behavior on both opt-in config/flag and `T3CODE_JCODE_PATCHED_CAPS`, fall back gracefully to default behavior when inactive or unpatched, never surface/advertise features or UI elements that cannot work until `experiments` is enabled, and never modify `server.asar` unless explicitly opted in.
    - **Windows `.cmd`/`.bat` rejection**: `resolve_setup_commands` must reject Windows `.cmd`/`.bat` shims (`is_windows_batch_shim`), enforce Windows `PATHEXT` resolution (never matching extensionless POSIX shims on Windows), and use `resolve_t3_visible_command_on_path` (excluding Cargo-only dirs off `PATH`).
    - **Manual-only Antigravity switching (ToS-safe)**: Never re-introduce automatic quota polling, pre-flight account switching, or 429 switch-and-retry loops. `switch-ag best` must return exit code `1`.
    - **Keep `agy-shim` active in `jcode` account mode**: Skip `--gemini-dir`/`--app-data-dir`, but ALWAYS continue injecting `t3-code` and extra MCP servers in `session/new` / `session/load` / `session/resume` / `session/fork`; in T3 profile mode set `GEMINI_HOME`, scrub `REMOVED_ANTIGRAVITY_ENV_KEYS`, and pass `--login` without `--dangerously-skip-permissions`.
