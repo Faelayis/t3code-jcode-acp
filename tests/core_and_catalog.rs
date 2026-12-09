@@ -2507,3 +2507,230 @@ fn t3_patch_upgrades_existing_patch_for_port_discovery() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn quota_filters_by_selected_antigravity_and_oauth_accounts() {
+    use std::collections::{HashMap, HashSet};
+    use t3code_jcode_acp::accounts::discovery::{ActiveAccountState, write_account_state_file};
+    use t3code_jcode_acp::core::paths::sha256_hex;
+    use t3code_jcode_acp::core::quota::{
+        collect_cached_antigravity_windows_for_account, heading_matches_selected_oauth_account,
+        parse_jcode_usage_to_windows_for_accounts,
+    };
+
+    assert!(heading_matches_selected_oauth_account(
+        "Anthropic (Claude)",
+        "work"
+    ));
+    assert!(heading_matches_selected_oauth_account(
+        "Anthropic - work (w***@x.com) ✦",
+        "work"
+    ));
+    assert!(!heading_matches_selected_oauth_account(
+        "Anthropic - personal (p***@x.com)",
+        "work"
+    ));
+
+    let now = chrono::Utc::now();
+    let raw = concat!(
+        "Anthropic - personal (p***@x.com) ✦\n",
+        "-----------------------------------\n",
+        "5-hour window: ██░░░░░░░░  20%  (resets in 2h)\n",
+        "\n",
+        "Anthropic - work (w***@x.com)\n",
+        "-----------------------------\n",
+        "5-hour window: ███████░░░  70%  (resets in 1h)\n",
+    );
+    let mut oauth_filter = HashMap::new();
+    oauth_filter.insert("claude".to_string(), "work".to_string());
+    let filtered = parse_jcode_usage_to_windows_for_accounts(raw, now, &oauth_filter);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].used_percent, 70.0);
+
+    let tmp = make_temp_dir("quota-per-account");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let caches_dir = t3_dir.join("caches");
+    fs::create_dir_all(&caches_dir).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    let h1 = sha256_hex(b"antigravity");
+    let h2 = sha256_hex(b"antigravity_2");
+    fs::write(
+        caches_dir.join("antigravity.json"),
+        serde_json::to_string(&json!({
+            "driver": "antigravity",
+            "instanceId": "antigravity",
+            "displayName": "Gemini Pro (A)",
+            "usageLimits": {
+                "checkedAt": "2026-12-09T10:00:00Z",
+                "windows": [{ "id": "gemini-5h", "kind": "session", "label": "Gemini · 5-hour", "usedPercent": 25.0 }]
+            },
+            "models": [
+                { "slug": "gemini-4-neon" },
+                { "slug": "gemini-4-hydrogen" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        caches_dir.join("antigravity_2.json"),
+        serde_json::to_string(&json!({
+            "driver": "antigravity",
+            "instanceId": "antigravity_2",
+            "displayName": "Gemini Plus (B)",
+            "usageLimits": {
+                "checkedAt": "2026-12-09T10:00:00Z",
+                "windows": [{ "id": "gemini-5h", "kind": "session", "label": "Gemini · 5-hour", "usedPercent": 80.0 }]
+            },
+            "models": [
+                { "slug": "gemini-4-hydrogen" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut paths = AppPaths::from_env();
+    paths.t3_dir = t3_dir;
+    paths.jcode_dir = jcode_dir.clone();
+
+    // Global state points to account 1, while per-instance state points to account 2.
+    write_account_state_file(
+        &jcode_dir.join("ag-active.json"),
+        &ActiveAccountState {
+            mode: "t3".to_string(),
+            hash: h1.clone(),
+            alias: "a".to_string(),
+            email: "a@example.com".to_string(),
+            updated_at: Some(1),
+        },
+    )
+    .unwrap();
+    let inst_state = jcode_dir.join("ag-active-inst.json");
+    write_account_state_file(
+        &inst_state,
+        &ActiveAccountState {
+            mode: "t3".to_string(),
+            hash: h2.clone(),
+            alias: "b".to_string(),
+            email: "b@example.com".to_string(),
+            updated_at: Some(2),
+        },
+    )
+    .unwrap();
+
+    let mut seen = HashSet::new();
+    let w_global = collect_cached_antigravity_windows_for_account(&paths, None, &mut seen);
+    assert_eq!(w_global.len(), 1);
+    assert_eq!(w_global[0].used_percent, 25.0);
+
+    seen.clear();
+    let w_inst =
+        collect_cached_antigravity_windows_for_account(&paths, Some(&inst_state), &mut seen);
+    assert_eq!(w_inst.len(), 1);
+    assert_eq!(w_inst[0].used_percent, 80.0);
+
+    // Per-account model lists read from caches/*.json; native jcode mode stays unfiltered (`None`).
+    let m1 = t3code_jcode_acp::accounts::discovery::resolve_antigravity_account_models(
+        &paths,
+        &ActiveAccountState {
+            mode: "t3".to_string(),
+            hash: h1,
+            alias: "a".to_string(),
+            email: String::new(),
+            updated_at: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(m1, vec!["gemini-4-neon", "gemini-4-hydrogen"]);
+
+    let m2 = t3code_jcode_acp::accounts::discovery::resolve_antigravity_account_models(
+        &paths,
+        &ActiveAccountState {
+            mode: "t3".to_string(),
+            hash: h2,
+            alias: "b".to_string(),
+            email: String::new(),
+            updated_at: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(m2, vec!["gemini-4-hydrogen"]);
+
+    assert!(
+        t3code_jcode_acp::accounts::discovery::resolve_antigravity_account_models(
+            &paths,
+            &ActiveAccountState {
+                mode: "jcode".to_string(),
+                hash: String::new(),
+                alias: "jcode".to_string(),
+                email: String::new(),
+                updated_at: None,
+            },
+        )
+        .is_none()
+    );
+
+    // Synchronous in-place Antigravity quota swap preserves non-AG bars and attaches `modelIds`.
+    use t3code_jcode_acp::core::quota::{
+        QuotaAccountFilter, T3UsageLimitsSnapshot, T3UsageWindow, quota_cache_path,
+        sync_antigravity_quota_cache_in_place, write_quota_cache,
+    };
+    write_quota_cache(
+        &paths.jcode_dir,
+        &T3UsageLimitsSnapshot {
+            checked_at: now.to_rfc3339(),
+            windows: vec![
+                T3UsageWindow {
+                    id: "jcode-claude-5-hour".to_string(),
+                    kind: "session".to_string(),
+                    label: "Claude · 5-hour".to_string(),
+                    model_ids: None,
+                    provider_ids: Some(vec!["anthropic".to_string()]),
+                    used_percent: 15.0,
+                    resets_at: None,
+                    window_duration_mins: Some(300),
+                },
+                T3UsageWindow {
+                    id: "ag-gemini-5h".to_string(),
+                    kind: "session".to_string(),
+                    label: "Antigravity · Gemini · 5-hour".to_string(),
+                    model_ids: None,
+                    provider_ids: Some(vec!["antigravity".to_string()]),
+                    used_percent: 25.0,
+                    resets_at: None,
+                    window_duration_mins: Some(300),
+                },
+            ],
+            unavailable: None,
+        },
+    )
+    .unwrap();
+
+    let mut model_ids_by_provider = HashMap::new();
+    model_ids_by_provider.insert("claude".to_string(), vec!["claude-opus-4.6".to_string()]);
+    model_ids_by_provider.insert(
+        "antigravity".to_string(),
+        vec!["gemini-4-hydrogen".to_string()],
+    );
+    let filter = QuotaAccountFilter {
+        ag_state_path: Some(inst_state),
+        oauth_account_by_provider: HashMap::new(),
+        model_ids_by_provider,
+    };
+    sync_antigravity_quota_cache_in_place(&paths, &filter);
+    let synced: Value =
+        serde_json::from_str(&fs::read_to_string(quota_cache_path(&paths.jcode_dir)).unwrap())
+            .unwrap();
+    let wins = synced["windows"].as_array().unwrap();
+    assert_eq!(wins.len(), 2);
+    assert_eq!(wins[0]["id"], "jcode-claude-5-hour");
+    assert_eq!(wins[0]["modelIds"], json!(["claude-opus-4.6"]));
+    assert_eq!(wins[1]["id"], "ag-gemini-5h");
+    assert_eq!(wins[1]["usedPercent"], 80.0);
+    assert_eq!(wins[1]["modelIds"], json!(["gemini-4-hydrogen"]));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

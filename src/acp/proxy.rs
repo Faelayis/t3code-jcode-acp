@@ -39,8 +39,8 @@ use crate::accounts::discovery::{
     find_account_choice_value, is_jcode_oauth_pool_failover_enabled,
     list_selectable_antigravity_accounts, prune_mismatched_antigravity_session_mappings,
     read_account_state_file, resolve_active_antigravity_account,
-    resolve_stored_session_antigravity_account, write_account_state_file,
-    write_session_antigravity_account,
+    resolve_antigravity_account_models, resolve_stored_session_antigravity_account,
+    write_account_state_file, write_session_antigravity_account,
 };
 use crate::accounts::switch_ag::execute_switch_ag;
 use crate::acp::catalog::{
@@ -48,7 +48,7 @@ use crate::acp::catalog::{
     format_exposed_model_name, load_catalog, model_subprovider_label,
 };
 use crate::acp::labels::{
-    EFFORT_SORT_ORDER, PREFERRED_EFFORT_ORDER, extract_bare_model_slug,
+    EFFORT_SORT_ORDER, EFFORT_SUFFIX_RE, PREFERRED_EFFORT_ORDER, extract_bare_model_slug,
     extract_effort_from_raw_model, format_effort_label, is_antigravity_broken_pipe_error,
     is_antigravity_session_not_found_error, is_likely_auth_error_message,
     is_provider_auth_or_unavailable_error, is_quota_or_rate_limit_error, is_reasoning_option_id,
@@ -66,6 +66,7 @@ use crate::acp::types::{
     InFlightPrompt, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR,
     PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_MODELS,
     T3_ACP_MAX_OPTION_CHOICES, T3_EXP_MAX_MODELS, T3_EXP_MAX_OPTION_CHOICES, T3ReasoningSpec,
+    UnifiedModelEntry,
 };
 use crate::bridge::agy_shim::AGY_EVENT_TAP_ENV;
 use crate::bridge::elicitation::{
@@ -266,6 +267,29 @@ fn random_hex_8() -> String {
         .unwrap_or(0);
     let mix = (nanos as u64) ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     format!("{:08x}", (mix ^ (mix >> 32)) as u32)
+}
+
+/// Returns `true` when an Antigravity `ProviderRoute` matches any cached model key in `allowed`.
+fn antigravity_route_allowed(
+    entry_id: &str,
+    route: &ProviderRoute,
+    allowed: &HashSet<String>,
+) -> bool {
+    let matches = |s: &str| {
+        allowed.contains(&s.to_ascii_lowercase()) || allowed.contains(&normalize_merge_key(s))
+    };
+    if matches(entry_id) || matches(&route.default_raw) {
+        return true;
+    }
+    route.raw_slugs.iter().any(|raw| {
+        if matches(raw) {
+            return true;
+        }
+        if let Some(caps) = EFFORT_SUFFIX_RE.captures(raw) {
+            return matches(&caps[1]);
+        }
+        false
+    })
 }
 
 /// Returns `true` if `obj` represents the ACP model selector (`category == "model"` or `id == "model"`).
@@ -708,6 +732,9 @@ struct ProxyState {
     held_quota_prompt: Option<HeldQuotaPrompt>,
     /// Last time `<jcode_dir>/t3-quota.json` was refreshed for T3's sidebar `/usage` panel.
     last_quota_refresh: Option<std::time::Instant>,
+    /// Internal `session/set_config_option` (`model`) queued for `jcode acp` when switching
+    /// Antigravity accounts falls back to a model available on the newly selected account.
+    pending_jcode_model_sync: Option<Value>,
     /// Detected T3 Code & J-Code versions and version-gated compatibility profile.
     compat: CompatProfile,
     /// Unbounded channel sender feeding serialized JSON-RPC lines to the stdout writer task.
@@ -754,6 +781,39 @@ impl ProxyState {
         self.experiments.any_enabled() && !self.live_patched_caps.is_empty()
     }
 
+    /// Builds a `QuotaAccountFilter` scoped to this session's active Antigravity/OAuth accounts
+    /// and current visible models per provider.
+    fn build_quota_account_filter(&self) -> crate::core::quota::QuotaAccountFilter {
+        let mut model_ids_by_provider: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in self.visible_exposed_entries() {
+            for route in entry.providers {
+                let list = model_ids_by_provider.entry(route.provider_id).or_default();
+                if !list.contains(&entry.id) {
+                    list.push(entry.id.clone());
+                }
+            }
+        }
+        crate::core::quota::QuotaAccountFilter {
+            ag_state_path: if self.isolated_socket_enabled {
+                Some(self.ag_instance_state_path.clone())
+            } else {
+                None
+            },
+            oauth_account_by_provider: self.selected_oauth_account_by_provider.clone(),
+            model_ids_by_provider,
+        }
+    }
+
+    /// Synchronously updates Antigravity windows in `<jcode_dir>/t3-quota.json` when the `quota`
+    /// experiment is enabled, avoiding any race with T3's `publishLiveConfiguration` snapshot.
+    fn sync_antigravity_quota_cache_now(&self) {
+        if !self.experiments.quota {
+            return;
+        }
+        let filter = self.build_quota_account_filter();
+        crate::core::quota::sync_antigravity_quota_cache_in_place(&self.paths, &filter);
+    }
+
     /// Refreshes `<jcode_dir>/t3-quota.json` for T3's sidebar `/usage` when the `quota` experiment is on.
     ///
     /// Debounced to at most once per [`QUOTA_REFRESH_MIN_INTERVAL_SECS`] unless `force` is set, and
@@ -772,8 +832,9 @@ impl ProxyState {
         }
         self.last_quota_refresh = Some(now);
         let paths = self.paths.clone();
+        let filter = self.build_quota_account_filter();
         tokio::spawn(async move {
-            let _ = crate::core::quota::refresh_quota_cache(&paths).await;
+            let _ = crate::core::quota::refresh_quota_cache_for_account(&paths, &filter).await;
         });
     }
 
@@ -1437,9 +1498,12 @@ impl ProxyState {
             }
             self.session_ag_account = self.read_active_ag_account();
             self.persist_session_antigravity_account(&held.entry.session_id);
+            self.sync_antigravity_quota_cache_now();
+            self.schedule_quota_refresh(true);
             let _ =
                 delete_antigravity_session_mappings(&self.paths.jcode_dir, &held.entry.session_id);
             self.kill_daemon_agy_children();
+            self.emit_config_options_update(&held.entry.session_id);
             self.emit_chat_chunk(
                 &held.entry.session_id,
                 &format!("> 🔄 Switched Antigravity account to `{selector}` · retrying turn\n\n"),
@@ -1778,11 +1842,105 @@ impl ProxyState {
         self.sync_t3_mcp_bridge_state();
     }
 
+    /// Returns lowercased + normalized model keys allowed for the active Antigravity account,
+    /// or `None` when unfiltered (native J-Code mode or missing T3 cache).
+    fn active_antigravity_allowed_models(&self) -> Option<HashSet<String>> {
+        let active = if self.session_ag_account.has_identity() {
+            self.session_ag_account.clone()
+        } else {
+            self.read_active_ag_account()
+        };
+        let slugs = resolve_antigravity_account_models(&self.paths, &active)?;
+        let mut allowed = HashSet::with_capacity(slugs.len() * 2);
+        for slug in slugs {
+            allowed.insert(slug.to_ascii_lowercase());
+            allowed.insert(normalize_merge_key(&slug));
+        }
+        Some(allowed)
+    }
+
+    /// Returns `exposed_list` filtered by the active Antigravity account's cached model access.
+    ///
+    /// Non-Antigravity routes are always preserved; if an entry only has an Antigravity route that
+    /// is absent from the active account's cache, it is hidden. Falls back to the unfiltered list
+    /// if filtering would hide every model.
+    fn visible_exposed_entries(&self) -> Vec<UnifiedModelEntry> {
+        let Some(allowed) = self.active_antigravity_allowed_models() else {
+            return self.bundle.catalog.exposed_list.clone();
+        };
+        let mut filtered = Vec::with_capacity(self.bundle.catalog.exposed_list.len());
+        for entry in &self.bundle.catalog.exposed_list {
+            let providers: Vec<ProviderRoute> = entry
+                .providers
+                .iter()
+                .filter(|p| {
+                    p.provider_id != "antigravity"
+                        || antigravity_route_allowed(&entry.id, p, &allowed)
+                })
+                .cloned()
+                .collect();
+            if providers.is_empty() {
+                continue;
+            }
+            let primary_provider = if providers
+                .iter()
+                .any(|p| p.provider_id == entry.primary_provider)
+            {
+                entry.primary_provider.clone()
+            } else {
+                providers[0].provider_id.clone()
+            };
+            let mut next = entry.clone();
+            next.primary_provider = primary_provider;
+            next.providers = providers;
+            filtered.push(next);
+        }
+        if filtered.is_empty() && !self.bundle.catalog.exposed_list.is_empty() {
+            self.bundle.catalog.exposed_list.clone()
+        } else {
+            filtered
+        }
+    }
+
+    /// Queues an internal `session/set_config_option` (`model`) for `jcode acp` when an account
+    /// switch had to fall back to a different model.
+    fn queue_jcode_model_sync(&mut self, session_id: &str, exposed_model_id: &str) {
+        if session_id.is_empty() || exposed_model_id.is_empty() {
+            return;
+        }
+        let eff = self.current_effort.clone();
+        let prov = self.current_provider_prefix.clone();
+        let (_, _, target, _) = self.resolve_model_and_provider(
+            exposed_model_id,
+            if prov.is_empty() {
+                None
+            } else {
+                Some(prov.as_str())
+            },
+            &eff,
+        );
+        if target.is_empty() {
+            return;
+        }
+        self.next_elicitation_seq = self.next_elicitation_seq.wrapping_add(1);
+        self.pending_jcode_model_sync = Some(json!({
+            "jsonrpc": "2.0",
+            "id": format!("t3code-jcode-quota-model-{}", self.next_elicitation_seq),
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": session_id,
+                "configId": "model",
+                "value": target
+            }
+        }));
+    }
+
     /// Builds a synthetic ACP `"provider"` select config option (`category: "model_config"`).
     ///
-    /// Lists every `ProviderRoute` supporting `active_model`, marking `active_provider` (or
-    /// `entry.providers[0]` if unmatched) as `currentValue`. Returns `None` when `active_model` is
-    /// absent from the catalog or exposes no routes.
+    /// Lists every `ProviderRoute` supporting `active_model` (filtered by the active Antigravity
+    /// account's cached models when applicable), marking `active_provider` (or the first available
+    /// route if unmatched) as `currentValue`. Returns `None` when `active_model` is absent from
+    /// the catalog or exposes no routes.
     fn build_provider_config_option(
         &self,
         active_model: &str,
@@ -1799,16 +1957,31 @@ impl ProxyState {
                     .model_by_id
                     .get(&active_model.to_ascii_lowercase())
             })?;
-        if entry.providers.is_empty() {
-            return None;
-        }
-        let matched = entry
+        let allowed = self.active_antigravity_allowed_models();
+        let providers: Vec<&ProviderRoute> = entry
             .providers
             .iter()
+            .filter(|p| {
+                p.provider_id != "antigravity"
+                    || allowed
+                        .as_ref()
+                        .is_none_or(|a| antigravity_route_allowed(&entry.id, p, a))
+            })
+            .collect();
+        let providers: Vec<&ProviderRoute> = if providers.is_empty() {
+            entry.providers.iter().collect()
+        } else {
+            providers
+        };
+        if providers.is_empty() {
+            return None;
+        }
+        let matched = providers
+            .iter()
             .find(|p| p.provider_id == active_provider)
-            .unwrap_or(&entry.providers[0]);
-        let opts: Vec<Value> = entry
-            .providers
+            .copied()
+            .unwrap_or(providers[0]);
+        let opts: Vec<Value> = providers
             .iter()
             .map(|p| json!({ "value": p.provider_id, "name": p.provider_label }))
             .collect();
@@ -2807,10 +2980,8 @@ impl ProxyState {
                 continue;
             }
             let use_sp = self.live_subproviders_enabled();
-            let mut options: Vec<Value> = self
-                .bundle
-                .catalog
-                .exposed_list
+            let visible_entries = self.visible_exposed_entries();
+            let mut options: Vec<Value> = visible_entries
                 .iter()
                 .map(|e| {
                     let mut item = json!({ "value": e.id, "name": e.name });
@@ -2938,10 +3109,8 @@ impl ProxyState {
         }
 
         let use_sp = self.live_subproviders_enabled();
-        let mut available_models: Vec<Value> = self
-            .bundle
-            .catalog
-            .exposed_list
+        let visible_entries = self.visible_exposed_entries();
+        let mut available_models: Vec<Value> = visible_entries
             .iter()
             .map(|entry| {
                 let meta = build_model_reasoning_meta(
@@ -3301,6 +3470,7 @@ impl ProxyState {
                         p.insert("configId".to_string(), Value::String("model".to_string()));
                         p.insert("value".to_string(), Value::String(target));
                     }
+                    self.schedule_quota_refresh(true);
                     return next;
                 }
             }
@@ -3799,17 +3969,10 @@ impl ProxyState {
             .last_requested_exposed_id
             .clone()
             .unwrap_or_else(|| self.current_exposed_model_id.clone());
-        let matched = self
-            .bundle
-            .catalog
-            .model_by_id
-            .get(&prev_model)
-            .or_else(|| {
-                self.bundle
-                    .catalog
-                    .model_by_id
-                    .get(&prev_model.to_ascii_lowercase())
-            })
+        let visible_entries = self.visible_exposed_entries();
+        let matched = visible_entries
+            .iter()
+            .find(|e| e.id == prev_model || e.id.eq_ignore_ascii_case(&prev_model))
             .cloned();
         let active_model = if let Some(ref ent) = matched {
             if !ent
@@ -3822,10 +3985,32 @@ impl ProxyState {
                     .insert(ent.id.clone(), ent.primary_provider.clone());
             }
             ent.id.clone()
-        } else if let Some(default_entry) = self.bundle.catalog.default_entry() {
-            self.current_provider_prefix = default_entry.primary_provider.clone();
-            self.last_requested_exposed_id = Some(default_entry.id.clone());
-            default_entry.id.clone()
+        } else if let Some(fallback_entry) = visible_entries
+            .iter()
+            .find(|e| {
+                !self.current_provider_prefix.is_empty()
+                    && e.providers
+                        .iter()
+                        .any(|p| p.provider_id == self.current_provider_prefix)
+            })
+            .or_else(|| {
+                self.bundle
+                    .catalog
+                    .default_model_id
+                    .as_deref()
+                    .and_then(|id| visible_entries.iter().find(|e| e.id == id))
+            })
+            .or_else(|| visible_entries.first())
+        {
+            if !fallback_entry
+                .providers
+                .iter()
+                .any(|p| p.provider_id == self.current_provider_prefix)
+            {
+                self.current_provider_prefix = fallback_entry.primary_provider.clone();
+            }
+            self.last_requested_exposed_id = Some(fallback_entry.id.clone());
+            fallback_entry.id.clone()
         } else {
             prev_model
         };
@@ -3834,9 +4019,7 @@ impl ProxyState {
         let use_sp = self.live_subproviders_enabled();
         let max_models = self.effective_max_models();
         let model_options: Vec<Value> = bound_models_for_t3_with_limit(
-            self.bundle
-                .catalog
-                .exposed_list
+            visible_entries
                 .iter()
                 .map(|e| {
                     let mut item = json!({ "value": e.id, "name": e.name });
@@ -4138,8 +4321,15 @@ impl ProxyState {
             self.kill_daemon_agy_children();
         }
 
-        let config_options = self.build_fallback_config_options();
-        self.last_rewritten_config_options = config_options.clone();
+        let prev_model = self.current_exposed_model_id.clone();
+        let config_options = self.build_config_options_snapshot();
+        if !self.current_exposed_model_id.is_empty() && self.current_exposed_model_id != prev_model
+        {
+            let next_model = self.current_exposed_model_id.clone();
+            self.queue_jcode_model_sync(&session_id, &next_model);
+        }
+        self.sync_antigravity_quota_cache_now();
+        self.schedule_quota_refresh(true);
         self.emit_json(&json!({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -4953,8 +5143,17 @@ impl ProxyState {
                 }
                 self.persist_session_antigravity_account(&session_id);
                 if !before.is_same(next_global) {
+                    let prev_model = self.current_exposed_model_id.clone();
                     self.reset_antigravity_runtime_for_switch(&session_id);
+                    self.sync_antigravity_quota_cache_now();
                     self.emit_config_options_update(&session_id);
+                    if !self.current_exposed_model_id.is_empty()
+                        && self.current_exposed_model_id != prev_model
+                    {
+                        let next_model = self.current_exposed_model_id.clone();
+                        self.queue_jcode_model_sync(&session_id, &next_model);
+                    }
+                    self.schedule_quota_refresh(true);
                     let from_label = if before.has_identity() {
                         let be = if before.email.is_empty() {
                             String::new()
@@ -5081,7 +5280,7 @@ impl ProxyState {
                                 }
                             }
                         } else {
-                            let matched: Vec<String> = groups
+                            let matched_groups: Vec<Group> = groups
                                 .into_iter()
                                 .filter(|g| {
                                     matches_usage_heading(
@@ -5090,10 +5289,36 @@ impl ProxyState {
                                         &self.bundle.provider_registry,
                                     )
                                 })
-                                .map(|g| g.blocks.join("\n\n"))
                                 .collect();
-                            if !matched.is_empty() {
-                                parts.push(matched.join("\n\n"));
+                            let scoped: Vec<String> = if let Some(pinned) = self
+                                .selected_oauth_account_by_provider
+                                .get(&target_provider)
+                            {
+                                let by_acc: Vec<String> = matched_groups
+                                    .iter()
+                                    .filter(|g| {
+                                        crate::core::quota::heading_matches_selected_oauth_account(
+                                            &g.title, pinned,
+                                        )
+                                    })
+                                    .map(|g| g.blocks.join("\n\n"))
+                                    .collect();
+                                if by_acc.is_empty() {
+                                    matched_groups
+                                        .into_iter()
+                                        .map(|g| g.blocks.join("\n\n"))
+                                        .collect()
+                                } else {
+                                    by_acc
+                                }
+                            } else {
+                                matched_groups
+                                    .into_iter()
+                                    .map(|g| g.blocks.join("\n\n"))
+                                    .collect()
+                            };
+                            if !scoped.is_empty() {
+                                parts.push(scoped.join("\n\n"));
                             } else {
                                 parts.push(format!(
                                     "No usage section found for provider \"{target_provider}\". Run /usage all to view every provider."
@@ -5628,6 +5853,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         quota_elicit_id: None,
         held_quota_prompt: None,
         last_quota_refresh: None,
+        pending_jcode_model_sync: None,
         compat,
         out_tx,
     };
@@ -5715,6 +5941,13 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             );
                             // 2. Intercept local slash commands (`/ag`, `/usage`, `/close`, etc.).
                             if let Some(should_close) = state.handle_local_slash_command(&parsed).await {
+                                if let Some(sync_msg) = state.pending_jcode_model_sync.take()
+                                    && let Some(ref mut cin) = child_stdin
+                                    && let Ok(s) = serde_json::to_string(&sync_msg)
+                                {
+                                    let _ = cin.write_all(format!("{s}\n").as_bytes()).await;
+                                    let _ = cin.flush().await;
+                                }
                                 if should_close {
                                     close_requested = true;
                                     drop(child_stdin.take());
@@ -5724,6 +5957,13 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             }
                             // 3. Handle local `account` switches and invalid `provider` rejections.
                             if state.handle_local_config_option(&parsed) {
+                                if let Some(sync_msg) = state.pending_jcode_model_sync.take()
+                                    && let Some(ref mut cin) = child_stdin
+                                    && let Ok(s) = serde_json::to_string(&sync_msg)
+                                {
+                                    let _ = cin.write_all(format!("{s}\n").as_bytes()).await;
+                                    let _ = cin.flush().await;
+                                }
                                 continue;
                             }
                             // 4. Warn and reset stale `agy` state if another process switched accounts.

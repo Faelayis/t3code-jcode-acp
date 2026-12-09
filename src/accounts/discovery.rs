@@ -207,6 +207,8 @@ pub struct T3AntigravityCacheMeta {
     pub display_name: String,
     /// Optional cached quota usage snapshot from `caches/<instanceId>.json`.
     pub usage_limits: Option<AntigravityUsageLimits>,
+    /// Cached model slugs reported for this Antigravity account in `caches/<instanceId>.json`.
+    pub models: Vec<String>,
 }
 
 // Ref: refs/t3code/main/packages/provider-acp-registry/src/server/learnedModelOptions.ts (learnedModelOptionsCachePath)
@@ -299,6 +301,14 @@ struct T3InstancePartial {
     display_name: Option<String>,
 }
 
+/// Partial cached model entry inside `<t3_dir>/caches/*.json`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct T3AgCacheModel {
+    /// Canonical model slug advertised for this account.
+    slug: Option<String>,
+}
+
 /// Partial schema for T3 Code provider status cache files under `<t3_dir>/caches/*.json`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -313,6 +323,9 @@ struct T3AgCacheFile {
     display_name: Option<String>,
     /// Cached quota usage windows and timestamp from T3 Code's background probe.
     usage_limits: Option<AntigravityUsageLimits>,
+    /// Cached models available to this Antigravity account.
+    #[serde(default)]
+    models: Vec<T3AgCacheModel>,
 }
 
 /// Aggregates T3 Code Antigravity instance metadata keyed by `sha256(instance_id)`.
@@ -334,6 +347,7 @@ pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3Antigr
             instance_id: "antigravity".to_string(),
             display_name: "Antigravity".to_string(),
             usage_limits: None,
+            models: Vec::new(),
         },
     );
 
@@ -362,6 +376,7 @@ pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3Antigr
                     instance_id,
                     display_name,
                     usage_limits: None,
+                    models: Vec::new(),
                 },
             );
         }
@@ -414,18 +429,70 @@ pub fn load_t3_antigravity_cache_meta(t3_dir: &Path) -> HashMap<String, T3Antigr
             let usage_limits = data
                 .usage_limits
                 .or_else(|| prev.and_then(|p| p.usage_limits.clone()));
+            let cached_models: Vec<String> = data
+                .models
+                .into_iter()
+                .filter_map(|m| m.slug)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let models = if !cached_models.is_empty() {
+                cached_models
+            } else {
+                prev.map(|p| p.models.clone()).unwrap_or_default()
+            };
             by_hash.insert(
                 hash,
                 T3AntigravityCacheMeta {
                     instance_id,
                     display_name,
                     usage_limits,
+                    models,
                 },
             );
         }
     }
 
     by_hash
+}
+
+/// Returns the cached T3 model slugs available to `active`, or `None` when unfiltered.
+///
+/// Returns `None` for native J-Code mode or when the account has no non-empty cached model list,
+/// so callers safely fall back to the full catalog.
+pub fn resolve_antigravity_account_models(
+    paths: &AppPaths,
+    active: &ActiveAccountState,
+) -> Option<Vec<String>> {
+    if active.is_jcode() {
+        return None;
+    }
+    let cache_by_hash = load_t3_antigravity_cache_meta(&paths.t3_dir);
+    let mut target_hash = if !active.hash.is_empty() {
+        Some(active.hash.clone())
+    } else {
+        None
+    };
+    if target_hash
+        .as_deref()
+        .is_none_or(|h| !cache_by_hash.contains_key(h))
+        && !active.email.is_empty()
+    {
+        let accounts = discover_t3_antigravity_accounts(&paths.t3_dir);
+        if let Some(acc) = accounts
+            .iter()
+            .find(|a| !a.email.is_empty() && a.email.eq_ignore_ascii_case(&active.email))
+        {
+            target_hash = Some(acc.hash.clone());
+        }
+    }
+    let hash = target_hash?;
+    let meta = cache_by_hash.get(&hash)?;
+    if meta.models.is_empty() {
+        None
+    } else {
+        Some(meta.models.clone())
+    }
 }
 
 /// Derives a short CLI-friendly account alias from `display_name` or `email`.

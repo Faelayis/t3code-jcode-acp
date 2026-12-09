@@ -2272,3 +2272,252 @@ fn acp_proxy_autorestart_claims_slot_once_then_falls_back_to_ask_ui() {
     assert!(child2.wait().unwrap().success());
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_filters_antigravity_models_per_account_on_switch() {
+    let tmp = make_temp_dir("t3j-acp-ag-model-filter");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let h1 = sha256_hex(b"antigravity");
+    let h2 = sha256_hex(b"antigravity_2");
+    for (h, email) in [(&h1, "alice@example.com"), (&h2, "bob@example.com")] {
+        let p = t3_dir
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join(h)
+            .join("antigravity-acp");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(
+            p.join("antigravity-oauth-token"),
+            serde_json::to_string(&json!({ "id_token_email": email, "token": {} })).unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        t3_dir.join("userdata").join("settings.json"),
+        serde_json::to_string(&json!({
+            "providerInstances": {
+                "antigravity": { "driver": "antigravity", "displayName": "Gemini Pro (alice)" },
+                "antigravity_2": { "driver": "antigravity", "displayName": "Gemini Plus (bob)" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Alice has both `gemini-4-neon` and `claude-sonnet-4-6`; Bob only has `claude-sonnet-4-6`.
+    fs::write(
+        t3_dir.join("caches").join("antigravity.json"),
+        serde_json::to_string(&json!({
+            "driver": "antigravity",
+            "instanceId": "antigravity",
+            "displayName": "Gemini Pro (alice)",
+            "models": [
+                { "slug": "gemini-4-neon" },
+                { "slug": "claude-sonnet-4-6" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        t3_dir.join("caches").join("antigravity_2.json"),
+        serde_json::to_string(&json!({
+            "driver": "antigravity",
+            "instanceId": "antigravity_2",
+            "displayName": "Gemini Plus (bob)",
+            "models": [
+                { "slug": "claude-sonnet-4-6" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        jcode_dir.join("ag-active.json"),
+        serde_json::to_string(&json!({
+            "mode": "t3",
+            "hash": h1,
+            "alias": "alice",
+            "email": "alice@example.com"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_path = tmp.join("proxy.log");
+    let mut child = Command::new(bin_exe())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_LOG_PATH", &log_path)
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_SOCKET")
+        .env_remove("JCODE_SHARED_DAEMON")
+        .env_remove("T3CODE_JCODE_SHARED_DAEMON")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("T3CODE_JCODE_AG_STATE_PATH")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("T3CODE_JCODE_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_AG_PROFILE_HASH")
+        .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let read_until_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Vec<Value> {
+            let mut msgs = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF waiting for id {target_id}");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                let done = v.get("id").and_then(|x| x.as_i64()) == Some(target_id);
+                msgs.push(v);
+                if done {
+                    break;
+                }
+            }
+            msgs
+        };
+
+    writeln!(
+        stdin,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 1);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.to_string_lossy(), "mcpServers": [] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let new_msgs = read_until_id(&mut reader, 2);
+    let new_opts = new_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let initial_models: Vec<&str> =
+        new_opts.iter().find(|o| o["id"] == "model").unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["value"].as_str())
+            .collect();
+    assert!(initial_models.contains(&"gemini-4-neon"));
+    assert!(initial_models.contains(&"claude-sonnet-4.6"));
+    let mut cmd_line = String::new();
+    reader.read_line(&mut cmd_line).unwrap();
+
+    // Switch to Bob (`h2`), who only has `claude-sonnet-4-6` on Antigravity.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": format!("t3:{h2}") }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let sw_msgs = read_until_id(&mut reader, 3);
+    let sw_opts = sw_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let bob_model_opt = sw_opts.iter().find(|o| o["id"] == "model").unwrap();
+    let bob_models: Vec<&str> = bob_model_opt["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["value"].as_str())
+        .collect();
+    assert!(!bob_models.contains(&"gemini-4-neon"));
+    assert!(bob_models.contains(&"claude-sonnet-4.6"));
+    assert!(bob_models.contains(&"claude-opus-4.6"));
+    assert_eq!(bob_model_opt["currentValue"], "claude-sonnet-4.6");
+
+    let mut upd_line = String::new();
+    reader.read_line(&mut upd_line).unwrap();
+    let upd: Value = serde_json::from_str(upd_line.trim()).unwrap();
+    assert_eq!(
+        upd["params"]["update"]["sessionUpdate"],
+        "config_option_update"
+    );
+    let upd_models: Vec<&str> = upd["params"]["update"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["value"].as_str())
+        .collect();
+    assert!(!upd_models.contains(&"gemini-4-neon"));
+
+    // Switch back to Alice (`h1`) and confirm `gemini-4-neon` returns.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "account", "value": format!("t3:{h1}") }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let back_msgs = read_until_id(&mut reader, 4);
+    let back_opts = back_msgs.last().unwrap()["result"]["configOptions"]
+        .as_array()
+        .unwrap();
+    let back_models: Vec<&str> = back_opts.iter().find(|o| o["id"] == "model").unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["value"].as_str())
+        .collect();
+    assert!(back_models.contains(&"gemini-4-neon"));
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log.contains("antigravity:claude-sonnet-4.6"),
+        "expected fallback model sync to jcode in log: {log}"
+    );
+    let _ = fs::remove_dir_all(tmp);
+}

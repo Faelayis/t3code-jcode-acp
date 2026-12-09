@@ -58,6 +58,9 @@ pub struct T3UsageWindow {
     pub kind: String,
     /// Human-readable label shown above the quota bar in T3 Sidebar `/usage`.
     pub label: String,
+    /// Optional provider model IDs this quota window applies to (matched by T3 Sidebar `/usage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_ids: Option<Vec<String>>,
     /// Optional provider hints (such as `["openai"]` or `["antigravity"]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_ids: Option<Vec<String>>,
@@ -299,11 +302,90 @@ fn contains_bar_glyph(line: &str) -> bool {
         .any(|c| matches!(c, '█' | '░' | '▓' | '▒' | '■' | '□'))
 }
 
+/// Active account scope used to filter quota windows for the selected thread/session account.
+#[derive(Debug, Clone, Default)]
+pub struct QuotaAccountFilter {
+    /// Per-instance Antigravity state file path (`None` reads the global `~/.jcode/ag-active.json`).
+    pub ag_state_path: Option<std::path::PathBuf>,
+    /// Pinned J-Code OAuth account labels keyed by provider (`"claude"`, `"openai"`).
+    pub oauth_account_by_provider: HashMap<String, String>,
+    /// Visible exposed model IDs keyed by canonical provider ID (`"antigravity"`, `"claude"`, `"openai"`, ...).
+    pub model_ids_by_provider: HashMap<String, Vec<String>>,
+}
+
+/// Attaches `model_ids` to each quota window from `model_ids_by_provider` when known.
+fn attach_window_model_ids(
+    windows: &mut [T3UsageWindow],
+    model_ids_by_provider: &HashMap<String, Vec<String>>,
+) {
+    if model_ids_by_provider.is_empty() {
+        return;
+    }
+    for w in windows {
+        let Some(pids) = w.provider_ids.as_deref() else {
+            continue;
+        };
+        let mut matched: Vec<String> = Vec::new();
+        for pid in pids {
+            let key = match pid.as_str() {
+                "anthropic" => "claude",
+                "google" => "gemini",
+                "github-copilot" => "copilot",
+                other => other,
+            };
+            if let Some(models) = model_ids_by_provider
+                .get(pid)
+                .or_else(|| model_ids_by_provider.get(key))
+            {
+                for m in models {
+                    if !matched.contains(m) {
+                        matched.push(m.clone());
+                    }
+                }
+            }
+        }
+        if !matched.is_empty() {
+            w.model_ids = Some(matched);
+        }
+    }
+}
+
+/// Returns `true` when a `jcode usage --no-update` section heading matches `selected_label`.
+///
+/// Single-account headings (without `" - "`, e.g. `"Anthropic (Claude)"`) always match.
+/// Multi-account headings (`"Anthropic - work (a***@b.com) ✦"`) match when the extracted label
+/// equals `selected_label` (ASCII case-insensitive).
+pub fn heading_matches_selected_oauth_account(heading: &str, selected_label: &str) -> bool {
+    let target = selected_label.trim();
+    if target.is_empty() {
+        return true;
+    }
+    let Some((_, tail)) = heading.split_once(" - ") else {
+        return true;
+    };
+    let tail = tail.trim().trim_end_matches('✦').trim();
+    let label = match tail.rfind(" (") {
+        Some(idx) if tail.ends_with(')') => tail[..idx].trim(),
+        _ => tail,
+    };
+    !label.is_empty() && label.eq_ignore_ascii_case(target)
+}
+
 /// Parses plain-text `jcode usage --no-update` output into structured T3 quota windows.
 ///
 /// Any `Antigravity` heading section is skipped intentionally so Antigravity windows are
 /// sourced solely from local caches without triggering background `agy` CLI probes.
 pub fn parse_jcode_usage_to_windows(raw: &str, now: DateTime<Utc>) -> Vec<T3UsageWindow> {
+    parse_jcode_usage_to_windows_for_accounts(raw, now, &HashMap::new())
+}
+
+/// Parses `jcode usage --no-update` output while filtering multi-account Claude/OpenAI sections
+/// to any pinned labels in `oauth_account_by_provider`.
+pub fn parse_jcode_usage_to_windows_for_accounts(
+    raw: &str,
+    now: DateTime<Utc>,
+    oauth_account_by_provider: &HashMap<String, String>,
+) -> Vec<T3UsageWindow> {
     let normalized = raw.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
     let mut windows = Vec::new();
@@ -357,6 +439,11 @@ pub fn parse_jcode_usage_to_windows(raw: &str, now: DateTime<Utc>) -> Vec<T3Usag
         });
 
         let (prefix, section_slug, provider_id) = classify_usage_section(heading);
+        if let Some(pinned) = oauth_account_by_provider.get(&section_slug)
+            && !heading_matches_selected_oauth_account(heading, pinned)
+        {
+            continue;
+        }
         let (kind, window_duration_mins, clean_label) = classify_window_label(raw_label);
         let window_slug = slugify_id(&clean_label);
         let id = unique_window_id(format!("jcode-{section_slug}-{window_slug}"), &mut seen_ids);
@@ -366,6 +453,7 @@ pub fn parse_jcode_usage_to_windows(raw: &str, now: DateTime<Utc>) -> Vec<T3Usag
             id,
             kind: kind.to_string(),
             label,
+            model_ids: None,
             provider_ids: provider_id.map(|p| vec![p.to_string()]),
             used_percent,
             resets_at,
@@ -379,6 +467,15 @@ pub fn parse_jcode_usage_to_windows(raw: &str, now: DateTime<Utc>) -> Vec<T3Usag
 /// Converts cached Antigravity windows for the active profile into T3 quota windows.
 pub fn collect_cached_antigravity_windows(
     paths: &AppPaths,
+    seen_ids: &mut HashSet<String>,
+) -> Vec<T3UsageWindow> {
+    collect_cached_antigravity_windows_for_account(paths, None, seen_ids)
+}
+
+/// Converts cached Antigravity windows for the account resolved from `ag_state_path` (or global).
+pub fn collect_cached_antigravity_windows_for_account(
+    paths: &AppPaths,
+    ag_state_path: Option<&Path>,
     seen_ids: &mut HashSet<String>,
 ) -> Vec<T3UsageWindow> {
     let t3_meta = load_t3_antigravity_cache_meta(&paths.t3_dir);
@@ -403,7 +500,7 @@ pub fn collect_cached_antigravity_windows(
         return Vec::new();
     }
 
-    let current = resolve_active_antigravity_account(None, paths);
+    let current = resolve_active_antigravity_account(ag_state_path, paths);
     let accounts = discover_t3_antigravity_accounts(&paths.t3_dir);
     let target_hash = accounts
         .iter()
@@ -460,6 +557,7 @@ fn ag_window_to_t3_window(
         id,
         kind,
         label,
+        model_ids: None,
         provider_ids: Some(vec!["antigravity".to_string()]),
         used_percent: if w.used_percent.is_finite() {
             w.used_percent.clamp(0.0, 100.0)
@@ -501,15 +599,30 @@ async fn run_jcode_usage_no_update(paths: &AppPaths) -> Option<String> {
 /// Builds a complete T3 `ServerProviderUsageLimits` payload from `jcode usage --no-update`
 /// and cached Antigravity quota limits.
 pub async fn build_quota_snapshot(paths: &AppPaths) -> T3UsageLimitsSnapshot {
+    build_quota_snapshot_for_account(paths, &QuotaAccountFilter::default()).await
+}
+
+/// Builds a quota snapshot scoped to the active account(s) in `filter`.
+pub async fn build_quota_snapshot_for_account(
+    paths: &AppPaths,
+    filter: &QuotaAccountFilter,
+) -> T3UsageLimitsSnapshot {
     let now = Utc::now();
     let checked_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
     let mut windows = match run_jcode_usage_no_update(paths).await {
-        Some(raw) => parse_jcode_usage_to_windows(&raw, now),
+        Some(raw) => {
+            parse_jcode_usage_to_windows_for_accounts(&raw, now, &filter.oauth_account_by_provider)
+        }
         None => Vec::new(),
     };
     let mut seen_ids: HashSet<String> = windows.iter().map(|w| w.id.clone()).collect();
-    let ag_windows = collect_cached_antigravity_windows(paths, &mut seen_ids);
+    let ag_windows = collect_cached_antigravity_windows_for_account(
+        paths,
+        filter.ag_state_path.as_deref(),
+        &mut seen_ids,
+    );
     windows.extend(ag_windows);
+    attach_window_model_ids(&mut windows, &filter.model_ids_by_provider);
 
     let unavailable = if windows.is_empty() {
         Some(T3UsageUnavailable {
@@ -544,12 +657,64 @@ pub fn write_quota_cache(jcode_dir: &Path, snapshot: &T3UsageLimitsSnapshot) -> 
     atomic_write_json_pretty(&path, snapshot).map_err(|e| e.to_string())
 }
 
+/// Synchronously swaps the Antigravity windows inside `<jcode_dir>/t3-quota.json` using local
+/// caches only (no subprocesses), preserving any existing non-Antigravity windows.
+///
+/// Called immediately before emitting `config_option_update` on an Antigravity account switch so
+/// T3 Code's `publishLiveConfiguration` -> `withUsageLimits` reads the newly selected account's
+/// bars on the exact same tick without racing the async `jcode usage --no-update` refresh.
+pub fn sync_antigravity_quota_cache_in_place(paths: &AppPaths, filter: &QuotaAccountFilter) {
+    let cache_path = quota_cache_path(&paths.jcode_dir);
+    let mut windows: Vec<T3UsageWindow> = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<T3UsageLimitsSnapshot>(&raw).ok())
+        .map(|prev| {
+            prev.windows
+                .into_iter()
+                .filter(|w| {
+                    !w.id.starts_with("ag-")
+                        && w.provider_ids
+                            .as_deref()
+                            .is_none_or(|pids| !pids.iter().any(|p| p == "antigravity"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut seen_ids: HashSet<String> = windows.iter().map(|w| w.id.clone()).collect();
+    let ag_windows = collect_cached_antigravity_windows_for_account(
+        paths,
+        filter.ag_state_path.as_deref(),
+        &mut seen_ids,
+    );
+    windows.extend(ag_windows);
+    attach_window_model_ids(&mut windows, &filter.model_ids_by_provider);
+
+    if windows.is_empty() {
+        return;
+    }
+    let snapshot = T3UsageLimitsSnapshot {
+        checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        windows,
+        unavailable: None,
+    };
+    let _ = write_quota_cache(&paths.jcode_dir, &snapshot);
+}
+
 /// Builds a fresh quota snapshot and persists it for T3's sidebar `/usage` panel.
 ///
 /// Runs `jcode usage --no-update` (never `agy`) so periodic callers stay ToS-safe; Antigravity
 /// bars come from caches written by explicit `--live` probes only.
 pub async fn refresh_quota_cache(paths: &AppPaths) -> T3UsageLimitsSnapshot {
-    let snapshot = build_quota_snapshot(paths).await;
+    refresh_quota_cache_for_account(paths, &QuotaAccountFilter::default()).await
+}
+
+/// Builds and persists a quota snapshot scoped to the active account(s) in `filter`.
+pub async fn refresh_quota_cache_for_account(
+    paths: &AppPaths,
+    filter: &QuotaAccountFilter,
+) -> T3UsageLimitsSnapshot {
+    let snapshot = build_quota_snapshot_for_account(paths, filter).await;
     if let Err(err) = write_quota_cache(&paths.jcode_dir, &snapshot) {
         eprintln!("warning: failed to write T3 quota cache: {err}");
     }
