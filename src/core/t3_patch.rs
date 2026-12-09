@@ -938,6 +938,29 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         ) {
             out = updated;
         }
+
+        // Preserve `subProviders` when `withAcceptedFallback` restores `lastAcceptedCatalog`
+        // during provider refresh ("Checked just now") before a live session publishes.
+        let accepted_fb_re = Regex::new(
+            r"withAcpRegistryLearnedModelOptions\(\{\.\.\.([A-Za-z0-9_$]+),models:\[\.\.\.([A-Za-z0-9_$]+),\.\.\.([A-Za-z0-9_$]+)\]\},([A-Za-z0-9_$]+)\)",
+        )
+        .map_err(|e| e.to_string())?;
+        if let Ok(updated) = replace_unique(
+            &out,
+            "accepted_fallback_subproviders",
+            &accepted_fb_re,
+            |caps| {
+                let cand = &caps[1];
+                let accepted = &caps[2];
+                let custom = &caps[3];
+                let learned = &caps[4];
+                format!(
+                    "withAcpRegistryLearnedModelOptions({{...{cand},...__t3jcodeAttachSubProviders([...{accepted},...{custom}])}},{learned})"
+                )
+            },
+        ) {
+            out = updated;
+        }
     }
 
     // 4. Patch `acpLimits` (MAX_MODELS 256 -> 1024, MAX_OPTION_CHOICES 64 -> 256, MAX_OPTION_DESCRIPTORS 16 -> 32).
@@ -1542,7 +1565,16 @@ pub fn patch_usage_limits_pooled(source: &str) -> Result<String, String> {
 
 /// Top-level helper injected into `ProviderModelPicker-*.js` to map `subProvider` to built-in
 /// T3 brand icons for `acpRegistry` models while leaving models without `subProvider` unchanged.
-const MODEL_ICON_HELPER_JS: &str = "const __t3jcodeIconDriver=(__d,__sp)=>{if(__d!==`acpRegistry`)return __d;const __s=String(__sp??``).toLowerCase();return !__s?__d:__s.includes(`claude`)||__s.includes(`anthropic`)?`claudeAgent`:__s.includes(`openai`)||__s.includes(`gpt`)||__s.includes(`codex`)?`codex`:__s.includes(`gemini`)||__s.includes(`google`)||__s.includes(`antigravity`)?`antigravity`:__s.includes(`openrouter`)?`openrouter`:__s.includes(`ollama`)?`ollama`:__d};\n";
+const MODEL_ICON_HELPER_JS: &str = "const __t3jcodeIconDriver=(__d,__sp)=>{if(__d!==`acpRegistry`)return __d;const __s=String(__sp??``).toLowerCase();return !__s?__d:__s.includes(`claude`)||__s.includes(`anthropic`)?`claudeAgent`:__s.includes(`openai`)||__s.includes(`gpt`)||__s.includes(`codex`)?`codex`:__s.includes(`gemini`)||__s.includes(`google`)||__s.includes(`antigravity`)?`antigravity`:__s.includes(`opencode`)?`opencode`:__s.includes(`openrouter`)?`openrouter`:__s.includes(`ollama`)?`ollama`:__d};\n";
+
+/// Returns `true` when `runtimeLayer` still contains an unpatched `withAcceptedFallback`
+/// call that restores `models:[...accepted,...custom]` without re-attaching `subProviders`.
+fn has_unpatched_accepted_fallback(source: &str) -> bool {
+    Regex::new(
+        r"withAcpRegistryLearnedModelOptions\(\{\.\.\.[A-Za-z0-9_$]+,models:\[\.\.\.[A-Za-z0-9_$]+,\.\.\.[A-Za-z0-9_$]+\]\},[A-Za-z0-9_$]+\)",
+    )
+    .is_ok_and(|re| re.is_match(source))
+}
 
 /// Patches `ProviderModelPicker-*.js` so both `ModelListRow` (with React Compiler memo coherence)
 /// and the active-model composer trigger display brand icons derived from `model.subProvider`.
@@ -1720,11 +1752,13 @@ pub fn apply_t3_patch(
         let needs_ws_skills = current_text.contains("restamp")
             && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
         let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
-        let needs_subprovider_live_fix =
-            desired.sub_providers && current_text.contains("description:null}))");
+        let needs_subprovider_live_fix = desired.sub_providers
+            && (current_text.contains("description:null}))")
+                || has_unpatched_accepted_fallback(&current_text));
         let needs_icon_upgrade = desired.sub_providers
-            && find_model_picker_chunk(&current_archive)
-                .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
+            && find_model_picker_chunk(&current_archive).is_some_and(|(_, text)| {
+                !text.contains("__t3jcodeIconDriver") || !text.contains("?`opencode`:")
+            });
         let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
             && find_chat_view_chunk(&current_archive)
                 .is_some_and(|(_, text)| !text.contains("__t3jcodeFilterModels"));
@@ -1952,11 +1986,13 @@ fn apply_t3_sea_patch(
         let needs_ws_skills = current_text.contains("restamp")
             && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
         let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
-        let needs_subprovider_live_fix =
-            desired.sub_providers && current_text.contains("description:null}))");
+        let needs_subprovider_live_fix = desired.sub_providers
+            && (current_text.contains("description:null}))")
+                || has_unpatched_accepted_fallback(&current_text));
         let needs_icon_upgrade = desired.sub_providers
-            && find_disk_model_picker_chunk(client_assets_dir)
-                .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
+            && find_disk_model_picker_chunk(client_assets_dir).is_some_and(|(_, text)| {
+                !text.contains("__t3jcodeIconDriver") || !text.contains("?`opencode`:")
+            });
         let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
             && find_disk_chat_view_chunk(client_assets_dir)
                 .is_some_and(|(_, text)| !text.contains("__t3jcodeFilterModels"));

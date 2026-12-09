@@ -1675,6 +1675,7 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
         "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
         "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
         "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
+        "function withAcceptedFallback(e,n,r,t){return withAcpRegistryLearnedModelOptions({...e,models:[...n,...r]},t)}",
         "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Q(Sde),getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
         r#"const B7=/(?:^|[\s\0])--remote-debugging-port=/;"#
     );
@@ -1784,6 +1785,7 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     );
     let patched_picker = patch_model_picker_model_icons(synthetic_picker).unwrap();
     assert!(patched_picker.contains("const __t3jcodeIconDriver="));
+    assert!(patched_picker.contains("__s.includes(`opencode`)?`opencode`:"));
     assert!(patched_picker.contains("n[31]!==__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
     assert!(patched_picker.contains("driverKind:__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
     assert!(patched_picker.contains("n[31]=__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
@@ -1810,6 +1812,7 @@ fn synthetic_runtime_with_workspace_skills() -> &'static str {
         "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
         "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
         "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
+        "function withAcceptedFallback(e,n,r,t){return withAcpRegistryLearnedModelOptions({...e,models:[...n,...r]},t)}",
         "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Q(Sde),getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
         "const builtIn={snapshotForCwd:e=>t(e).pipe(mapFn(restamp))};",
         "function makeAcpDriver(st){return{instanceId:i,driverKind:d,continuationIdentity:c,displayName:n,accentColor:a,enabled:e,auth:u,snapshot:{...s,refresh:r},invalidateCaches:v,textGeneration:yield*tg({instanceId:i,settings:st,})}}"
@@ -1830,6 +1833,9 @@ fn t3_patch_regex_patterns_and_drift_failures() {
     // Full fixture matches every core regex plus best-effort workspace skills (`snapshotForCwd`).
     let patched = patch_runtime_layer_js(base, &all, Some(&quota)).unwrap();
     assert!(patched.contains("__t3jcodeMergeWorkspaceSkills"));
+    assert!(patched.contains(
+        "withAcpRegistryLearnedModelOptions({...e,...__t3jcodeAttachSubProviders([...n,...r])},t)"
+    ));
     assert!(patched.contains("snapshotForCwd:__cwd=>s.getSnapshot.pipe(mapFn("));
     assert!(patched.contains("__t3jcodeMaintenanceFor(x,Sde)"));
     assert!(patched.contains("__t3jcodeApplyVersionAdvisory("));
@@ -2370,7 +2376,7 @@ fn sea_round_trip_exact_size_patch_and_revert() {
 
     // Include realistic `/* @__PURE__ */` annotations so exact-size fitting reclaims space
     // without growing the ELF `.note.node.sea` section.
-    let pure_padding = "const __p=/* @__PURE__ */new Set();\n".repeat(700);
+    let pure_padding = "const __p=/* @__PURE__ */new Set();\n".repeat(750);
     let runtime_js = format!(
         "{pure_padding}{}const B7=/(?:^|[\\s\\0])--remote-debugging-port=/;",
         synthetic_runtime_with_workspace_skills()
