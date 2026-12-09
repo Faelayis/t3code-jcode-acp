@@ -87,7 +87,7 @@ use crate::core::config::{
     AcpConfigPatch, EffectiveExperiments, normalize_provider_id_list, parse_experiment_args,
     read_acp_config, resolve_effective_experiments, update_acp_config,
 };
-use crate::core::model_names::maybe_background_refresh_models_dev;
+use crate::core::model_names::maybe_background_refresh_models_dev_for_t3;
 use crate::core::paths::{
     AppPaths, atomic_write_json_pretty, env_with_fallback, non_empty_env, package_version,
     unix_millis_now,
@@ -4535,7 +4535,11 @@ impl ProxyState {
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
-            maybe_background_refresh_models_dev(&self.bundle.acp_config, &self.paths.jcode_dir);
+            maybe_background_refresh_models_dev_for_t3(
+                &self.bundle.acp_config,
+                &self.paths.jcode_dir,
+                &self.paths.t3_dir,
+            );
             self.reload_catalog_bundle(true);
             self.emit_config_options_update(&session_id);
             let mut providers: Vec<&str> = self
@@ -4825,7 +4829,7 @@ impl ProxyState {
                     format!("active [{}]", self.live_patched_caps.join(", "))
                 };
                 output = format!(
-                    "subagents:     {}\nsubProviders:  {}\nacpLimits:     {}\nmcpExposure:   {}\nquota:         {}\nautoPatch:     {}\nautoRestart:   {}\nLive T3:       {}\nT3 server.asar: {}\n\nUsage: /experiments [status | enable <flag|all> | disable <flag|all>]",
+                    "subagents:     {}\nsubProviders:  {}\nacpLimits:     {}\nmcpExposure:   {}\nquota:         {}\nupdates:       {}\nautoPatch:     {}\nautoRestart:   {}\nLive T3:       {}\nT3 server.asar: {}\n\nUsage: /experiments [status | enable <flag|all> | disable <flag|all>]",
                     if self.experiments.subagents {
                         "on"
                     } else {
@@ -4847,6 +4851,11 @@ impl ProxyState {
                         "off"
                     },
                     if self.experiments.quota { "on" } else { "off" },
+                    if self.experiments.provider_updates {
+                        "on"
+                    } else {
+                        "off"
+                    },
                     if self.experiments.auto_patch {
                         "on"
                     } else {
@@ -5251,7 +5260,13 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         }
     }
 
-    maybe_background_refresh_models_dev(&acp_cfg_boot, &paths.jcode_dir);
+    maybe_background_refresh_models_dev_for_t3(&acp_cfg_boot, &paths.jcode_dir, &paths.t3_dir);
+    if experiments.provider_updates && live_patched_caps.iter().any(|c| c == "updates") {
+        crate::commands::update::maybe_background_refresh_update_check(
+            &paths.jcode_dir,
+            &paths.t3_dir,
+        );
+    }
 
     // Isolate socket + state files per proxy instance unless shared mode or `--socket` is active.
     let instance_id = format!("{}-{}", std::process::id(), random_hex_8());

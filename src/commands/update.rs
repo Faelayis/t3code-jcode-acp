@@ -4,17 +4,26 @@
 //! swaps binaries atomically, and re-runs `install`.
 
 use crate::core::paths::{
-    atomic_write_bytes, env_with_fallback, non_empty_env, package_version, resolve_home_dir,
-    sha256_hex,
+    AppPaths, atomic_write_bytes, atomic_write_json_pretty, env_with_fallback, non_empty_env,
+    package_version, resolve_home_dir, sha256_hex, unix_millis_now,
 };
+use chrono::{SecondsFormat, Utc};
 use flate2::read::GzDecoder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+/// Relative filename under `<jcode_dir>` storing the latest provider update-check snapshot
+/// consumed by patched T3 `server.asar` when the `providerUpdates` experiment is active.
+pub const T3_UPDATE_CACHE_FILENAME: &str = "t3-update.json";
+/// Maximum age (`1` hour in milliseconds) before background update checks query GitHub Releases again.
+pub const T3_UPDATE_CACHE_TTL_MS: u64 = 60 * 60 * 1000;
 
 /// GitHub `owner/repo` slug queried for release metadata and `cargo install --git` hints.
 const REPO_SLUG: &str = "Faelayis/t3code-jcode-acp";
@@ -598,6 +607,168 @@ pub fn parse_sha256_file(content: &str) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
+/// Cached update-check metadata persisted at `<jcode_dir>/t3-update.json` for T3 Code's
+/// `Provider update checks` UI (`versionAdvisory` + one-click `Update now` / `Update all`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct T3ProviderUpdateSnapshot {
+    /// RFC 3339 UTC timestamp when GitHub Releases was queried.
+    pub checked_at: String,
+    /// Unix epoch timestamp (milliseconds) used for TTL freshness checks.
+    pub checked_at_ms: u64,
+    /// Installed `t3code-jcode-acp` semantic version observed when writing this cache.
+    pub current_version: String,
+    /// Latest available `t3code-jcode-acp` semantic version (without leading `v`).
+    pub latest_version: String,
+    /// `true` for standalone installs where T3 Code can execute `t3code-jcode-acp update` directly.
+    pub can_update: bool,
+    /// Primary upgrade command displayed in T3 Code's version advisory popover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_command: Option<String>,
+    /// Package-manager upgrade command shown for manual-only installs (never executed by T3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_command: Option<String>,
+    /// Human-readable install classification (`"standalone"`, `"cargo"`, `"bun (...)"`, etc.).
+    pub install_method: String,
+}
+
+/// Returns the cache path `<jcode_dir>/t3-update.json`.
+pub fn update_cache_path(jcode_dir: &Path) -> PathBuf {
+    jcode_dir.join(T3_UPDATE_CACHE_FILENAME)
+}
+
+/// Builds a `T3ProviderUpdateSnapshot` from version strings and detected install method.
+pub fn build_update_snapshot(
+    installed_version: &str,
+    latest_version: &str,
+    install_method: &InstallMethod,
+    no_setup: bool,
+) -> T3ProviderUpdateSnapshot {
+    let checked_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let checked_at_ms = unix_millis_now();
+    let current = installed_version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let latest = latest_version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let can_update = !install_method.is_package_managed();
+    let (update_command, manual_command) = if can_update {
+        (Some(format!("{BIN_NAME} update")), None)
+    } else {
+        let cmd = install_method
+            .upgrade_commands(None, no_setup)
+            .into_iter()
+            .next();
+        (cmd.clone(), cmd)
+    };
+    T3ProviderUpdateSnapshot {
+        checked_at,
+        checked_at_ms,
+        current_version: current,
+        latest_version: latest,
+        can_update,
+        update_command,
+        manual_command,
+        install_method: install_method.label(),
+    }
+}
+
+/// Loads `<jcode_dir>/t3-update.json` if present and valid.
+pub fn load_update_snapshot(jcode_dir: &Path) -> Option<T3ProviderUpdateSnapshot> {
+    let raw = fs::read_to_string(update_cache_path(jcode_dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Atomically writes `snapshot` to `<jcode_dir>/t3-update.json`.
+pub fn save_update_snapshot(
+    jcode_dir: &Path,
+    snapshot: &T3ProviderUpdateSnapshot,
+) -> std::io::Result<()> {
+    atomic_write_json_pretty(&update_cache_path(jcode_dir), snapshot)
+}
+
+/// Process-wide set of `jcode_dir` paths currently running a background GitHub Releases check.
+static IN_FLIGHT_UPDATE_CHECKS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Schedules a non-blocking GitHub Releases check on Tokio to refresh `<jcode_dir>/t3-update.json`.
+///
+/// Returns immediately when T3 Code's `enableProviderUpdateChecks` setting is `false`, when a
+/// fresh cache (newer than `T3_UPDATE_CACHE_TTL_MS` for the current binary version) already
+/// exists, or when an in-flight check for `jcode_dir` is already running.
+pub fn maybe_background_refresh_update_check(jcode_dir: &Path, t3_dir: &Path) {
+    if !crate::core::config::read_t3_provider_update_checks_enabled(t3_dir) {
+        return;
+    }
+    let installed_version = package_version();
+    if let Some(existing) = load_update_snapshot(jcode_dir) {
+        let now = unix_millis_now();
+        if now.saturating_sub(existing.checked_at_ms) < T3_UPDATE_CACHE_TTL_MS
+            && existing.current_version == installed_version
+            && !existing.latest_version.is_empty()
+        {
+            return;
+        }
+    }
+    let dir_buf = jcode_dir.to_path_buf();
+    {
+        let mut guard = IN_FLIGHT_UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !guard.insert(dir_buf.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        let _ = refresh_update_snapshot_once(&dir_buf).await;
+        let mut guard = IN_FLIGHT_UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.remove(&dir_buf);
+    });
+}
+
+/// Queries GitHub Releases once (8s timeout) and persists `<jcode_dir>/t3-update.json`.
+async fn refresh_update_snapshot_once(jcode_dir: &Path) -> Option<T3ProviderUpdateSnapshot> {
+    let installed_version = package_version();
+    let api_base = env_with_fallback("T3CODE_JCODE_RELEASE_API_URL", "JCODE_RELEASE_API_URL")
+        .unwrap_or_else(|| format!("https://api.github.com/repos/{REPO_SLUG}/releases"));
+    let release_url = format!("{}/latest", api_base.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .user_agent(format!("{BIN_NAME}/{installed_version}"))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let mut req = client
+        .get(&release_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(token) = env_with_fallback("GITHUB_TOKEN", "GH_TOKEN") {
+        req = req.bearer_auth(token);
+    }
+    let res = req.send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let release: GitHubRelease = res.json().await.ok()?;
+    let remote_ver = release.tag_name.trim_start_matches(['v', 'V']);
+    if remote_ver.is_empty() {
+        return None;
+    }
+    let target_exe = env_with_fallback("T3CODE_JCODE_UPDATE_TARGET", "JCODE_UPDATE_TARGET")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let install_method = target_exe
+        .as_deref()
+        .map(detect_current_install_method)
+        .unwrap_or(InstallMethod::Standalone);
+    let snapshot = build_update_snapshot(installed_version, remote_ver, &install_method, false);
+    let _ = save_update_snapshot(jcode_dir, &snapshot);
+    Some(snapshot)
+}
+
 /// Executes `t3code-jcode-acp update` / `upgrade` and returns a process exit code.
 ///
 /// Workflow:
@@ -741,6 +912,15 @@ pub async fn run_update(args: &[String]) -> i32 {
     } else {
         None
     };
+
+    let paths = AppPaths::from_env();
+    let check_snapshot = build_update_snapshot(
+        installed_version,
+        remote_ver,
+        &install_method,
+        opts.no_setup,
+    );
+    let _ = save_update_snapshot(&paths.jcode_dir, &check_snapshot);
 
     if opts.check {
         println!("Source:       github releases ({REPO_SLUG})");
@@ -901,6 +1081,10 @@ pub async fn run_update(args: &[String]) -> i32 {
             }
         }
     }
+
+    let updated_snapshot =
+        build_update_snapshot(remote_ver, remote_ver, &install_method, opts.no_setup);
+    let _ = save_update_snapshot(&paths.jcode_dir, &updated_snapshot);
 
     println!("Updated {BIN_NAME} -> {} ({target}).", release.tag_name);
     0

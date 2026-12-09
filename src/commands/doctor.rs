@@ -125,11 +125,22 @@ pub fn run_doctor(paths: &AppPaths) {
     let active_acc = resolve_active_antigravity_account(None, paths);
 
     // Compute cache age in whole minutes (`60_000` ms/min), distinguishing sync-off from unprimed.
+    let t3_update_checks_enabled =
+        crate::core::config::read_t3_provider_update_checks_enabled(&paths.t3_dir);
     let mdev_text = match load_models_dev_cache(&paths.jcode_dir) {
         Some(c) => {
             let mins = unix_millis_now().saturating_sub(c.fetched_at) / 60_000;
-            format!("{} names (cached {}m ago)", c.names.len(), mins)
+            if t3_update_checks_enabled {
+                format!("{} names (cached {}m ago)", c.names.len(), mins)
+            } else {
+                format!(
+                    "{} names (cached {}m ago; T3 Provider update checks off)",
+                    c.names.len(),
+                    mins
+                )
+            }
         }
+        None if !t3_update_checks_enabled => "paused (T3 Provider update checks off)".to_string(),
         None if acp_config.models_dev_sync => "not cached yet".to_string(),
         None => "disabled".to_string(),
     };

@@ -12,6 +12,9 @@
 //! - Tunes `mcpExposure` by removing deferred MCP tool filtering (`delete flavor.deferMcpTools`).
 //! - Enables `quota` by attaching `ServerProvider.usageLimits` read from `<jcode_dir>/t3-quota.json`
 //!   to matching `acpRegistry` provider snapshots for T3's sidebar `/usage` panel.
+//! - Enables `providerUpdates` by attaching `ServerProvider.versionAdvisory` read from
+//!   `<jcode_dir>/t3-update.json` (gated on T3's `enableProviderUpdateChecks` setting) and wiring
+//!   `acpRegistry`'s `resolveMaintenance` to run `t3code-jcode-acp update` for standalone installs.
 
 use crate::core::asar::AsarArchive;
 use crate::core::compat::{
@@ -47,6 +50,31 @@ impl QuotaPatchContext {
             cache_path: crate::core::quota::quota_cache_path(&paths.jcode_dir),
             instance_ids: read_quota_instance_ids(&paths.t3_dir, global_enabled),
             global_enabled,
+        }
+    }
+}
+
+/// Path + provider instance IDs used by the `providerUpdates` experiment to attach
+/// `ServerProvider.versionAdvisory` and wire `resolveMaintenance` for `t3code-jcode-acp`.
+#[derive(Debug, Clone)]
+pub struct ProviderUpdatesPatchContext {
+    /// Absolute path of `<jcode_dir>/t3-update.json` refreshed by the proxy / `update` CLI.
+    pub cache_path: PathBuf,
+    /// Absolute path of `<t3_dir>/userdata/settings.json` inspected for `enableProviderUpdateChecks`.
+    pub t3_settings_path: PathBuf,
+    /// T3 `providerInstances` ids that launch `t3code-jcode-acp` with experiments enabled.
+    pub instance_ids: Vec<String>,
+}
+
+impl ProviderUpdatesPatchContext {
+    /// Builds the patch context from resolved host paths and T3 `userdata/settings.json`.
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        let cfg = read_acp_config(&paths.jcode_dir);
+        let global_enabled = cfg.experiments.enabled || cfg.experiments.provider_updates;
+        Self {
+            cache_path: crate::commands::update::update_cache_path(&paths.jcode_dir),
+            t3_settings_path: paths.t3_dir.join("userdata").join("settings.json"),
+            instance_ids: read_quota_instance_ids(&paths.t3_dir, global_enabled),
         }
     }
 }
@@ -159,14 +187,18 @@ pub struct T3PatchReport {
 
 /// Locates T3 Code's `resources/` directory containing `server.asar` (or `app.asar`).
 pub fn find_t3_resources_dir(override_dir: Option<&str>) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
     let paths = AppPaths::from_env();
+    // When an explicit override is supplied (CLI flag, config, or `T3CODE_RESOURCES_DIR`),
+    // never fall through to host-wide installation paths if that directory lacks `server.asar`.
     if let Some(dir) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(expand_home_path(dir, &paths.home_dir));
+        let resolved = expand_home_path(dir, &paths.home_dir);
+        return resolved.join("server.asar").is_file().then_some(resolved);
     }
     if let Some(env_dir) = non_empty_env("T3CODE_RESOURCES_DIR") {
-        candidates.push(expand_home_path(&env_dir, &paths.home_dir));
+        let resolved = expand_home_path(&env_dir, &paths.home_dir);
+        return resolved.join("server.asar").is_file().then_some(resolved);
     }
+    let mut candidates: Vec<PathBuf> = Vec::new();
 
     #[cfg(windows)]
     {
@@ -669,6 +701,39 @@ pub fn patch_runtime_layer_js(
     desired: &EffectiveExperiments,
     quota: Option<&QuotaPatchContext>,
 ) -> Result<String, String> {
+    let derived_updates = if desired.provider_updates {
+        quota.map(|q| {
+            let cache_path = q
+                .cache_path
+                .parent()
+                .map(|p| p.join(crate::commands::update::T3_UPDATE_CACHE_FILENAME))
+                .unwrap_or_else(|| {
+                    PathBuf::from(crate::commands::update::T3_UPDATE_CACHE_FILENAME)
+                });
+            let t3_settings_path = AppPaths::from_env()
+                .t3_dir
+                .join("userdata")
+                .join("settings.json");
+            ProviderUpdatesPatchContext {
+                cache_path,
+                t3_settings_path,
+                instance_ids: q.instance_ids.clone(),
+            }
+        })
+    } else {
+        None
+    };
+    patch_runtime_layer_js_with_updates(source, desired, quota, derived_updates.as_ref())
+}
+
+/// Patches one unpatched `runtimeLayer-*.mjs` JS source string with explicit `quota` and
+/// `providerUpdates` contexts.
+pub fn patch_runtime_layer_js_with_updates(
+    source: &str,
+    desired: &EffectiveExperiments,
+    quota: Option<&QuotaPatchContext>,
+    updates: Option<&ProviderUpdatesPatchContext>,
+) -> Result<String, String> {
     if parse_patch_marker(source).is_some() {
         return Err("Source already contains a t3jcode patch marker".to_string());
     }
@@ -822,18 +887,30 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         out = patch_scoped_limits(&out)?;
     }
 
-    // 5. Patch `quota`: inject `ServerProvider.usageLimits` read from `<jcode_dir>/t3-quota.json`
-    //    so T3's sidebar `/usage` renders J-Code + cached Antigravity bars like a built-in driver.
+    // 5. Patch `quota` and/or `providerUpdates` at T3's snapshot & maintenance entry points:
+    //    - `quota`: attach `ServerProvider.usageLimits` from `<jcode_dir>/t3-quota.json`.
+    //    - `providerUpdates`: attach `ServerProvider.versionAdvisory` from `<jcode_dir>/t3-update.json`
+    //      (honoring T3's `enableProviderUpdateChecks`) and wire `resolveMaintenance` for Update now.
     let quota_helper = if desired.quota {
         let ctx = quota.ok_or_else(|| {
             "Quota experiment needs a QuotaPatchContext (cache path + T3 provider instances)"
                 .to_string()
         })?;
-        out = patch_quota_usage_limits(&out)?;
         Some(quota_helper_js(ctx))
     } else {
         None
     };
+    let updates_helper = if desired.provider_updates {
+        let ctx = updates.ok_or_else(|| {
+            "Provider updates experiment needs a ProviderUpdatesPatchContext".to_string()
+        })?;
+        Some(provider_updates_helper_js(ctx))
+    } else {
+        None
+    };
+    if desired.quota || desired.provider_updates {
+        out = patch_snapshot_and_maintenance_hooks(&out, desired.quota, desired.provider_updates)?;
+    }
 
     // 6. Patch `AcpRegistryDriver` with `snapshotForCwd` (best-effort) so experiment instances
     //    scope project skills to each workspace `cwd` without leaking across projects or needing `/reload`.
@@ -858,6 +935,10 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         preamble.push('\n');
     }
     if let Some(helper) = quota_helper {
+        preamble.push_str(&helper);
+        preamble.push('\n');
+    }
+    if let Some(helper) = updates_helper {
         preamble.push_str(&helper);
         preamble.push('\n');
     }
@@ -891,27 +972,98 @@ const __t3jcodeQuotaFor=(__snapshot)=>{try{return __t3jcodeQuotaIds.has(__snapsh
         .replace("%IDS%", &ids)
 }
 
-/// Attaches quota `usageLimits` at both T3 snapshot entry points (managed provider + initial).
-fn patch_quota_usage_limits(source: &str) -> Result<String, String> {
+/// Builds the JS preamble helper that reads `<jcode_dir>/t3-update.json` and T3's
+/// `enableProviderUpdateChecks` setting to compute `versionAdvisory` and `resolveMaintenance`.
+fn provider_updates_helper_js(ctx: &ProviderUpdatesPatchContext) -> String {
+    let cache_literal = serde_json::to_string(&ctx.cache_path.to_string_lossy())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let settings_literal = serde_json::to_string(&ctx.t3_settings_path.to_string_lossy())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let ids = ctx
+        .instance_ids
+        .iter()
+        .map(|id| serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let template = r#"const __t3jcodeUpdateCache=%CACHE%;
+const __t3jcodeT3SettingsPath=%SETTINGS%;
+const __t3jcodeUpdateIds=new Set([%IDS%]);
+let __t3jcodeUpdateMemo={stamp:``,value:void 0};
+let __t3jcodeUpdateCheckFlagMemo={stamp:``,value:!0};
+const __t3jcodeProviderUpdateChecksEnabled=()=>{try{const __fsMod=process.getBuiltinModule?.(`node:fs`);if(!__fsMod)return !0;const __st=__fsMod.statSync(__t3jcodeT3SettingsPath);const __stamp=String(__st.mtimeMs)+`:`+String(__st.size);if(__t3jcodeUpdateCheckFlagMemo.stamp===__stamp)return __t3jcodeUpdateCheckFlagMemo.value;const __parsed=JSON.parse(__fsMod.readFileSync(__t3jcodeT3SettingsPath,`utf8`));const __val=__parsed?.enableProviderUpdateChecks!==!1;__t3jcodeUpdateCheckFlagMemo={stamp:__stamp,value:__val};return __val;}catch{return !0}};
+const __t3jcodeUpdateData=()=>{try{const __fsMod=process.getBuiltinModule?.(`node:fs`);if(!__fsMod)return void 0;const __st=__fsMod.statSync(__t3jcodeUpdateCache);const __stamp=String(__st.mtimeMs)+`:`+String(__st.size);if(__t3jcodeUpdateMemo.stamp===__stamp)return __t3jcodeUpdateMemo.value;const __parsed=JSON.parse(__fsMod.readFileSync(__t3jcodeUpdateCache,`utf8`));const __value=__parsed&&typeof __parsed.latestVersion===`string`&&__parsed.latestVersion.trim()?__parsed:void 0;__t3jcodeUpdateMemo={stamp:__stamp,value:__value};return __value;}catch{return void 0}};
+const __t3jcodeCmpSemver=(__a,__b)=>{const __p=(__v)=>{const __c=String(__v||``).trim().replace(/^[vV]/,``).split(`+`)[0];const __i=__c.indexOf(`-`);const __core=(__i>=0?__c.slice(0,__i):__c).split(`.`).map(__n=>parseInt(__n,10)||0);const __pre=__i>=0?__c.slice(__i+1):``;return[__core[0]||0,__core[1]||0,__core[2]||0,__pre]};const __pa=__p(__a),__pb=__p(__b);for(let __k=0;__k<3;__k++){if(__pa[__k]!==__pb[__k])return __pa[__k]<__pb[__k]?-1:1;}if(!__pa[3]&&!__pb[3])return 0;if(!__pa[3])return 1;if(!__pb[3])return -1;return __pa[3]<__pb[3]?-1:__pa[3]>__pb[3]?1:0;};
+const __t3jcodeVersionAdvisoryFor=(__s)=>{try{if(!__s||!__t3jcodeUpdateIds.has(__s.instanceId)||!__s.enabled||!__s.installed)return void 0;const __curVer=typeof __s.installedVersion===`string`&&__s.installedVersion.trim()?__s.installedVersion.trim():typeof __s.version===`string`&&__s.version.trim()?__s.version.trim():null;if(!__t3jcodeProviderUpdateChecksEnabled()){return{status:`unknown`,currentVersion:__curVer,latestVersion:null,updateCommand:null,canUpdate:!1,canInstallVersion:!1,checkedAt:__s.checkedAt??null,message:null};}const __u=__t3jcodeUpdateData();if(!__u||!__curVer)return void 0;const __latest=__u.latestVersion.trim();const __behind=__t3jcodeCmpSemver(__curVer,__latest)<0;const __canUpdate=Boolean(__u.canUpdate);const __cmd=__u.updateCommand??__u.manualCommand??null;const __msg=__behind?(__canUpdate?`Install the update now or review provider settings.`:`A newer version (v`+__latest+`) is available. Update manually with your package manager.`):null;return{status:__behind?`behind_latest`:`current`,currentVersion:__curVer,latestVersion:__latest,updateCommand:__cmd,canUpdate:__canUpdate,canInstallVersion:!1,checkedAt:__u.checkedAt??__s.checkedAt??null,message:__msg};}catch{return void 0}};
+const __t3jcodeApplyVersionAdvisory=(__s)=>{const __va=__t3jcodeVersionAdvisoryFor(__s);if(!__va)return __s;const __c=__s?.versionAdvisory;if(__c&&__c.status===__va.status&&__c.currentVersion===__va.currentVersion&&__c.latestVersion===__va.latestVersion&&__c.canUpdate===__va.canUpdate&&__c.updateCommand===__va.updateCommand&&__c.checkedAt===__va.checkedAt)return __s;return{...__s,versionAdvisory:__va};};
+const __t3jcodeMaintenanceFor=(__input,__fallback)=>{try{if(!__input||!__t3jcodeUpdateIds.has(__input.instanceId)||!__t3jcodeProviderUpdateChecksEnabled())return __fallback;const __u=__t3jcodeUpdateData();const __exe=typeof __input?.settings?.commandPath===`string`&&__input.settings.commandPath.trim()?__input.settings.commandPath.trim():null;const __update=__u?.canUpdate&&__exe?{command:__u.updateCommand||(__exe+` update`),executable:__exe,args:[`update`],lockKey:`t3code-jcode-acp:`+__exe,env:__input.environment}:null;return{...__fallback,latestVersion:__u?.latestVersion??null,latestVersionCacheKey:`t3code-jcode-acp-github-release`,installPath:__exe??void 0,manualCommand:__u?.manualCommand??void 0,update:__update};}catch{return __fallback}};"#;
+    template
+        .replace("%CACHE%", &cache_literal)
+        .replace("%SETTINGS%", &settings_literal)
+        .replace("%IDS%", &ids)
+}
+
+/// Attaches `quota` (`usageLimits`) and/or `providerUpdates` (`versionAdvisory` + `resolveMaintenance`)
+/// at T3's managed-provider snapshot and maintenance entry points.
+fn patch_snapshot_and_maintenance_hooks(
+    source: &str,
+    enable_quota: bool,
+    enable_updates: bool,
+) -> Result<String, String> {
     let with_re =
         Regex::new(r"function withUsageLimits\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{if\(")
             .map_err(|e| e.to_string())?;
     let out = replace_unique(source, "with_usage_limits", &with_re, |caps| {
-        format!(
-            "function withUsageLimits({e},{t}){{const __q=__t3jcodeQuotaFor({e});if(__q){t}=__q;if(",
-            e = &caps[1],
-            t = &caps[2]
-        )
+        let e = &caps[1];
+        let t = &caps[2];
+        let mut injected = String::new();
+        if enable_quota {
+            injected.push_str(&format!("const __q=__t3jcodeQuotaFor({e});if(__q){t}=__q;"));
+        }
+        if enable_updates {
+            injected.push_str(&format!("{e}=__t3jcodeApplyVersionAdvisory({e});"));
+        }
+        format!("function withUsageLimits({e},{t}){{{injected}if(")
     })?;
-    let init_re = Regex::new(r"initialSnapshot:\(\)=>([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)")
-        .map_err(|e| e.to_string())?;
-    replace_unique(&out, "initial_snapshot_quota", &init_re, |caps| {
-        format!(
-            "initialSnapshot:()=>{{const __s={f}({a});const __q=__t3jcodeQuotaFor(__s);return __q?{{...__s,usageLimits:__q}}:__s}}",
-            f = &caps[1],
-            a = &caps[2]
+
+    if enable_updates {
+        // Ref: refs/t3code/main/packages/provider-acp-registry/src/server/driver.ts (resolveMaintenance + initialSnapshot)
+        let maint_init_re = Regex::new(
+            r"resolveMaintenance:\(\)=>([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)([^}]{0,400}?)initialSnapshot:\(\)=>([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)",
         )
-    })
+        .map_err(|e| e.to_string())?;
+        replace_unique(
+            &out,
+            "acp_maintenance_and_initial_snapshot",
+            &maint_init_re,
+            |caps| {
+                let eff_fn = &caps[1];
+                let maint_var = &caps[2];
+                let mid = &caps[3];
+                let init_fn = &caps[4];
+                let init_arg = &caps[5];
+                let mut init_body = format!("let __s={init_fn}({init_arg});");
+                if enable_quota {
+                    init_body.push_str(
+                        "const __q=__t3jcodeQuotaFor(__s);if(__q)__s={...__s,usageLimits:__q};",
+                    );
+                }
+                init_body.push_str("__s=__t3jcodeApplyVersionAdvisory(__s);return __s");
+                format!(
+                    "resolveMaintenance:()=>{eff_fn}(__t3jcodeMaintenanceFor({init_arg},{maint_var})){mid}initialSnapshot:()=>{{{init_body}}}"
+                )
+            },
+        )
+    } else {
+        let init_re = Regex::new(r"initialSnapshot:\(\)=>([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)")
+            .map_err(|e| e.to_string())?;
+        replace_unique(&out, "initial_snapshot_quota", &init_re, |caps| {
+            format!(
+                "initialSnapshot:()=>{{const __s={f}({a});const __q=__t3jcodeQuotaFor(__s);return __q?{{...__s,usageLimits:__q}}:__s}}",
+                f = &caps[1],
+                a = &caps[2]
+            )
+        })
+    }
 }
 
 /// Applies expanded ACP bounds (`1024` models, `256` choices, `32` descriptors) within the exact
@@ -1205,8 +1357,15 @@ pub fn apply_t3_patch(
         (bak_archive, bak_text, false)
     };
 
-    let quota_ctx = QuotaPatchContext::from_paths(&AppPaths::from_env());
-    let patched_text = patch_runtime_layer_js(&source_text, desired, Some(&quota_ctx))?;
+    let app_paths = AppPaths::from_env();
+    let quota_ctx = QuotaPatchContext::from_paths(&app_paths);
+    let updates_ctx = ProviderUpdatesPatchContext::from_paths(&app_paths);
+    let patched_text = patch_runtime_layer_js_with_updates(
+        &source_text,
+        desired,
+        Some(&quota_ctx),
+        Some(&updates_ctx),
+    )?;
     let desired_caps: Vec<String> = desired
         .active_feature_tags()
         .into_iter()
@@ -1380,8 +1539,15 @@ fn apply_t3_sea_patch(
 
     let slot_len = usize::try_from(span.len)
         .map_err(|_| "SEA runtimeLayer asset length overflows usize".to_string())?;
-    let quota_ctx = QuotaPatchContext::from_paths(&AppPaths::from_env());
-    let patched_text = patch_runtime_layer_js(&source_text, desired, Some(&quota_ctx))?;
+    let app_paths = AppPaths::from_env();
+    let quota_ctx = QuotaPatchContext::from_paths(&app_paths);
+    let updates_ctx = ProviderUpdatesPatchContext::from_paths(&app_paths);
+    let patched_text = patch_runtime_layer_js_with_updates(
+        &source_text,
+        desired,
+        Some(&quota_ctx),
+        Some(&updates_ctx),
+    )?;
     let fitted_bytes = fit_exact_byte_len(&patched_text, slot_len)?;
 
     let mut warnings: Vec<String> = Vec::new();

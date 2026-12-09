@@ -527,7 +527,12 @@ pub fn spawn_detached_t3_restart(override_dir: Option<&str>, apply: bool) -> Res
     if apply {
         args.push("--apply".to_string());
     }
-    if let Some(dir) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
+    let effective_override = override_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::core::paths::non_empty_env("T3CODE_RESOURCES_DIR"));
+    if let Some(dir) = effective_override.as_deref() {
         args.push("--t3-resources-dir".to_string());
         args.push(dir.to_string());
     }
@@ -620,8 +625,8 @@ fn print_experiments_help() {
 
 Usage:
   t3code-jcode-acp experiments [status]
-  t3code-jcode-acp experiments enable <all|subagents|subproviders|limits|mcp|quota|autopatch|autorestart>
-  t3code-jcode-acp experiments disable <all|subagents|subproviders|limits|mcp|quota|autopatch|autorestart>
+  t3code-jcode-acp experiments enable <all|subagents|subproviders|limits|mcp|quota|updates|autopatch|autorestart>
+  t3code-jcode-acp experiments disable <all|subagents|subproviders|limits|mcp|quota|updates|autopatch|autorestart>
   t3code-jcode-acp experiments apply [--all] [--t3-resources-dir <dir>] [--restart|--no-restart] [--dry-run]
   t3code-jcode-acp experiments revert [--t3-resources-dir <dir>] [--restart|--no-restart] [--dry-run]
   t3code-jcode-acp experiments restart [--apply] [--t3-resources-dir <dir>]
@@ -635,6 +640,7 @@ Flags:
   limits         Expand T3 acpRegistry bounds (1024 models, 256 choices, 32 descriptors)
   mcp            Tune T3 MCP exposure (disable deferred proxy filtering for full tools)
   quota          Expose J-Code / cached Antigravity quota bars in T3 sidebar /usage
+  updates        Expose Provider update checks & one-click Update now in T3 Settings
   autopatch      Auto-patch T3 server.asar on --experiment launch when missing or stale
   autorestart    Auto-patch & restart T3 Code once per build on launch (falls back to prompt)
   all            Enable/disable all flags above (except autorestart, which stays opt-in)
@@ -683,6 +689,10 @@ fn print_experiments_status(paths: &AppPaths) {
         if eff.mcp_exposure { "on" } else { "off" }
     );
     println!("quota:            {}", if eff.quota { "on" } else { "off" });
+    println!(
+        "providerUpdates:  {}",
+        if eff.provider_updates { "on" } else { "off" }
+    );
     println!(
         "autoPatch:        {}",
         if eff.auto_patch { "on" } else { "off" }

@@ -548,6 +548,19 @@ pub async fn refresh_models_dev_cache(
 static IN_FLIGHT_REFRESHES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Schedules a non-blocking `models.dev` cache refresh on Tokio if both `config.models_dev_sync`
+/// and T3 Code's `enableProviderUpdateChecks` setting are enabled and the cache is stale/missing.
+pub fn maybe_background_refresh_models_dev_for_t3(
+    config: &AcpConfig,
+    jcode_dir: &Path,
+    t3_dir: &Path,
+) {
+    if !crate::core::config::read_t3_provider_update_checks_enabled(t3_dir) {
+        return;
+    }
+    maybe_background_refresh_models_dev(config, jcode_dir);
+}
+
 /// Schedules a non-blocking `models.dev` cache refresh on Tokio if enabled and stale/missing.
 ///
 /// Returns immediately when `config.models_dev_sync` is `false`, when a non-empty cache newer

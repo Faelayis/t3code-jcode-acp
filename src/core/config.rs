@@ -33,6 +33,9 @@ pub struct ExperimentsConfig {
     /// Expose J-Code / cached Antigravity quota limits in T3 Code's `/usage` panel.
     #[serde(default)]
     pub quota: bool,
+    /// Expose `t3code-jcode-acp` update advisories and one-click Update now / Update all in T3 Code.
+    #[serde(default)]
+    pub provider_updates: bool,
     /// Automatically patch T3 `server.asar` on `--experiment` launch when missing or stale.
     #[serde(default)]
     pub auto_patch: bool,
@@ -53,6 +56,7 @@ impl ExperimentsConfig {
             && !self.acp_limits
             && !self.mcp_exposure
             && !self.quota
+            && !self.provider_updates
             && !self.auto_patch
             && !self.auto_restart
             && self.t3_resources_dir.is_none()
@@ -66,6 +70,7 @@ impl ExperimentsConfig {
         self.acp_limits = true;
         self.mcp_exposure = true;
         self.quota = true;
+        self.provider_updates = true;
         self.auto_patch = true;
     }
 
@@ -77,6 +82,7 @@ impl ExperimentsConfig {
         self.acp_limits = false;
         self.mcp_exposure = false;
         self.quota = false;
+        self.provider_updates = false;
         self.auto_patch = false;
         self.auto_restart = false;
     }
@@ -89,6 +95,7 @@ impl ExperimentsConfig {
             acp_limits: self.enabled || self.acp_limits,
             mcp_exposure: self.enabled || self.mcp_exposure,
             quota: self.enabled || self.quota,
+            provider_updates: self.enabled || self.provider_updates,
             auto_patch: self.enabled || self.auto_patch || self.auto_restart,
             auto_restart: self.auto_restart,
             t3_resources_dir: self
@@ -109,6 +116,7 @@ impl ExperimentsConfig {
         self.acp_limits = eff.acp_limits;
         self.mcp_exposure = eff.mcp_exposure;
         self.quota = eff.quota;
+        self.provider_updates = eff.provider_updates;
         self.auto_patch = eff.auto_patch;
         self.auto_restart = eff.auto_restart;
         self.enabled = eff.all_features_enabled() && eff.auto_patch;
@@ -130,6 +138,8 @@ pub struct EffectiveExperiments {
     pub mcp_exposure: bool,
     /// Expose J-Code / cached Antigravity quota limits in T3 Code's `/usage` panel.
     pub quota: bool,
+    /// Expose `t3code-jcode-acp` update advisories and one-click Update now / Update all in T3 Code.
+    pub provider_updates: bool,
     /// Auto-patch T3 `server.asar` when launching with experiments active.
     pub auto_patch: bool,
     /// Auto-patch and restart T3 Code once per T3 build when launching unpatched.
@@ -141,7 +151,12 @@ pub struct EffectiveExperiments {
 impl EffectiveExperiments {
     /// Returns `true` if any T3-facing experiment feature is enabled.
     pub fn needs_asar_patch(&self) -> bool {
-        self.subagents || self.sub_providers || self.acp_limits || self.mcp_exposure || self.quota
+        self.subagents
+            || self.sub_providers
+            || self.acp_limits
+            || self.mcp_exposure
+            || self.quota
+            || self.provider_updates
     }
 
     /// Returns `true` if any experiment flag (including `auto_patch` / `auto_restart`) is enabled.
@@ -149,18 +164,24 @@ impl EffectiveExperiments {
         self.needs_asar_patch() || self.auto_patch || self.auto_restart
     }
 
-    /// Returns `true` if all five T3 feature experiments are enabled.
+    /// Returns `true` if all six T3 feature experiments are enabled.
     pub fn all_features_enabled(&self) -> bool {
-        self.subagents && self.sub_providers && self.acp_limits && self.mcp_exposure && self.quota
+        self.subagents
+            && self.sub_providers
+            && self.acp_limits
+            && self.mcp_exposure
+            && self.quota
+            && self.provider_updates
     }
 
-    /// Sets all six experiment flags at once.
+    /// Sets all seven experiment flags at once.
     pub fn set_all(&mut self, val: bool) {
         self.subagents = val;
         self.sub_providers = val;
         self.acp_limits = val;
         self.mcp_exposure = val;
         self.quota = val;
+        self.provider_updates = val;
         self.auto_patch = val;
         if !val {
             self.auto_restart = false;
@@ -184,6 +205,9 @@ impl EffectiveExperiments {
         }
         if self.sub_providers {
             out.push("subproviders");
+        }
+        if self.provider_updates {
+            out.push("updates");
         }
         out
     }
@@ -213,6 +237,8 @@ impl EffectiveExperiments {
                 "limit" | "limits" | "acp-limits" | "acplimits" => self.acp_limits = val,
                 "mcp" | "mcp-exposure" | "mcpexposure" | "tools" => self.mcp_exposure = val,
                 "quota" | "usage" | "usage-limits" | "usagelimits" => self.quota = val,
+                "update" | "updates" | "provider-update" | "provider-updates"
+                | "providerupdates" => self.provider_updates = val,
                 "autopatch" | "auto-patch" | "patch" | "asar" => self.auto_patch = val,
                 "autorestart" | "auto-restart" | "restart" => {
                     self.auto_restart = val;
@@ -464,6 +490,24 @@ pub fn update_acp_config(patch: AcpConfigPatch, jcode_dir: &Path) -> std::io::Re
     };
     write_acp_config(&next, jcode_dir)?;
     Ok(next)
+}
+
+/// Reads T3 Code's `enableProviderUpdateChecks` setting from `<t3_dir>/userdata/settings.json`.
+///
+/// Defaults to `true` when the file is missing, unreadable, malformed, or omits the key,
+/// matching T3 Code's `DEFAULT_SERVER_SETTINGS.enableProviderUpdateChecks`.
+pub fn read_t3_provider_update_checks_enabled(t3_dir: &Path) -> bool {
+    // Ref: refs/t3code/main/packages/contracts/src/settings.ts (enableProviderUpdateChecks default true)
+    let settings_path = t3_dir.join("userdata").join("settings.json");
+    let Ok(raw) = fs::read_to_string(&settings_path) else {
+        return true;
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    root.get("enableProviderUpdateChecks")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
 }
 
 /// Returns the modification timestamp of `path` in milliseconds since `UNIX_EPOCH`, or `0` if missing.

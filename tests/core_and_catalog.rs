@@ -50,8 +50,9 @@ use t3code_jcode_acp::core::providers::{
 };
 use t3code_jcode_acp::core::sea::{SeaArchive, fit_exact_byte_len, write_minimal_sea_elf};
 use t3code_jcode_acp::core::t3_patch::{
-    QuotaPatchContext, T3PatchState, apply_t3_patch, inspect_t3_patch, parse_patch_marker,
-    patch_model_picker_model_icons, patch_runtime_layer_js, revert_t3_patch,
+    ProviderUpdatesPatchContext, QuotaPatchContext, T3PatchState, apply_t3_patch, inspect_t3_patch,
+    parse_patch_marker, patch_model_picker_model_icons, patch_runtime_layer_js,
+    patch_runtime_layer_js_with_updates, revert_t3_patch,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -1674,7 +1675,7 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
         "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
         "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
         "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
-        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Sde,getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
+        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Q(Sde),getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
         r#"const B7=/(?:^|[\s\0])--remote-debugging-port=/;"#
     );
     let side_file = b"hello-unchanged-bytes";
@@ -1708,6 +1709,7 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
             "quota".to_string(),
             "subagents".to_string(),
             "subproviders".to_string(),
+            "updates".to_string(),
         ])
     );
 
@@ -1740,10 +1742,11 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
             "quota".to_string(),
             "subagents".to_string(),
             "subproviders".to_string(),
+            "updates".to_string(),
         ])
     );
     assert!(patched_js.contains(
-        r#"T3CODE_JCODE_PATCHED_CAPS:"limits,mcp,quota,subagents,subproviders,portdiscovery""#
+        r#"T3CODE_JCODE_PATCHED_CAPS:"limits,mcp,quota,subagents,subproviders,updates,portdiscovery""#
     ));
     assert!(patched_js.contains(r#"agy(?:\.exe)?["']?[\s\0]+acp"#));
     assert!(!patched_js.contains(r#"/(?:^|[\s\0])--remote-debugging-port=/"#));
@@ -1756,7 +1759,9 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     assert!(patched_js.contains("__t3jcodeQuotaFor"));
     assert!(patched_js.contains("t3-quota.json"));
     assert!(patched_js.contains("const __q=__t3jcodeQuotaFor(e);if(__q)t=__q;"));
-    assert!(patched_js.contains("initialSnapshot:()=>{const __s=Ub(x);"));
+    assert!(patched_js.contains("t3-update.json"));
+    assert!(patched_js.contains("__t3jcodeMaintenanceFor(x,Sde)"));
+    assert!(patched_js.contains("initialSnapshot:()=>{let __s=Ub(x);"));
 
     // Revert must restore exact original bytes.
     let reverted = revert_t3_patch(Some(&res_str), false).unwrap();
@@ -1805,7 +1810,7 @@ fn synthetic_runtime_with_workspace_skills() -> &'static str {
         "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
         "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
         "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
-        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Sde,getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
+        "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Q(Sde),getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
         "const builtIn={snapshotForCwd:e=>t(e).pipe(mapFn(restamp))};",
         "function makeAcpDriver(st){return{instanceId:i,driverKind:d,continuationIdentity:c,displayName:n,accentColor:a,enabled:e,auth:u,snapshot:{...s,refresh:r},invalidateCaches:v,textGeneration:yield*tg({instanceId:i,settings:st,})}}"
     )
@@ -1826,6 +1831,8 @@ fn t3_patch_regex_patterns_and_drift_failures() {
     let patched = patch_runtime_layer_js(base, &all, Some(&quota)).unwrap();
     assert!(patched.contains("__t3jcodeMergeWorkspaceSkills"));
     assert!(patched.contains("snapshotForCwd:__cwd=>s.getSnapshot.pipe(mapFn("));
+    assert!(patched.contains("__t3jcodeMaintenanceFor(x,Sde)"));
+    assert!(patched.contains("__t3jcodeApplyVersionAdvisory("));
 
     // Removing best-effort `snapshotForCwd` anchor must still succeed cleanly.
     let no_ws = base.replace("snapshotForCwd:e=>t(e).pipe(mapFn(restamp))", "noop:1");
@@ -1881,6 +1888,85 @@ fn t3_patch_regex_patterns_and_drift_failures() {
     );
     assert!(patched_limits.contains("===1024"));
     assert!(!patched_limits.contains("__t3jcodeQuotaFor"));
+    assert!(!patched_limits.contains("__t3jcodeMaintenanceFor"));
+
+    // Provider-updates-only patch attaches `versionAdvisory` + `resolveMaintenance` without quota.
+    let updates_only = EffectiveExperiments {
+        provider_updates: true,
+        ..EffectiveExperiments::default()
+    };
+    let updates_ctx = ProviderUpdatesPatchContext {
+        cache_path: PathBuf::from("/tmp/t3-update.json"),
+        t3_settings_path: PathBuf::from("/tmp/settings.json"),
+        instance_ids: vec!["jcode".to_string()],
+    };
+    let patched_updates =
+        patch_runtime_layer_js_with_updates(base, &updates_only, None, Some(&updates_ctx)).unwrap();
+    assert_eq!(
+        parse_patch_marker(&patched_updates),
+        Some(vec!["updates".to_string()])
+    );
+    assert!(patched_updates.contains("__t3jcodeMaintenanceFor(x,Sde)"));
+    assert!(patched_updates.contains("__t3jcodeApplyVersionAdvisory("));
+    assert!(!patched_updates.contains("__t3jcodeQuotaFor"));
+}
+
+#[test]
+fn t3_provider_update_checks_setting_and_snapshot_roundtrip() {
+    use t3code_jcode_acp::commands::update::{
+        InstallMethod, JsPackageManager, JsRegistry, build_update_snapshot, load_update_snapshot,
+        save_update_snapshot,
+    };
+    use t3code_jcode_acp::core::config::read_t3_provider_update_checks_enabled;
+
+    let tmp = make_temp_dir("provider-update-checks");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+
+    // Missing settings.json defaults to true (matching T3 Code's default).
+    assert!(read_t3_provider_update_checks_enabled(&t3_dir));
+
+    // Omitted key defaults to true.
+    let settings_path = t3_dir.join("userdata").join("settings.json");
+    fs::write(&settings_path, r#"{"providerInstances":{}}"#).unwrap();
+    assert!(read_t3_provider_update_checks_enabled(&t3_dir));
+
+    // Explicit false disables update checks; explicit true re-enables them.
+    fs::write(&settings_path, r#"{"enableProviderUpdateChecks":false}"#).unwrap();
+    assert!(!read_t3_provider_update_checks_enabled(&t3_dir));
+    fs::write(&settings_path, r#"{"enableProviderUpdateChecks":true}"#).unwrap();
+    assert!(read_t3_provider_update_checks_enabled(&t3_dir));
+
+    // Standalone install produces can_update = true and `t3code-jcode-acp update`.
+    let standalone = build_update_snapshot("0.3.2", "v0.3.3", &InstallMethod::Standalone, false);
+    assert!(standalone.can_update);
+    assert_eq!(standalone.current_version, "0.3.2");
+    assert_eq!(standalone.latest_version, "0.3.3");
+    assert_eq!(
+        standalone.update_command.as_deref(),
+        Some("t3code-jcode-acp update")
+    );
+    assert!(standalone.manual_command.is_none());
+
+    // Package-managed install produces can_update = false and a manual upgrade command.
+    let managed = build_update_snapshot(
+        "0.3.2",
+        "0.3.3",
+        &InstallMethod::JsPackageManager {
+            manager: JsPackageManager::Bun,
+            package_name: "t3code-jcode-acp".to_string(),
+            registry: JsRegistry::Npmjs,
+        },
+        false,
+    );
+    assert!(!managed.can_update);
+    assert!(managed.manual_command.is_some());
+
+    save_update_snapshot(&jcode_dir, &standalone).unwrap();
+    let loaded = load_update_snapshot(&jcode_dir).unwrap();
+    assert_eq!(loaded, standalone);
 }
 
 #[test]
@@ -2282,7 +2368,7 @@ fn sea_round_trip_exact_size_patch_and_revert() {
 
     // Include realistic `/* @__PURE__ */` annotations so exact-size fitting reclaims space
     // without growing the ELF `.note.node.sea` section.
-    let pure_padding = "const __p=/* @__PURE__ */new Set();\n".repeat(400);
+    let pure_padding = "const __p=/* @__PURE__ */new Set();\n".repeat(700);
     let runtime_js = format!(
         "{pure_padding}{}const B7=/(?:^|[\\s\\0])--remote-debugging-port=/;",
         synthetic_runtime_with_workspace_skills()
@@ -2330,7 +2416,7 @@ fn sea_round_trip_exact_size_patch_and_revert() {
     let patched_js =
         String::from_utf8(sea.read_asset("runtimeLayer-TEST.mjs").unwrap().unwrap()).unwrap();
     assert!(patched_js.contains(
-        r#"T3CODE_JCODE_PATCHED_CAPS:"limits,mcp,quota,subagents,subproviders,portdiscovery""#
+        r#"T3CODE_JCODE_PATCHED_CAPS:"limits,mcp,quota,subagents,subproviders,updates,portdiscovery""#
     ));
     assert!(patched_js.contains(r#"agy(?:\.exe)?["']?[\s\0]+acp"#));
     assert!(patched_js.contains("__t3jcodeMergeWorkspaceSkills"));
