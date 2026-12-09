@@ -2179,6 +2179,7 @@ fn quota_parse_and_cache_round_trip() {
     let empty = T3UsageLimitsSnapshot {
         checked_at: now.to_rfc3339(),
         windows: Vec::new(),
+        accounts: Vec::new(),
         unavailable: None,
     };
     write_quota_cache(&tmp, &empty).unwrap();
@@ -2187,6 +2188,7 @@ fn quota_parse_and_cache_round_trip() {
     let snapshot = T3UsageLimitsSnapshot {
         checked_at: now.to_rfc3339(),
         windows: windows.clone(),
+        accounts: Vec::new(),
         unavailable: None,
     };
     write_quota_cache(&tmp, &snapshot).unwrap();
@@ -2704,6 +2706,7 @@ fn quota_filters_by_selected_antigravity_and_oauth_accounts() {
                     window_duration_mins: Some(300),
                 },
             ],
+            accounts: Vec::new(),
             unavailable: None,
         },
     )
@@ -2733,4 +2736,49 @@ fn quota_filters_by_selected_antigravity_and_oauth_accounts() {
     assert_eq!(wins[1]["modelIds"], json!(["gemini-4-hydrogen"]));
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parse_jcode_usage_to_accounts_pools_canonical_ids_and_skips_antigravity() {
+    use chrono::Utc;
+    use t3code_jcode_acp::core::quota::parse_jcode_usage_to_accounts;
+
+    let raw = "\
+OpenCode Go (API key)
+---------------------
+Key status: valid
+Local spend (this machine): $0.05 all-time
+
+OpenAI - work (a***@work.com) ✦
+-------------------------------
+Monthly window: ████░░░░░░░░░░░  26% (resets in 24d 3h)
+Plan: plus
+
+OpenAI - personal (b***@me.com)
+-------------------------------
+Monthly window: ██████████░░░░░  65% (resets in 10d)
+Plan: free
+
+Anthropic (Claude)
+------------------
+5-hour window:  ██░░░░░░░░░░░░░  15% (resets in 2h 30m)
+Account label: default
+Plan: pro
+
+Antigravity
+-----------
+5-hour window:  █████░░░░░░░░░░  30%
+";
+    let accounts = parse_jcode_usage_to_accounts(raw, Utc::now());
+    assert_eq!(accounts.len(), 3);
+    assert_eq!(accounts[0].display_name, "OpenAI (work)");
+    assert_eq!(accounts[0].plan.as_deref(), Some("plus"));
+    assert_eq!(accounts[0].windows[0].id, "jcode-openai-monthly");
+    assert_eq!(accounts[1].display_name, "OpenAI (personal)");
+    assert_eq!(accounts[1].plan.as_deref(), Some("free"));
+    // Both OpenAI accounts share the same canonical window ID so T3 pools them into one bar.
+    assert_eq!(accounts[1].windows[0].id, "jcode-openai-monthly");
+    assert_eq!(accounts[2].display_name, "Claude (default)");
+    assert_eq!(accounts[2].plan.as_deref(), Some("pro"));
+    assert_eq!(accounts[2].windows[0].id, "jcode-claude-5-hour");
 }

@@ -85,6 +85,24 @@ pub struct T3UsageUnavailable {
     pub message: Option<String>,
 }
 
+/// Per-account quota snapshot for J-Code's native/OAuth accounts (non-Antigravity),
+/// surfaced by T3 Code's pooled `/usage` view under `ACP Registry`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct T3QuotaAccount {
+    /// Stable per-account identifier (e.g. `"openai:default"`, `"claude:work"`).
+    pub id: String,
+    /// Human-readable label shown on T3's pooled `/usage` segment bar (e.g. `"OpenAI (default)"`).
+    pub display_name: String,
+    /// Optional subscription plan label parsed from `Plan: ...`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Quota windows for this account using canonical per-provider window IDs so accounts of the
+    /// same provider pool into one segmented bar.
+    #[serde(default)]
+    pub windows: Vec<T3UsageWindow>,
+}
+
 /// Full `ServerProviderUsageLimits` JSON payload printed by `t3code-jcode-acp quota-snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +112,9 @@ pub struct T3UsageLimitsSnapshot {
     /// Quota windows combined from `jcode usage --no-update` and cached Antigravity limits.
     #[serde(default)]
     pub windows: Vec<T3UsageWindow>,
+    /// Per-account non-Antigravity breakdown for T3's pooled `/usage` view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<T3QuotaAccount>,
     /// Present only when `windows` is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<T3UsageUnavailable>,
@@ -345,7 +366,24 @@ fn attach_window_model_ids(
             }
         }
         if !matched.is_empty() {
-            w.model_ids = Some(matched);
+            let wid = w.id.to_ascii_lowercase();
+            let scoped: Vec<String> = if wid.starts_with("ag-gemini") || wid.starts_with("gemini-")
+            {
+                matched
+                    .iter()
+                    .filter(|m| m.to_ascii_lowercase().starts_with("gemini"))
+                    .cloned()
+                    .collect()
+            } else if wid.starts_with("ag-3p") || wid.starts_with("3p-") {
+                matched
+                    .iter()
+                    .filter(|m| !m.to_ascii_lowercase().starts_with("gemini"))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            w.model_ids = Some(if scoped.is_empty() { matched } else { scoped });
         }
     }
 }
@@ -464,6 +502,154 @@ pub fn parse_jcode_usage_to_windows_for_accounts(
     windows
 }
 
+/// Extracts an OAuth account label from a multi-account heading like
+/// `"Anthropic - work (a***@b.com) ✦"` -> `Some("work")`.
+fn extract_heading_account_label(heading: &str) -> Option<String> {
+    let (_, tail) = heading.split_once(" - ")?;
+    let tail = tail.trim().trim_end_matches('✦').trim();
+    let label = match tail.rfind(" (") {
+        Some(idx) if tail.ends_with(')') => tail[..idx].trim(),
+        _ => tail,
+    };
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+/// Parses plain-text `jcode usage --no-update` output into per-account quota snapshots
+/// (excluding `Antigravity`, which T3 Code already pools natively in its own `/usage` section).
+///
+/// Each account uses canonical window IDs (`jcode-{section_slug}-{window_slug}`) so multiple
+/// accounts under the same provider pool into a single segmented bar in T3 Code's `/usage` view.
+pub fn parse_jcode_usage_to_accounts(raw: &str, now: DateTime<Utc>) -> Vec<T3QuotaAccount> {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+
+    struct PendingSection {
+        heading: String,
+        account_label: Option<String>,
+        plan: Option<String>,
+        windows: Vec<T3UsageWindow>,
+        seen_ids: HashSet<String>,
+    }
+
+    let mut sections: Vec<PendingSection> = Vec::new();
+    let mut skip_underline_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if skip_underline_idx == Some(idx) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && let Some(next_line) = lines.get(idx + 1)
+        {
+            let next_trimmed = next_line.trim();
+            if next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '-') {
+                sections.push(PendingSection {
+                    heading: trimmed.to_string(),
+                    account_label: extract_heading_account_label(trimmed),
+                    plan: None,
+                    windows: Vec::new(),
+                    seen_ids: HashSet::new(),
+                });
+                skip_underline_idx = Some(idx + 1);
+                continue;
+            }
+        }
+
+        let Some(sec) = sections.last_mut() else {
+            continue;
+        };
+        if sec.heading.trim().eq_ignore_ascii_case("antigravity") {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if !val.is_empty() {
+                if key.eq_ignore_ascii_case("account label") && sec.account_label.is_none() {
+                    sec.account_label = Some(val.to_string());
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("plan") && sec.plan.is_none() {
+                    sec.plan = Some(val.to_string());
+                    continue;
+                }
+            }
+        }
+        if !contains_bar_glyph(trimmed) {
+            continue;
+        }
+        let Some((raw_label, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let Some(pct_caps) = PERCENT_RE.captures(rest) else {
+            continue;
+        };
+        let Ok(raw_pct) = pct_caps[1].parse::<f64>() else {
+            continue;
+        };
+        if !raw_pct.is_finite() {
+            continue;
+        }
+        let used_percent = raw_pct.clamp(0.0, 100.0);
+        let resets_at = RESETS_IN_RE.captures(rest).and_then(|caps| {
+            let secs = parse_reset_duration_secs(&caps[1])?;
+            let dt = now + ChronoDuration::seconds(secs);
+            Some(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+        });
+
+        let (prefix, section_slug, provider_id) = classify_usage_section(&sec.heading);
+        let (kind, window_duration_mins, clean_label) = classify_window_label(raw_label);
+        let window_slug = slugify_id(&clean_label);
+        let id = unique_window_id(
+            format!("jcode-{section_slug}-{window_slug}"),
+            &mut sec.seen_ids,
+        );
+        let label = format!("{prefix} · {clean_label}");
+
+        sec.windows.push(T3UsageWindow {
+            id,
+            kind: kind.to_string(),
+            label,
+            model_ids: None,
+            provider_ids: provider_id.map(|p| vec![p.to_string()]),
+            used_percent,
+            resets_at,
+            window_duration_mins,
+        });
+    }
+
+    let mut seen_account_ids: HashSet<String> = HashSet::new();
+    let mut accounts = Vec::new();
+    for sec in sections {
+        if sec.windows.is_empty() {
+            continue;
+        }
+        let (prefix, section_slug, _) = classify_usage_section(&sec.heading);
+        let display_name = match sec.account_label.as_deref() {
+            Some(label) if !label.is_empty() => format!("{prefix} ({label})"),
+            _ => prefix,
+        };
+        let label_slug = sec
+            .account_label
+            .as_deref()
+            .map(slugify_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slugify_id(&sec.heading));
+        let id = unique_window_id(
+            format!("{section_slug}:{label_slug}"),
+            &mut seen_account_ids,
+        );
+        accounts.push(T3QuotaAccount {
+            id,
+            display_name,
+            plan: sec.plan,
+            windows: sec.windows,
+        });
+    }
+    accounts
+}
+
 /// Converts cached Antigravity windows for the active profile into T3 quota windows.
 pub fn collect_cached_antigravity_windows(
     paths: &AppPaths,
@@ -542,11 +728,10 @@ fn ag_window_to_t3_window(
     seen_ids: &mut HashSet<String>,
 ) -> T3UsageWindow {
     let raw_label = w.label.unwrap_or_else(|| w.id.clone());
-    let label = if raw_label.to_ascii_lowercase().starts_with("antigravity") {
-        raw_label
-    } else {
-        format!("Antigravity · {raw_label}")
-    };
+    let label = raw_label
+        .strip_prefix("Antigravity · ")
+        .unwrap_or(&raw_label)
+        .to_string();
     let id = unique_window_id(format!("ag-{}", slugify_id(&w.id)), seen_ids);
     let kind = w.kind.unwrap_or_else(|| "other".to_string());
     let kind = match kind.as_str() {
@@ -609,11 +794,12 @@ pub async fn build_quota_snapshot_for_account(
 ) -> T3UsageLimitsSnapshot {
     let now = Utc::now();
     let checked_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let mut windows = match run_jcode_usage_no_update(paths).await {
-        Some(raw) => {
-            parse_jcode_usage_to_windows_for_accounts(&raw, now, &filter.oauth_account_by_provider)
-        }
-        None => Vec::new(),
+    let (mut windows, accounts) = match run_jcode_usage_no_update(paths).await {
+        Some(raw) => (
+            parse_jcode_usage_to_windows_for_accounts(&raw, now, &filter.oauth_account_by_provider),
+            parse_jcode_usage_to_accounts(&raw, now),
+        ),
+        None => (Vec::new(), Vec::new()),
     };
     let mut seen_ids: HashSet<String> = windows.iter().map(|w| w.id.clone()).collect();
     let ag_windows = collect_cached_antigravity_windows_for_account(
@@ -639,6 +825,7 @@ pub async fn build_quota_snapshot_for_account(
     T3UsageLimitsSnapshot {
         checked_at,
         windows,
+        accounts,
         unavailable,
     }
 }
@@ -665,9 +852,14 @@ pub fn write_quota_cache(jcode_dir: &Path, snapshot: &T3UsageLimitsSnapshot) -> 
 /// bars on the exact same tick without racing the async `jcode usage --no-update` refresh.
 pub fn sync_antigravity_quota_cache_in_place(paths: &AppPaths, filter: &QuotaAccountFilter) {
     let cache_path = quota_cache_path(&paths.jcode_dir);
-    let mut windows: Vec<T3UsageWindow> = fs::read_to_string(&cache_path)
+    let prev_snapshot = fs::read_to_string(&cache_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<T3UsageLimitsSnapshot>(&raw).ok())
+        .and_then(|raw| serde_json::from_str::<T3UsageLimitsSnapshot>(&raw).ok());
+    let prev_accounts = prev_snapshot
+        .as_ref()
+        .map(|prev| prev.accounts.clone())
+        .unwrap_or_default();
+    let mut windows: Vec<T3UsageWindow> = prev_snapshot
         .map(|prev| {
             prev.windows
                 .into_iter()
@@ -696,6 +888,7 @@ pub fn sync_antigravity_quota_cache_in_place(paths: &AppPaths, filter: &QuotaAcc
     let snapshot = T3UsageLimitsSnapshot {
         checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         windows,
+        accounts: prev_accounts,
         unavailable: None,
     };
     let _ = write_quota_cache(&paths.jcode_dir, &snapshot);
