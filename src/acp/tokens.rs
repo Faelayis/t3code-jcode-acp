@@ -204,6 +204,11 @@ impl TokenTracker {
         self.sideband_usage_by_session.contains_key(session_id)
     }
 
+    /// Returns a clone of the captured `agy-shim` sideband `result.usage` object for `session_id`, if any.
+    pub fn peek_sideband_prompt_usage(&self, session_id: &str) -> Option<Value> {
+        self.sideband_usage_by_session.get(session_id).cloned()
+    }
+
     /// Records a J-Code `kv_cache_miss` reason for the active turn so the turn footer surfaces
     /// cold-cache drops alongside cache hit percentage.
     pub fn record_kv_cache_miss(&mut self, session_id: &str, reason: &str) {
@@ -380,6 +385,11 @@ impl TokenTracker {
                 if tool_count == 1 { "tool" } else { "tools" }
             ));
         }
+        if let Some(end) = end_used
+            && (end >= 120_000.0 || ctx_size.is_some_and(|size| size > 0.0 && end / size >= 0.50))
+        {
+            parts.push("⚠ high ctx · /compact or delegate_task".to_string());
+        }
         if let Some(reason) = kv_cache_miss {
             parts.push(format!("⚠ cache miss ({reason})"));
         }
@@ -468,6 +478,13 @@ impl TokenTracker {
                     if tm.session_id == session_id {
                         tm.tool_ids.insert(tid.to_string());
                     }
+                }
+                if meta
+                    .base_title
+                    .to_ascii_lowercase()
+                    .contains("ask_question")
+                {
+                    return (msg, Vec::new());
                 }
                 if !meta.queued_for_actual {
                     meta.queued_for_actual = true;

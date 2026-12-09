@@ -50,9 +50,9 @@ use crate::acp::catalog::{
 use crate::acp::labels::{
     EFFORT_SORT_ORDER, PREFERRED_EFFORT_ORDER, extract_bare_model_slug,
     extract_effort_from_raw_model, format_effort_label, is_antigravity_broken_pipe_error,
-    is_antigravity_session_not_found_error, is_likely_auth_error_message, is_reasoning_option_id,
-    is_unsupported_reasoning_effort_error, load_t3_model_reasoning_map, normalize_merge_key,
-    to_title_case_label,
+    is_antigravity_session_not_found_error, is_likely_auth_error_message,
+    is_quota_or_rate_limit_error, is_reasoning_option_id, is_unsupported_reasoning_effort_error,
+    load_t3_model_reasoning_map, normalize_merge_key, to_title_case_label,
 };
 use crate::acp::plan::{PlanTracker, annotate_subagent_tool_call};
 use crate::acp::skills::{
@@ -414,6 +414,28 @@ struct IncomingElicitation {
     reply_tx: oneshot::Sender<ElicitationRelayResponse>,
 }
 
+/// Held `session/prompt` and original 429/quota error awaiting an explicit manual user choice.
+struct HeldQuotaPrompt {
+    original_err: Value,
+    entry: InFlightPrompt,
+    prompt_id_key: String,
+}
+
+/// Extracts the chosen action value from T3 Code's response to the manual quota recovery card.
+pub fn parse_quota_recovery_action(msg: &Value) -> Option<String> {
+    let result = msg.get("result")?;
+    if result.get("action").and_then(Value::as_str) != Some("accept") {
+        return None;
+    }
+    result
+        .get("content")
+        .and_then(|c| c.get("action"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Outstanding reverse `elicitation/create` request awaiting T3 Code's JSON-RPC response on stdin.
 struct PendingElicitation {
     session_id: String,
@@ -635,8 +657,8 @@ struct ProxyState {
     /// Pending `session/load` / `session/resume` request IDs mapped to their known `sessionId`
     /// (since ACP `session/load` replies omit `sessionId` in `result`).
     pending_session_setup_sid_by_req_id: HashMap<String, String>,
-    /// Request IDs for `session/load` / `session/resume` / `session/fork` so the proxy auto-syncs
-    /// `available_commands_update` after reply (since `jcode acp` may not emit one on load/resume).
+    /// Request IDs for `session/new` / `session/load` / `session/resume` / `session/fork` so the proxy auto-syncs
+    /// `available_commands_update` after reply (ensuring workspace `$skills` appear without needing `/reload`).
     pending_commands_sync_req_ids: HashSet<String>,
 
     /// Last observed Antigravity account state for detecting external switches before `session/prompt`.
@@ -650,6 +672,8 @@ struct ProxyState {
 
     /// Stateful translator converting J-Code `todo` tool updates into ACP `plan_update` events.
     plan_tracker: PlanTracker,
+    /// Active `session/prompt` sessions that emitted non-empty assistant text (suppresses orphan footers on silent turns).
+    saw_assistant_text_by_session: HashSet<String>,
     /// Stateful per-tool inline token estimator, compaction detector, and turn footer formatter.
     token_tracker: TokenTracker,
     /// Loopback TCP address (`127.0.0.1:<port>`) accepting interactive elicitation relay calls.
@@ -677,6 +701,10 @@ struct ProxyState {
     experiment_elicit_id: Option<String>,
     /// Held first `session/prompt` `(transformed_msg, session_id, prompt_id)` awaiting the experiment Ask UI answer.
     held_experiment_prompt: Option<(Value, String, Value)>,
+    /// JSON-RPC request ID key for an active manual quota/429 recovery `elicitation/create` card.
+    quota_elicit_id: Option<String>,
+    /// Held failed `session/prompt` awaiting explicit user choice on `quota_elicit_id`.
+    held_quota_prompt: Option<HeldQuotaPrompt>,
     /// Last time `<jcode_dir>/t3-quota.json` was refreshed for T3's sidebar `/usage` panel.
     last_quota_refresh: Option<std::time::Instant>,
     /// Detected T3 Code & J-Code versions and version-gated compatibility profile.
@@ -1225,6 +1253,222 @@ impl ProxyState {
         None
     }
 
+    /// Offers a manual-only `elicitation/create` recovery card when a prompt fails with 429/quota.
+    ///
+    /// Never auto-switches or auto-retries: holds `err_resp` until the user explicitly chooses
+    /// another Antigravity account, a J-Code native model, or `"stop"`.
+    fn maybe_prompt_quota_recovery(
+        &mut self,
+        entry: InFlightPrompt,
+        prompt_id_key: String,
+        err_resp: Value,
+    ) -> Option<Value> {
+        if !self.client_supports_form_elicitation
+            || self.quota_elicit_id.is_some()
+            || entry.retried_after_switch
+        {
+            return Some(err_resp);
+        }
+        let Some(err_obj) = err_resp.get("error") else {
+            return Some(err_resp);
+        };
+        if !is_quota_or_rate_limit_error(err_obj) {
+            return Some(err_resp);
+        }
+        let mut options = Vec::new();
+        let active_prov = self.current_provider_prefix();
+        if active_prov.eq_ignore_ascii_case("antigravity") {
+            let accounts = list_selectable_antigravity_accounts(&self.paths);
+            let active_state = self.read_active_ag_account();
+            let current_choice = find_account_choice_value(Some(&active_state), &accounts);
+            for acc in accounts
+                .into_iter()
+                .filter(|a| a.value != current_choice)
+                .take(2)
+            {
+                options.push(json!({
+                    "value": format!("ag:{}", acc.value),
+                    "label": format!("Switch Antigravity → {}", acc.name),
+                    "description": "Manually switch active Antigravity account and retry this turn."
+                }));
+            }
+        }
+        for model in self
+            .bundle
+            .catalog
+            .exposed_list
+            .iter()
+            .filter(|m| {
+                !m.primary_provider.eq_ignore_ascii_case("antigravity")
+                    && m.id != self.current_exposed_model_id
+            })
+            .take(2)
+        {
+            options.push(json!({
+                "value": format!("model:{}", model.id),
+                "label": format!("Switch model → {} ({})", model.name, model.primary_provider),
+                "description": "Continue in this thread using a J-Code-managed model."
+            }));
+        }
+        if options.is_empty() {
+            return Some(err_resp);
+        }
+        options.push(json!({
+            "value": "stop",
+            "label": "Stop (keep error)",
+            "description": "Do not switch account or model; return the original error."
+        }));
+        let args = json!({
+            "message": "Quota or rate limit reached (429). Choose how to continue:",
+            "questions": [{
+                "id": "action",
+                "header": "Quota / 429",
+                "question": "How would you like to recover this turn?",
+                "options": options
+            }]
+        });
+        let Ok((mut params, _)) = build_ask_question_elicitation_params(&args) else {
+            return Some(err_resp);
+        };
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert(
+                "sessionId".to_string(),
+                Value::String(entry.session_id.clone()),
+            );
+        }
+        self.next_elicitation_seq = self.next_elicitation_seq.wrapping_add(1);
+        let req_id = Value::String(format!(
+            "t3code-jcode-quota-elicit-{}",
+            self.next_elicitation_seq
+        ));
+        let Some(id_key) = json_id_key(&req_id) else {
+            return Some(err_resp);
+        };
+        self.quota_elicit_id = Some(id_key);
+        self.held_quota_prompt = Some(HeldQuotaPrompt {
+            original_err: err_resp,
+            entry,
+            prompt_id_key,
+        });
+        self.emit_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "elicitation/create",
+            "params": params,
+        }));
+        None
+    }
+
+    /// Resolves T3 Code's answer to `quota_elicit_id`, returning messages to send to `jcode acp`
+    /// (empty `Vec` if the user chose `"stop"` or declined and the original error was emitted).
+    async fn handle_quota_elicitation_response(&mut self, msg: &Value) -> Option<Vec<Value>> {
+        if msg.get("method").is_some() {
+            return None;
+        }
+        let expected_id = self.quota_elicit_id.as_deref()?;
+        let id_key = msg.get("id").and_then(json_id_key)?;
+        if id_key != expected_id {
+            return None;
+        }
+        self.quota_elicit_id = None;
+        let mut held = self.held_quota_prompt.take()?;
+        let Some(choice) = parse_quota_recovery_action(msg) else {
+            let out = self.transform_outbound(held.original_err);
+            self.emit_json(&out);
+            return Some(Vec::new());
+        };
+        if choice == "stop" {
+            let out = self.transform_outbound(held.original_err);
+            self.emit_json(&out);
+            return Some(Vec::new());
+        }
+        let mut to_child = Vec::new();
+        if let Some(selector) = choice.strip_prefix("ag:") {
+            let switch_args = vec![selector.to_string()];
+            let (code, stdout, stderr) = execute_switch_ag(
+                &switch_args,
+                &self.paths,
+                Some(&self.ag_instance_state_path),
+            )
+            .await;
+            if code != 0 {
+                let err_text = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                self.emit_chat_chunk(
+                    &held.entry.session_id,
+                    &format!("> ⚠️ Account switch failed: {err_text}\n\n"),
+                );
+                let out = self.transform_outbound(held.original_err);
+                self.emit_json(&out);
+                return Some(Vec::new());
+            }
+            self.session_ag_account = self.read_active_ag_account();
+            self.persist_session_antigravity_account(&held.entry.session_id);
+            let _ =
+                delete_antigravity_session_mappings(&self.paths.jcode_dir, &held.entry.session_id);
+            self.kill_daemon_agy_children();
+            self.emit_chat_chunk(
+                &held.entry.session_id,
+                &format!("> 🔄 Switched Antigravity account to `{selector}` · retrying turn\n\n"),
+            );
+        } else if let Some(exposed_id) = choice.strip_prefix("model:") {
+            if let Some(entry) = self.bundle.catalog.model_by_id.get(exposed_id).cloned()
+                && let Some(route) = entry.providers.first()
+            {
+                let target = route.jcode_target.clone();
+                self.current_exposed_model_id = entry.id.clone();
+                self.last_requested_exposed_id = Some(entry.id.clone());
+                self.next_elicitation_seq = self.next_elicitation_seq.wrapping_add(1);
+                to_child.push(json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("t3code-jcode-quota-model-{}", self.next_elicitation_seq),
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": held.entry.session_id,
+                        "modelId": target,
+                    }
+                }));
+                let cfg_opts = self.build_fallback_config_options();
+                self.emit_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": held.entry.session_id,
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": cfg_opts,
+                        }
+                    }
+                }));
+                self.emit_chat_chunk(
+                    &held.entry.session_id,
+                    &format!(
+                        "> 🔄 Switched model to **{}** (`{}`) · retrying turn\n\n",
+                        entry.name, route.provider_id
+                    ),
+                );
+            } else {
+                let out = self.transform_outbound(held.original_err);
+                self.emit_json(&out);
+                return Some(Vec::new());
+            }
+        } else {
+            let out = self.transform_outbound(held.original_err);
+            self.emit_json(&out);
+            return Some(Vec::new());
+        }
+
+        held.entry.retried_after_switch = true;
+        let retry_msg = held.entry.msg.clone();
+        self.in_flight_prompts
+            .insert(held.prompt_id_key, held.entry);
+        to_child.push(retry_msg);
+        Some(to_child)
+    }
+
     /// Consumes an inbound JSON-RPC response from T3 Code if it matches an outstanding reverse
     /// `elicitation/create` request emitted by this proxy.
     fn handle_inbound_response(&mut self, msg: &Value) -> bool {
@@ -1254,6 +1498,14 @@ impl ProxyState {
         {
             self.held_experiment_prompt = None;
             self.experiment_elicit_id = None;
+        }
+        if self
+            .held_quota_prompt
+            .as_ref()
+            .is_some_and(|h| h.entry.session_id == session_id)
+        {
+            self.held_quota_prompt = None;
+            self.quota_elicit_id = None;
         }
         let matching_keys: Vec<String> = self
             .pending_elicitations
@@ -2805,15 +3057,14 @@ impl ProxyState {
                 }
             }
             // Remember the requested `cwd` by request ID until J-Code assigns `sessionId` in the reply,
-            // and flag `load`/`resume`/`fork` replies for automatic `available_commands_update` sync.
+            // and flag `new`/`load`/`resume`/`fork` replies for automatic `available_commands_update` sync
+            // so workspace `$skills` are immediately visible without requiring a manual `/reload`.
             if matches!(
                 method,
                 "session/new" | "session/load" | "session/resume" | "session/fork"
             ) && let Some(id_key) = msg.get("id").and_then(json_id_key)
             {
-                if matches!(method, "session/load" | "session/resume" | "session/fork") {
-                    self.pending_commands_sync_req_ids.insert(id_key.clone());
-                }
+                self.pending_commands_sync_req_ids.insert(id_key.clone());
                 if let Some(cwd) = params
                     .get("cwd")
                     .and_then(|v| v.as_str())
@@ -3128,12 +3379,18 @@ impl ProxyState {
                 return msg;
             }
             if !err_obj.contains_key("data") && !err_msg.is_empty() {
-                err_obj.insert(
-                    "data".to_string(),
-                    json!({
-                        "details": "Run `jcode login` or `t3code-jcode-acp switch-ag` to sign in or select an active account."
-                    }),
-                );
+                let active_prov = self.current_provider_prefix();
+                let details = if active_prov.is_empty()
+                    || active_prov.eq_ignore_ascii_case("antigravity")
+                {
+                    "Run `jcode login` or `t3code-jcode-acp switch-ag` to sign in or select an active account."
+                        .to_string()
+                } else {
+                    format!(
+                        "Run `jcode login` to re-authenticate `{active_prov}`, or hide it with `t3code-jcode-acp config --exclude-provider {active_prov}`."
+                    )
+                };
+                err_obj.insert("data".to_string(), json!({ "details": details }));
                 return msg;
             }
         }
@@ -5243,6 +5500,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         in_flight_prompts: HashMap::new(),
         active_prompt_sessions: Vec::new(),
         pending_ag_runtime_respawn_sessions: HashSet::new(),
+        saw_assistant_text_by_session: HashSet::new(),
         plan_tracker: PlanTracker::new(),
         token_tracker: TokenTracker::new(tokens_config_path),
         elicitation_endpoint,
@@ -5257,6 +5515,8 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         pending_experiment_action_prompt,
         experiment_elicit_id: None,
         held_experiment_prompt: None,
+        quota_elicit_id: None,
+        held_quota_prompt: None,
         last_quota_refresh: None,
         compat,
         out_tx,
@@ -5301,6 +5561,16 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                     && let Ok(serialized) = serde_json::to_string(&prompt_msg)
                                 {
                                     write_to_child(&mut child_stdin, &serialized).await;
+                                }
+                                continue;
+                            }
+                            if let Some(follow_ups) =
+                                state.handle_quota_elicitation_response(&raw_msg).await
+                            {
+                                for follow_up in follow_ups {
+                                    if let Ok(serialized) = serde_json::to_string(&follow_up) {
+                                        write_to_child(&mut child_stdin, &serialized).await;
+                                    }
                                 }
                                 continue;
                             }
@@ -5392,6 +5662,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                 }
                                 state.plan_tracker.clear_session(close_sid);
                                 state.token_tracker.clear_session(close_sid);
+                                state.saw_assistant_text_by_session.remove(close_sid);
                             }
 
                             // 7. Buffer prompt for Antigravity respawn / stale session/load recovery and start token timing.
@@ -5407,10 +5678,12 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                     .unwrap_or("")
                                     .to_string();
                                 if !sid.is_empty() {
+                                    state.saw_assistant_text_by_session.remove(&sid);
                                     state.active_prompt_sessions.retain(|(k, _)| k != &id_key);
                                     state.active_prompt_sessions.push((id_key.clone(), sid.clone()));
                                 }
-                                if state.pending_ag_runtime_respawn_sessions.contains(&sid)
+                                if state.client_supports_form_elicitation
+                                    || state.pending_ag_runtime_respawn_sessions.contains(&sid)
                                     || state
                                         .current_provider_prefix()
                                         .eq_ignore_ascii_case("antigravity")
@@ -5474,7 +5747,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
+                        if let Ok(mut parsed) = serde_json::from_str::<Value>(&line) {
                             // Translate J-Code extended-profile `_jcode/server_event` notifications
                             // (`reasoning_delta`, `compaction`, `kv_cache_miss`) and swallow raw frames.
                             if parsed.get("method").and_then(Value::as_str) == Some("_jcode/server_event") {
@@ -5483,6 +5756,21 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             }
                             if ProxyState::is_jcode_extended_noise_chunk(&parsed) {
                                 continue;
+                            }
+
+                            if parsed.get("method").and_then(Value::as_str) == Some("session/update")
+                                && let Some(params) = parsed.get("params")
+                                && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+                                && let Some(upd) = params.get("update")
+                                && upd.get("sessionUpdate").and_then(Value::as_str)
+                                    == Some("agent_message_chunk")
+                                && upd
+                                    .get("content")
+                                    .and_then(|c| c.get("text"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| !t.trim().is_empty())
+                            {
+                                state.saw_assistant_text_by_session.insert(sid.to_string());
                             }
 
                             // Part 6a: Suppress unsupported reasoning_effort errors (restoring prior effort)
@@ -5505,16 +5793,24 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                 }
                             }
 
+                            // Swallow responses to internal proxy-synthesized model switches triggered by the quota card.
+                            if let Some(id_str) = parsed.get("id").and_then(Value::as_str)
+                                && id_str.starts_with("t3code-jcode-quota-model-")
+                            {
+                                continue;
+                            }
+
                             // Part 6b: Single transparent retry on:
                             // 1) Antigravity subprocess broken pipe after an explicit account switch, or
                             // 2) Stale Antigravity ACP `session/load` missing-session (`-32002`) when a
                             //    persisted `antigravity-acp-sessions/*.json` mapping existed and was pruned
                             //    (stays on the exact same active account; never switches accounts).
-                            // Quota/429/rate-limit errors are never retried or auto-switched; non-auth `-32000`
-                            // errors are remapped to `-32603`/`-32602` inside `transform_outbound`.
+                            // Quota/429/rate-limit errors are never retried or auto-switched; instead, when
+                            // T3 supports form elicitation, a manual user-confirmed recovery card is offered.
                             if let Some(ref key) = id_key_opt
                                 && let Some(mut entry) = state.in_flight_prompts.remove(key)
                             {
+                                let sid_for_cleanup = entry.session_id.clone();
                                 if let Some(err_obj) = parsed.get("error")
                                     && !entry.retried_after_switch
                                 {
@@ -5523,11 +5819,13 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                         .contains(&entry.session_id)
                                         && is_antigravity_broken_pipe_error(err_obj);
                                     let retry_stale_session = !retry_broken_pipe
-                                        && is_antigravity_session_not_found_error(err_obj)
-                                        && delete_antigravity_session_mappings(
+                                        && is_antigravity_session_not_found_error(err_obj);
+                                    if retry_stale_session {
+                                        let _ = delete_antigravity_session_mappings(
                                             &state.paths.jcode_dir,
                                             &entry.session_id,
-                                        ) > 0;
+                                        );
+                                    }
                                     if retry_broken_pipe || retry_stale_session {
                                         state.pending_ag_runtime_respawn_sessions.remove(&entry.session_id);
                                         if retry_stale_session {
@@ -5544,8 +5842,19 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                             continue;
                                         }
                                     }
+                                    if state
+                                        .maybe_prompt_quota_recovery(
+                                            entry,
+                                            key.clone(),
+                                            parsed.clone(),
+                                        )
+                                        .is_none()
+                                    {
+                                        state.pending_ag_runtime_respawn_sessions.remove(&sid_for_cleanup);
+                                        continue;
+                                    }
                                 }
-                                state.pending_ag_runtime_respawn_sessions.remove(&entry.session_id);
+                                state.pending_ag_runtime_respawn_sessions.remove(&sid_for_cleanup);
                             }
 
                             // Drain any queued `agy-shim` sideband events before completing a prompt turn;
@@ -5600,8 +5909,22 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                                         }
                                     }
                                 }
+                                // Inject `agy-shim` sideband `result.usage` onto `session/prompt` replies when
+                                // J-Code omitted billable usage so patched T3 (`reportsPerTurnPromptUsage`) records
+                                // structured `turnTokenUsage` for Antigravity turns too.
+                                if let Some(ref sid) = active_sid
+                                    && is_end_turn_without_usage
+                                    && let Some(sideband_usage) =
+                                        state.token_tracker.peek_sideband_prompt_usage(sid)
+                                    && let Some(res_obj) =
+                                        parsed.get_mut("result").and_then(Value::as_object_mut)
+                                {
+                                    res_obj.insert("usage".to_string(), sideband_usage);
+                                }
                                 state.active_prompt_sessions.retain(|(k, _)| k != key);
-                                if let Some((sid, footer)) = state.token_tracker.handle_prompt_completion(&parsed) {
+                                if let Some((sid, footer)) = state.token_tracker.handle_prompt_completion(&parsed)
+                                    && state.saw_assistant_text_by_session.remove(&sid)
+                                {
                                     state.emit_chat_chunk(&sid, &footer);
                                 }
                             }

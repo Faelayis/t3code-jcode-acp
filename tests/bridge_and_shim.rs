@@ -1706,3 +1706,98 @@ fn mcp_bridge_exposes_and_relays_ask_question_tool() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn context_bloat_guard_clean_ask_question_swarm_strip_and_quota_helpers() {
+    use t3code_jcode_acp::acp::labels::is_quota_or_rate_limit_error;
+    use t3code_jcode_acp::acp::plan::PlanTracker;
+    use t3code_jcode_acp::acp::proxy::parse_quota_recovery_action;
+    use t3code_jcode_acp::acp::tokens::TokenTracker;
+
+    let tmp = make_temp_dir("phase234");
+    let mut tracker = TokenTracker::new(tmp.join("tokens-config.json"));
+    tracker.record_prompt_start(&json!(1), "s1");
+    tracker.record_sideband_prompt_usage(
+        "s1",
+        json!({ "inputTokens": 150_000, "cachedReadTokens": 130_000, "outputTokens": 1200 }),
+    );
+    assert!(tracker.peek_sideband_prompt_usage("s1").is_some());
+
+    // ask_question tool title stays clean without `· ~N tok` suffix
+    let (aq_msg, _) = tracker.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-aq",
+                "title": "Run ask_question",
+                "status": "completed",
+                "rawOutput": { "answers": { "q1": "yes" } }
+            }
+        }
+    }));
+    assert_eq!(aq_msg["params"]["update"]["title"], "Run ask_question");
+
+    // High context triggers `/compact or delegate_task` guard in footer
+    let _ = tracker.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "usage_update", "used": 135_000, "size": 1_000_000 }
+        }
+    }));
+    let (_, footer) = tracker
+        .handle_prompt_completion(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "stopReason": "end_turn" }
+        }))
+        .expect("footer emitted");
+    assert!(
+        footer.contains("high ctx · /compact or delegate_task"),
+        "unexpected footer: {footer}"
+    );
+
+    // Swarm member `task_label` containing `<t3_code_instructions>` is stripped
+    let mut plan = PlanTracker::new();
+    let ev = json!({
+        "members": [
+            { "friendly_name": "coord", "status": "working", "task_label": "prefix <t3_code_instructions> secret" },
+            { "friendly_name": "worker-1", "status": "completed", "detail": "Clean task" }
+        ]
+    });
+    let updates = plan.emit_swarm_status("s1", ev.as_object().unwrap());
+    let entries = updates[0]["params"]["update"]["plan"]["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries[0]["content"], "coord (working)");
+    assert_eq!(entries[1]["content"], "worker-1: Clean task");
+
+    // Quota/429 classifier & manual recovery action parser
+    assert!(is_quota_or_rate_limit_error(&json!({
+        "code": -32603,
+        "message": "HTTP 429 RESOURCE_EXHAUSTED: quota limit reached"
+    })));
+    assert!(is_quota_or_rate_limit_error(&json!({
+        "message": "Your AI credits balance is too low to continue."
+    })));
+    assert!(!is_quota_or_rate_limit_error(&json!({
+        "code": -32602,
+        "message": "Invalid parameter"
+    })));
+    assert_eq!(
+        parse_quota_recovery_action(&json!({
+            "result": { "action": "accept", "content": { "action": "model:deepseek-v4.1-flash" } }
+        })),
+        Some("model:deepseek-v4.1-flash".to_string())
+    );
+    assert_eq!(
+        parse_quota_recovery_action(&json!({ "result": { "action": "cancel" } })),
+        None
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}

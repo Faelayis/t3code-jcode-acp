@@ -81,6 +81,11 @@ static SESSION_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)session/load[\s\S]*session\s+not\s+found|session\s+not\s+found[\s\S]*-32002")
         .expect("valid regex")
 });
+/// Matches quota/rate-limit/429/credits-exhausted errors used to offer a manual recovery card.
+static QUOTA_RATE_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:429|resource_exhausted|too many requests)\b|rate[\s_-]?limit|quota|credits?\s+balance\s+is\s+too\s+low|exhausted")
+        .expect("valid regex")
+});
 /// Captures the leading lowercase alphabetical family prefix (e.g. `"claude"`, `"gemini"`, `"gpt"`) for sorting.
 static FAMILY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([a-z]+)").expect("valid regex"));
@@ -260,6 +265,20 @@ pub fn is_antigravity_session_not_found_error(err_obj: &serde_json::Value) -> bo
         None => err_obj.to_string(),
     };
     SESSION_NOT_FOUND_RE.is_match(&msg)
+}
+
+/// Returns `true` if `err_obj` describes a quota, credits, or 429 rate-limit error.
+///
+/// Used strictly to offer a manual user-confirmed recovery card (never automatic switching or retry).
+pub fn is_quota_or_rate_limit_error(err_obj: &serde_json::Value) -> bool {
+    if err_obj.is_null() {
+        return false;
+    }
+    let msg = match err_obj.as_str() {
+        Some(s) => s.to_string(),
+        None => err_obj.to_string(),
+    };
+    QUOTA_RATE_LIMIT_RE.is_match(&msg)
 }
 
 /// Converts kebab-case, snake_case, or camelCase identifiers into space-separated Title Case labels.

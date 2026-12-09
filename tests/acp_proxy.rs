@@ -1531,9 +1531,15 @@ fn acp_proxy_relays_reverse_elicitation_and_handles_cancel() {
         )
     });
 
-    let mut elicit_line = String::new();
-    reader.read_line(&mut elicit_line).unwrap();
-    let elicit_req: Value = serde_json::from_str(elicit_line.trim()).unwrap();
+    let elicit_req: Value = loop {
+        let mut elicit_line = String::new();
+        reader.read_line(&mut elicit_line).unwrap();
+        let msg: Value = serde_json::from_str(elicit_line.trim()).unwrap();
+        if msg["method"] == "session/update" {
+            continue;
+        }
+        break msg;
+    };
     assert_eq!(elicit_req["method"], "elicitation/create");
     assert_eq!(elicit_req["params"]["sessionId"], "sess-1");
     let elicit_id = elicit_req["id"].clone();

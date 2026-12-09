@@ -520,16 +520,21 @@ impl PlanTracker {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
+                let is_clean_detail = |s: &&str| {
+                    !s.is_empty()
+                        && !s.contains("<t3_code_instructions>")
+                        && !s.contains("<user_request>")
+                };
                 let detail = obj
                     .get("task_label")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(is_clean_detail)
                     .or_else(|| {
                         obj.get("detail")
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.starts_with("<t3_code_instructions>"))
+                            .filter(is_clean_detail)
                     });
                 let content = match detail {
                     Some(d) => format!("{name}: {d}"),
