@@ -1902,6 +1902,21 @@ impl ProxyState {
         }
     }
 
+    /// Returns the catalog entries advertised to T3 Code.
+    ///
+    /// When T3's live client-side account-scope patch is active, keeps the full catalog union so
+    /// switching accounts in the UI filters models instantly (0ms) in both directions without
+    /// waiting for a backend round-trip. Otherwise falls back to [`Self::visible_exposed_entries`].
+    fn catalog_exposed_entries(&self) -> Vec<UnifiedModelEntry> {
+        let client_account_scope_live = (self.experiments.quota || self.experiments.sub_providers)
+            && (self.live_has_cap("quota") || self.live_has_cap("subproviders"));
+        if client_account_scope_live {
+            self.bundle.catalog.exposed_list.clone()
+        } else {
+            self.visible_exposed_entries()
+        }
+    }
+
     /// Queues an internal `session/set_config_option` (`model`) for `jcode acp` when an account
     /// switch had to fall back to a different model.
     fn queue_jcode_model_sync(&mut self, session_id: &str, exposed_model_id: &str) {
@@ -2980,8 +2995,8 @@ impl ProxyState {
                 continue;
             }
             let use_sp = self.live_subproviders_enabled();
-            let visible_entries = self.visible_exposed_entries();
-            let mut options: Vec<Value> = visible_entries
+            let catalog_entries = self.catalog_exposed_entries();
+            let mut options: Vec<Value> = catalog_entries
                 .iter()
                 .map(|e| {
                     let mut item = json!({ "value": e.id, "name": e.name });
@@ -3109,8 +3124,8 @@ impl ProxyState {
         }
 
         let use_sp = self.live_subproviders_enabled();
-        let visible_entries = self.visible_exposed_entries();
-        let mut available_models: Vec<Value> = visible_entries
+        let catalog_entries = self.catalog_exposed_entries();
+        let mut available_models: Vec<Value> = catalog_entries
             .iter()
             .map(|entry| {
                 let meta = build_model_reasoning_meta(
@@ -4018,8 +4033,9 @@ impl ProxyState {
 
         let use_sp = self.live_subproviders_enabled();
         let max_models = self.effective_max_models();
+        let catalog_entries = self.catalog_exposed_entries();
         let model_options: Vec<Value> = bound_models_for_t3_with_limit(
-            visible_entries
+            catalog_entries
                 .iter()
                 .map(|e| {
                     let mut item = json!({ "value": e.id, "name": e.name });

@@ -504,6 +504,43 @@ fn find_disk_model_picker_chunk(client_assets_dir: &Path) -> Option<(PathBuf, St
     None
 }
 
+/// Finds the unpacked web-client `ChatView-*.js` file beside a standalone `t3` binary.
+fn find_disk_chat_view_chunk(client_assets_dir: &Path) -> Option<(PathBuf, String)> {
+    let Ok(entries) = fs::read_dir(client_assets_dir) else {
+        return None;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("js"))
+        })
+        .collect();
+    files.sort_by_key(|p| {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        (!name.starts_with("ChatView"), name)
+    });
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains("thread-details-usage-heading")
+            && text.contains("modelOptionsForDispatch")
+            && text.contains("usage:{providerInstanceId:")
+        {
+            return Some((path, text));
+        }
+    }
+    None
+}
+
 /// Finds the `apps/server/dist/*.mjs` chunk inside `archive` that hosts `makeAcpRegistryAdapterV2`.
 fn find_runtime_layer_chunk(archive: &AsarArchive) -> Result<Option<(String, String)>, String> {
     let files = archive.list_dir("apps/server/dist");
@@ -880,6 +917,27 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
             let inner = &caps[0]["models:".len()..];
             format!("...__t3jcodeAttachSubProviders({inner})")
         })?;
+
+        // Preserve `subProvider` when `applyAcpRegistryLiveConfiguration` rebuilds `discovery.models`
+        // from `probedModels` during options-only updates (prevents empty `0 models` subProvider groups).
+        let probed_sp_re = Regex::new(
+            r"models:([A-Za-z0-9_$]+)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.slug,name:[A-Za-z0-9_$]+\.name,description:null\}\)\)",
+        )
+        .map_err(|e| e.to_string())?;
+        if let Ok(updated) = replace_unique(
+            &out,
+            "probed_models_subprovider",
+            &probed_sp_re,
+            |caps| {
+                let arr = &caps[1];
+                let m = &caps[2];
+                format!(
+                    "models:{arr}.map({m}=>({{id:{m}.slug,name:{m}.name,description:null,...{m}.subProvider?{{subProvider:{m}.subProvider}}:{{}}}}))"
+                )
+            },
+        ) {
+            out = updated;
+        }
     }
 
     // 4. Patch `acpLimits` (MAX_MODELS 256 -> 1024, MAX_OPTION_CHOICES 64 -> 256, MAX_OPTION_DESCRIPTORS 16 -> 32).
@@ -891,15 +949,6 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
     //    - `quota`: attach `ServerProvider.usageLimits` from `<jcode_dir>/t3-quota.json`.
     //    - `providerUpdates`: attach `ServerProvider.versionAdvisory` from `<jcode_dir>/t3-update.json`
     //      (honoring T3's `enableProviderUpdateChecks`) and wire `resolveMaintenance` for Update now.
-    let quota_helper = if desired.quota {
-        let ctx = quota.ok_or_else(|| {
-            "Quota experiment needs a QuotaPatchContext (cache path + T3 provider instances)"
-                .to_string()
-        })?;
-        Some(quota_helper_js(ctx))
-    } else {
-        None
-    };
     let updates_helper = if desired.provider_updates {
         let ctx = updates.ok_or_else(|| {
             "Provider updates experiment needs a ProviderUpdatesPatchContext".to_string()
@@ -911,6 +960,16 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
     if desired.quota || desired.provider_updates {
         out = patch_snapshot_and_maintenance_hooks(&out, desired.quota, desired.provider_updates)?;
     }
+    let quota_helper = if desired.quota {
+        let ctx = quota.ok_or_else(|| {
+            "Quota experiment needs a QuotaPatchContext (cache path + T3 provider instances)"
+                .to_string()
+        })?;
+        let include_usage_sources = out.contains("__t3jcodeAttachUsageSources(");
+        Some(quota_helper_js(ctx, include_usage_sources))
+    } else {
+        None
+    };
 
     // 6. Patch `AcpRegistryDriver` with `snapshotForCwd` (best-effort) so experiment instances
     //    scope project skills to each workspace `cwd` without leaking across projects or needing `/reload`.
@@ -953,7 +1012,7 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
 }
 
 /// Builds the JS preamble helper that reads the quota cache and matches provider snapshots.
-fn quota_helper_js(ctx: &QuotaPatchContext) -> String {
+fn quota_helper_js(ctx: &QuotaPatchContext, include_usage_sources: bool) -> String {
     let cache_literal = serde_json::to_string(&ctx.cache_path.to_string_lossy())
         .unwrap_or_else(|_| "\"\"".to_string());
     let ids = ctx
@@ -967,9 +1026,13 @@ const __t3jcodeQuotaIds=new Set([%IDS%]);
 let __t3jcodeQuotaMemo={stamp:``,value:void 0};
 const __t3jcodeQuota=()=>{try{const __fsMod=process.getBuiltinModule?.(`node:fs`);if(!__fsMod)return void 0;const __st=__fsMod.statSync(__t3jcodeQuotaCache);const __stamp=String(__st.mtimeMs)+`:`+String(__st.size);if(__t3jcodeQuotaMemo.stamp===__stamp)return __t3jcodeQuotaMemo.value;const __parsed=JSON.parse(__fsMod.readFileSync(__t3jcodeQuotaCache,`utf8`));const __value=__parsed&&Array.isArray(__parsed.windows)&&__parsed.windows.length>0?__parsed:void 0;__t3jcodeQuotaMemo={stamp:__stamp,value:__value};return __value;}catch{return void 0}};
 const __t3jcodeQuotaFor=(__snapshot)=>{try{return __t3jcodeQuotaIds.has(__snapshot?.instanceId)?__t3jcodeQuota():void 0;}catch{return void 0}};"#;
-    template
+    let mut out = template
         .replace("%CACHE%", &cache_literal)
-        .replace("%IDS%", &ids)
+        .replace("%IDS%", &ids);
+    if include_usage_sources {
+        out.push_str("\nconst __t3jcodeAttachUsageSources=(__s)=>{try{const __q=__t3jcodeQuota(),__a=Array.isArray(__q?.accounts)?__q.accounts.filter(__x=>__x?.windows?.length>0):[],__b=Array.isArray(__s)?__s.filter(__x=>__x?.id!==`jcode-accounts`):[];if(!__a.length)return __b;const __t=__q.checkedAt||new Date().toISOString();return[...__b,{id:`jcode-accounts`,kind:`cliproxy`,label:`J-Code`,checkedAt:__t,accounts:__a.map(__x=>({id:String(__x.displayName||__x.id),driver:`acpRegistry`,...(__x.plan?{plan:__x.plan}:{}),usageLimits:{checkedAt:__t,windows:__x.windows}}))}];}catch{return __s}};");
+    }
+    out
 }
 
 /// Builds the JS preamble helper that reads `<jcode_dir>/t3-update.json` and T3's
@@ -1012,7 +1075,7 @@ fn patch_snapshot_and_maintenance_hooks(
     let with_re =
         Regex::new(r"function withUsageLimits\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{if\(")
             .map_err(|e| e.to_string())?;
-    let out = replace_unique(source, "with_usage_limits", &with_re, |caps| {
+    let mut out = replace_unique(source, "with_usage_limits", &with_re, |caps| {
         let e = &caps[1];
         let t = &caps[2];
         let mut injected = String::new();
@@ -1024,6 +1087,26 @@ fn patch_snapshot_and_maintenance_hooks(
         }
         format!("function withUsageLimits({e},{t}){{{injected}if(")
     })?;
+
+    if enable_quota {
+        // Best-effort hook into `UsageLimitSources.publish` (T3 >= 0.1.16) so `/usage` pools
+        // J-Code's per-account snapshots under `ACP Registry` without duplicating native Antigravity.
+        let src_re = Regex::new(
+            r"yield\*([A-Za-z0-9_$]+)\(keepLastGoodReadings\(yield\*([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\),([A-Za-z0-9_$]+)\)\)",
+        )
+        .map_err(|e| e.to_string())?;
+        if let Ok(updated) = replace_unique(&out, "usage_limit_sources_publish", &src_re, |caps| {
+            format!(
+                "yield*{pub_fn}(__t3jcodeAttachUsageSources(keepLastGoodReadings(yield*{get_fn}({ref_var}),{snaps})))",
+                pub_fn = &caps[1],
+                get_fn = &caps[2],
+                ref_var = &caps[3],
+                snaps = &caps[4],
+            )
+        }) {
+            out = updated;
+        }
+    }
 
     if enable_updates {
         // Ref: refs/t3code/main/packages/provider-acp-registry/src/server/driver.ts (resolveMaintenance + initialSnapshot)
@@ -1144,6 +1227,317 @@ fn find_model_picker_chunk(archive: &AsarArchive) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// Locates the web-client `ChatView-*.js` chunk inside `server.asar` by content.
+fn find_chat_view_chunk(archive: &AsarArchive) -> Option<(String, String)> {
+    let dir = "apps/server/dist/client/assets";
+    let mut files: Vec<String> = archive
+        .list_dir(dir)
+        .into_iter()
+        .filter(|name| name.ends_with(".js"))
+        .collect();
+    files.sort_by_key(|name| (!name.starts_with("ChatView"), name.clone()));
+    for name in files {
+        let rel = format!("{dir}/{name}");
+        let Ok(Some(bytes)) = archive.read_file(&rel) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if text.contains("thread-details-usage-heading")
+            && text.contains("modelOptionsForDispatch")
+            && text.contains("usage:{providerInstanceId:")
+        {
+            return Some((rel, text));
+        }
+    }
+    None
+}
+
+/// Top-level helpers injected into `ChatView-*.js` to filter `acpRegistry` Antigravity models
+/// and usage limits by the active Antigravity account in 0ms client-side.
+const CHAT_VIEW_ACCOUNT_SCOPE_HELPER_JS: &str = r#"const __t3jcodeAgDesc=(__models)=>{for(const __m of __models||[]){for(const __d of __m?.capabilities?.optionDescriptors||[]){if(__d?.id===`account`&&__d?.type===`select`&&Array.isArray(__d.options)&&(__d.options.some(__o=>String(__o?.id??__o?.value??``).startsWith(`t3:`))||String(__d.description??``).toLowerCase().includes(`antigravity`)))return __d}}return null};
+const __t3jcodeMatchAgProvider=(__providers,__desc,__val)=>{if(!__desc||!__val||__val===`jcode`)return null;const __lv=String(__val).trim().toLowerCase();const __opt=__desc.options.find(__o=>String(__o?.id??__o?.value??``).toLowerCase()===__lv);const __lbl=String(__opt?.label??__opt?.name??``).trim().toLowerCase();const __em=String(__opt?.description??``).split(` · `)[0].trim().toLowerCase();for(const __p of __providers||[]){if(__p?.driver!==`antigravity`)continue;if(__lbl&&String(__p.displayName??``).trim().toLowerCase()===__lbl)return __p;if(__em&&__em.includes(`@`)&&String(__p.auth?.email??``).trim().toLowerCase()===__em)return __p;if(String(__p.instanceId??``).toLowerCase()===__lv)return __p}return null};
+const __t3jcodeActiveAccVal=(__desc,__opts)=>{const __sel=Array.isArray(__opts)?__opts.find(__o=>__o?.id===`account`)?.value:void 0;return typeof __sel===`string`&&__sel.trim()?__sel.trim():typeof __desc?.currentValue===`string`?__desc.currentValue.trim():``};
+let __t3jcodeModelCache={map:null,entries:null,selId:null,accKey:``,out:null},__t3jcodeLastSwitch=``;
+const __t3jcodeFilterModels=(__map,__entries,__selId,__selOpts,__allOpts,__selModel,__onSelect)=>{try{if(!(__map instanceof Map)||!Array.isArray(__entries))return __map;const __agSnaps=[],__allAg=new Set();for(const __e of __entries){if(__e?.driverKind===`antigravity`&&__e.snapshot){__agSnaps.push(__e.snapshot);for(const __m of __e.snapshot.models||[]){if(__m?.slug)__allAg.add(String(__m.slug).toLowerCase())}}}if(__agSnaps.length===0)return __map;const __accParts=[];for(const __e of __entries){if(__e?.driverKind!==`acpRegistry`||!__e.snapshot)continue;const __eo=__e.instanceId===__selId?__selOpts:__allOpts&&typeof __allOpts===`object`?__allOpts[__e.instanceId]:null;const __av=Array.isArray(__eo)?String(__eo.find(__o=>__o?.id===`account`)?.value??``):``;__accParts.push(__e.instanceId+`=`+__av)}const __accKey=__accParts.join(`|`);let __next=__map;if(__t3jcodeModelCache.map===__map&&__t3jcodeModelCache.entries===__entries&&__t3jcodeModelCache.selId===__selId&&__t3jcodeModelCache.accKey===__accKey&&__t3jcodeModelCache.out){__next=__t3jcodeModelCache.out}else{for(const __e of __entries){if(__e?.driverKind!==`acpRegistry`||!__e.snapshot)continue;const __desc=__t3jcodeAgDesc(__e.snapshot.models);if(!__desc)continue;const __eo=__e.instanceId===__selId?__selOpts:__allOpts&&typeof __allOpts===`object`?__allOpts[__e.instanceId]:null;const __val=__t3jcodeActiveAccVal(__desc,__eo);const __ag=__t3jcodeMatchAgProvider(__agSnaps,__desc,__val);if(!__ag||!Array.isArray(__ag.models)||__ag.models.length===0)continue;const __allowed=new Set(__ag.models.map(__m=>String(__m?.slug??``).toLowerCase()).filter(Boolean));const __opts=__map.get(__e.instanceId);if(!Array.isArray(__opts)||__opts.length===0)continue;const __bySlug=new Map((__e.snapshot.models||[]).map(__m=>[__m.slug,__m]));const __filtered=__opts.filter(__o=>{const __sm=__bySlug.get(__o.slug);const __ds=__sm?.capabilities?.optionDescriptors||[];const __prov=__ds.find(__d=>__d?.id===`provider`);const __pids=(__prov?.options||[]).map(__x=>String(__x?.id??__x?.value??``).toLowerCase()).filter(Boolean);if(__pids.some(__id=>__id!==`antigravity`))return !0;const __sp=String(__o.subProvider??__sm?.subProvider??``).toLowerCase();if(__sp&&!__sp.includes(`antigravity`))return !0;const __isAg=__sp.includes(`antigravity`)||(__pids.length>0&&__pids.every(__id=>__id===`antigravity`))||__ds.some(__d=>__d?.id===`account`&&String(__d.description??``).toLowerCase().includes(`antigravity`))||(__pids.length===0&&!__sp&&__allAg.has(String(__o.slug??``).toLowerCase()));return !__isAg||__allowed.has(String(__o.slug??``).toLowerCase())});if(__filtered.length>0&&__filtered.length<__opts.length){if(__next===__map)__next=new Map(__map);__next.set(__e.instanceId,__filtered);if(__e.instanceId===__selId&&__selModel&&typeof __onSelect===`function`&&__opts.some(__o=>__o.slug===__selModel)&&!__filtered.some(__o=>__o.slug===__selModel)){const __fb=__filtered.find(__o=>__allowed.has(String(__o.slug??``).toLowerCase()))?.slug;const __sk=__selId+`:`+__val+`:`+__selModel+`->`+(__fb??``);if(__fb&&__t3jcodeLastSwitch!==__sk){__t3jcodeLastSwitch=__sk;queueMicrotask(()=>{try{__onSelect(__selId,__fb)}catch{}})}}}}__t3jcodeModelCache={map:__map,entries:__entries,selId:__selId,accKey:__accKey,out:__next}}return __next}catch{return __map}};
+let __t3jcodeQuotaScopeCache={providers:null,activeId:null,accKey:``,out:null};
+const __t3jcodeScopeProvidersQuota=(__providers,__activeId,__activeOpts)=>{try{if(!Array.isArray(__providers)||!__activeId)return __providers;const __accKey=Array.isArray(__activeOpts)?String(__activeOpts.find(__o=>__o?.id===`account`)?.value??``):``;if(__t3jcodeQuotaScopeCache.providers===__providers&&__t3jcodeQuotaScopeCache.activeId===__activeId&&__t3jcodeQuotaScopeCache.accKey===__accKey&&__t3jcodeQuotaScopeCache.out)return __t3jcodeQuotaScopeCache.out;const __idx=__providers.findIndex(__p=>__p?.instanceId===__activeId);let __out=__providers;if(__idx>=0){const __p=__providers[__idx];if(__p?.driver===`acpRegistry`){const __desc=__t3jcodeAgDesc(__p.models);const __val=__t3jcodeActiveAccVal(__desc,__activeOpts);const __ag=__t3jcodeMatchAgProvider(__providers,__desc,__val);if(__ag?.usageLimits&&Array.isArray(__ag.usageLimits.windows)&&__ag.usageLimits.windows.length>0){const __base=Array.isArray(__p.usageLimits?.windows)?__p.usageLimits.windows.filter(__w=>!String(__w?.id??``).startsWith(`ag-`)&&!(Array.isArray(__w?.providerIds)&&__w.providerIds.includes(`antigravity`))):[];const __slugs=(__ag.models||[]).map(__m=>__m?.slug).filter(Boolean);const __agWins=__ag.usageLimits.windows.map(__w=>{const __wid=String(__w?.id??``),__wl=__wid.toLowerCase(),__lbl=String(__w?.label??``);const __fam=__wl.startsWith(`gemini`)?__slugs.filter(__s=>String(__s).toLowerCase().startsWith(`gemini`)):__wl.startsWith(`3p`)?__slugs.filter(__s=>!String(__s).toLowerCase().startsWith(`gemini`)):__slugs;const __mids=__fam.length>0?__fam:__slugs;return{...__w,id:__wid.startsWith(`ag-`)?__wid:`ag-`+__wid,label:__lbl.replace(/^Antigravity\s*·\s*/i,``)||__wid,providerIds:[`antigravity`],...(__mids.length>0?{modelIds:__mids}:{})}});__out=__providers.slice();__out[__idx]={...__p,usageLimits:{...(__p.usageLimits||{}),checkedAt:__ag.usageLimits.checkedAt||__p.usageLimits?.checkedAt||new Date().toISOString(),windows:[...__base,...__agWins]}}}}}__t3jcodeQuotaScopeCache={providers:__providers,activeId:__activeId,accKey:__accKey,out:__out};return __out}catch{return __providers}};
+"#;
+
+/// Patches `ChatView-*.js` so switching the `Account` option on `acpRegistry` providers filters
+/// Antigravity models in the model picker and scopes Antigravity usage limits in 0ms client-side.
+pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
+    if source.contains("__t3jcodeFilterModels") {
+        return Ok(source.to_string());
+    }
+
+    // 1. Patch `modelOptionsByInstance` in `ChatComposer` to filter Antigravity models by active account.
+    let map_re = Regex::new(
+        r"([A-Za-z0-9_$]+)=new Map;for\(let ([A-Za-z0-9_$]+) of ([A-Za-z0-9_$]+)\)([A-Za-z0-9_$]+)\.set\(([A-Za-z0-9_$]+)\.instanceId,[A-Za-z0-9_$]+\([A-Za-z0-9_$]+,([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\.instanceId===([A-Za-z0-9_$]+)\?([A-Za-z0-9_$]+):null\)\);[^\n]{0,280}?\}else ([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\[\d+\],[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\[\d+\];",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut matched_map: Option<(usize, usize, String, String, String, String)> = None;
+    for caps in map_re.captures_iter(source) {
+        if caps[1] == caps[4]
+            && caps[1] == caps[10]
+            && caps[2] == caps[5]
+            && caps[2] == caps[6]
+            && caps[2] == caps[7]
+        {
+            if matched_map.is_some() {
+                return Err("Expected 1 modelOptionsByInstance block, found multiple".to_string());
+            }
+            let m = caps.get(0).unwrap();
+            matched_map = Some((
+                m.start(),
+                m.end(),
+                caps[1].to_string(),
+                caps[3].to_string(),
+                caps[8].to_string(),
+                caps[9].to_string(),
+            ));
+        }
+    }
+    let Some((map_start, map_end, map_var, entries_var, sel_id_var, sel_model_var)) = matched_map
+    else {
+        return Err("Could not locate modelOptionsByInstance block in ChatView chunk".to_string());
+    };
+    let opts_window_start = map_start.saturating_sub(500);
+    let opts_re = Regex::new(r"([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.modelOptionsForDispatch")
+        .map_err(|e| e.to_string())?;
+    let opts_var = opts_re
+        .captures_iter(&source[opts_window_start..map_start])
+        .last()
+        .map(|c| c[1].to_string())
+        .ok_or_else(|| {
+            "Could not locate modelOptionsForDispatch near modelOptionsByInstance".to_string()
+        })?;
+    let all_opts_window_start = map_start.saturating_sub(4000);
+    let all_opts_re =
+        Regex::new(r"composerModelOptions:([A-Za-z0-9_$]+)").map_err(|e| e.to_string())?;
+    let all_opts_var = all_opts_re
+        .captures_iter(&source[all_opts_window_start..map_start])
+        .last()
+        .map(|c| c[1].to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let select_fn_window_start = map_start.saturating_sub(14000);
+    let select_fn_re =
+        Regex::new(r"onProviderModelSelect:([A-Za-z0-9_$]+)").map_err(|e| e.to_string())?;
+    let select_fn_var = select_fn_re
+        .captures_iter(&source[select_fn_window_start..map_start])
+        .last()
+        .map(|c| c[1].to_string())
+        .unwrap_or_else(|| "null".to_string());
+
+    let mut out =
+        String::with_capacity(source.len() + CHAT_VIEW_ACCOUNT_SCOPE_HELPER_JS.len() + 512);
+    out.push_str(source);
+    let filter_stmt = format!(
+        "{map_var}=__t3jcodeFilterModels({map_var},{entries_var},{sel_id_var},{opts_var},{all_opts_var},{sel_model_var},{select_fn_var});"
+    );
+    out.insert_str(map_end, &filter_stmt);
+
+    // 2. Patch `ChatView` active usage providers for `useUsageLimitsPanel` and `ThreadDetailsPanel`.
+    let sel_re = Regex::new(
+        r"([A-Za-z0-9_$]+)=\[([A-Za-z0-9_$]+\?[A-Za-z0-9_$]+:null,[A-Za-z0-9_$]+\?\.modelSelection)\]\.find\(([A-Za-z0-9_$]+)=>([A-Za-z0-9_$]+)\?\.instanceId===([A-Za-z0-9_$]+)\)\?\.model\?\?null",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut matched_sel: Option<(usize, String, String, String, String)> = None;
+    for caps in sel_re.captures_iter(&out) {
+        if caps[3] == caps[4] {
+            if matched_sel.is_some() {
+                return Err("Expected 1 activeUsageModel block, found multiple".to_string());
+            }
+            let m = caps.get(0).unwrap();
+            matched_sel = Some((
+                m.end(),
+                caps[1].to_string(),
+                caps[2].to_string(),
+                caps[3].to_string(),
+                caps[5].to_string(),
+            ));
+        }
+    }
+    let Some((sel_end, lc_var, sel_arr, iter_var, ac_var)) = matched_sel else {
+        return Err("Could not locate activeUsageModel block in ChatView chunk".to_string());
+    };
+
+    let usage_prop_pattern = format!(
+        r"usage:\{{providerInstanceId:{},model:{},providers:([A-Za-z0-9_$]+),sources:",
+        regex::escape(&ac_var),
+        regex::escape(&lc_var),
+    );
+    let usage_prop_re = Regex::new(&usage_prop_pattern).map_err(|e| e.to_string())?;
+    let providers_var = usage_prop_re
+        .captures(&out)
+        .map(|c| c[1].to_string())
+        .ok_or_else(|| {
+            "Could not locate ThreadDetailsPanel usage prop in ChatView chunk".to_string()
+        })?;
+
+    let scope_decl = format!(
+        ",__t3jcodeUp=__t3jcodeScopeProvidersQuota({providers_var},{ac_var},[{sel_arr}].find({iter_var}=>{iter_var}?.instanceId==={ac_var})?.options)"
+    );
+    out.insert_str(sel_end, &scope_decl);
+
+    // 2a. Route `useUsageLimitsPanel` (`panelKey:...,providerInstanceId:ac,model:lc,...,providers:Ds`) to `__t3jcodeUp`.
+    let panel_pattern = format!(
+        r"(providerInstanceId:{},model:{},providerDriver:[^,]+,providers:){}(,sources:)",
+        regex::escape(&ac_var),
+        regex::escape(&lc_var),
+        regex::escape(&providers_var),
+    );
+    let panel_re = Regex::new(&panel_pattern).map_err(|e| e.to_string())?;
+    out = replace_unique(&out, "chat_view_usage_limits_panel", &panel_re, |caps| {
+        format!("{}__t3jcodeUp{}", &caps[1], &caps[2])
+    })?;
+
+    // 2b. Route `ThreadDetailsPanel` `usage:{...,providers:Ds}` and its React Compiler memo slot to `__t3jcodeUp`.
+    let usage_match = usage_prop_re
+        .find(&out)
+        .ok_or_else(|| "Could not re-locate ThreadDetailsPanel usage prop".to_string())?;
+    let usage_start = usage_match.start();
+    let usage_end = usage_match.end();
+    let before_win_start = usage_start.saturating_sub(3500);
+    let check_re = Regex::new(&format!(
+        r"([A-Za-z0-9_$]+\[\d+\])!=={}",
+        regex::escape(&providers_var)
+    ))
+    .map_err(|e| e.to_string())?;
+    let memo_slot = check_re
+        .captures_iter(&out[before_win_start..usage_start])
+        .last()
+        .map(|c| {
+            let m = c.get(0).unwrap();
+            (
+                before_win_start + m.start(),
+                before_win_start + m.end(),
+                c[1].to_string(),
+            )
+        });
+    let after_win_end = (usage_end + 2500).min(out.len());
+    let store_span = memo_slot.as_ref().and_then(|(_, _, slot)| {
+        let needle = format!("{slot}={providers_var}");
+        out[usage_end..after_win_end].find(&needle).map(|rel| {
+            (
+                usage_end + rel,
+                usage_end + rel + needle.len(),
+                slot.clone(),
+            )
+        })
+    });
+
+    // Apply edits from highest offset to lowest so earlier offsets stay valid.
+    if let Some((s_start, s_end, slot)) = store_span {
+        out.replace_range(s_start..s_end, &format!("{slot}=__t3jcodeUp"));
+    }
+    let usage_repl = format!(
+        "usage:{{providerInstanceId:{ac_var},model:{lc_var},providers:__t3jcodeUp,sources:"
+    );
+    out.replace_range(usage_start..usage_end, &usage_repl);
+    if let Some((c_start, c_end, slot)) = memo_slot {
+        out.replace_range(c_start..c_end, &format!("{slot}!==__t3jcodeUp"));
+    }
+
+    Ok(format!("{CHAT_VIEW_ACCOUNT_SCOPE_HELPER_JS}{out}"))
+}
+
+/// Locates T3's `UsageLimitsPooled` client chunk inside a `client/assets/` directory on disk.
+fn find_disk_usage_limits_chunk(assets_dir: &Path) -> Option<(PathBuf, String)> {
+    let entries = fs::read_dir(assets_dir).ok()?;
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("js"))
+        .collect();
+    files.sort_by_key(|path| {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        (!name.starts_with("Usage"), name.to_string())
+    });
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains("No provider on the selected environments reports subscription limits.")
+            && text.contains("usageLimitSources")
+        {
+            return Some((path, text));
+        }
+    }
+    None
+}
+
+/// Locates T3's `UsageLimitsPooled` client chunk inside `server.asar` (`dist/client/assets/`).
+fn find_usage_limits_chunk(archive: &AsarArchive) -> Option<(String, String)> {
+    let dir = "dist/client/assets";
+    let mut files: Vec<String> = archive
+        .list_dir(dir)
+        .into_iter()
+        .filter(|name| name.ends_with(".js"))
+        .collect();
+    files.sort_by_key(|name| (!name.starts_with("Usage"), name.clone()));
+    for name in files {
+        let rel = format!("{dir}/{name}");
+        let Ok(Some(bytes)) = archive.read_file(&rel) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if text.contains("No provider on the selected environments reports subscription limits.")
+            && text.contains("usageLimitSources")
+        {
+            return Some((rel, text));
+        }
+    }
+    None
+}
+
+/// Top-level helper injected into `UsageAccessDialog-*.js` (`UsageLimitsPooled`) so `/usage`
+/// pools J-Code's per-account snapshots (`jcode-accounts`) under `ACP Registry` without duplicating
+/// native `acpRegistry` provider rows (which also carry Antigravity windows for the sidebar).
+const USAGE_POOL_SCOPE_HELPER_JS: &str = "const __t3jcodeScopeUsageAccounts=(__accs)=>{try{if(!Array.isArray(__accs))return __accs;const __hasJcode=__accs.some(__a=>__a?.driver===`acpRegistry`&&Array.isArray(__a.environments)&&__a.environments.length===0&&String(__a.key??``).includes(`:jcode-accounts:`));return __hasJcode?__accs.filter(__a=>!(__a?.driver===`acpRegistry`&&Array.isArray(__a.environments)&&__a.environments.length>0)):__accs}catch{return __accs}};\n";
+
+/// Patches T3's `UsageLimitsPooled` chunk so `/usage` displays J-Code's per-account breakdown
+/// under `ACP Registry` without duplicating native provider rows.
+pub fn patch_usage_limits_pooled(source: &str) -> Result<String, String> {
+    if source.contains("__t3jcodeScopeUsageAccounts") {
+        return Ok(source.to_string());
+    }
+    let anchor = source
+        .find("No provider on the selected environments reports subscription limits.")
+        .ok_or_else(|| "Could not locate UsageLimitsPooled anchor in client chunk".to_string())?;
+    let win_start = anchor.saturating_sub(600);
+    let pool_re = Regex::new(
+        r"let ([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\),([A-Za-z0-9_$]+)\),",
+    )
+    .map_err(|e| e.to_string())?;
+    let caps = pool_re
+        .captures(&source[win_start..anchor])
+        .ok_or_else(|| {
+            "Could not locate collectLimitPools call in UsageLimitsPooled".to_string()
+        })?;
+    let m = caps.get(0).unwrap();
+    let start = win_start + m.start();
+    let end = win_start + m.end();
+    let repl = format!(
+        "let {out_var}={pools_fn}(__t3jcodeScopeUsageAccounts({accts_fn}({pres_var})),{now_var}),",
+        out_var = &caps[1],
+        pools_fn = &caps[2],
+        accts_fn = &caps[3],
+        pres_var = &caps[4],
+        now_var = &caps[5],
+    );
+    let mut out = String::with_capacity(source.len() + USAGE_POOL_SCOPE_HELPER_JS.len() + 64);
+    out.push_str(source);
+    out.replace_range(start..end, &repl);
+    Ok(format!("{USAGE_POOL_SCOPE_HELPER_JS}{out}"))
 }
 
 /// Top-level helper injected into `ProviderModelPicker-*.js` to map `subProvider` to built-in
@@ -1326,10 +1720,29 @@ pub fn apply_t3_patch(
         let needs_ws_skills = current_text.contains("restamp")
             && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
         let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
+        let needs_subprovider_live_fix =
+            desired.sub_providers && current_text.contains("description:null}))");
         let needs_icon_upgrade = desired.sub_providers
             && find_model_picker_chunk(&current_archive)
                 .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
-        if !needs_exp_gate && !needs_ws_skills && !needs_port_discovery && !needs_icon_upgrade {
+        let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
+            && find_chat_view_chunk(&current_archive)
+                .is_some_and(|(_, text)| !text.contains("__t3jcodeFilterModels"));
+        let needs_usage_sources_upgrade = desired.quota
+            && current_text.contains("UsageLimitSources.publish")
+            && !current_text.contains("__t3jcodeAttachUsageSources");
+        let needs_usage_pool_upgrade = desired.quota
+            && find_usage_limits_chunk(&current_archive)
+                .is_some_and(|(_, text)| !text.contains("__t3jcodeScopeUsageAccounts"));
+        if !needs_exp_gate
+            && !needs_ws_skills
+            && !needs_port_discovery
+            && !needs_subprovider_live_fix
+            && !needs_icon_upgrade
+            && !needs_account_scope_upgrade
+            && !needs_usage_sources_upgrade
+            && !needs_usage_pool_upgrade
+        {
             return Ok(inspection);
         }
     }
@@ -1394,6 +1807,36 @@ pub fn apply_t3_patch(
         None
     };
 
+    let client_account_scope_patch = if desired.quota || desired.sub_providers {
+        match find_chat_view_chunk(&source_archive) {
+            Some((path, text)) => match patch_chat_view_account_scope(&text) {
+                Ok(patched) => Some((path, patched)),
+                Err(err) => {
+                    warnings.push(format!("account scope not applied: {err}"));
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let client_usage_pool_patch = if desired.quota {
+        match find_usage_limits_chunk(&source_archive) {
+            Some((path, text)) => match patch_usage_limits_pooled(&text) {
+                Ok(patched) => Some((path, patched)),
+                Err(err) => {
+                    warnings.push(format!("usage pool scoping not applied: {err}"));
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
     if dry_run {
         let has_backup = bak_path.is_file() || need_backup_write;
         return Ok(T3PatchReport {
@@ -1411,6 +1854,12 @@ pub fn apply_t3_patch(
     replacements.insert(chunk_path.clone(), patched_text.into_bytes());
     if let Some((client_path, client_text)) = client_icon_patch {
         replacements.insert(client_path, client_text.into_bytes());
+    }
+    if let Some((chat_path, chat_text)) = client_account_scope_patch {
+        replacements.insert(chat_path, chat_text.into_bytes());
+    }
+    if let Some((usage_path, usage_text)) = client_usage_pool_patch {
+        replacements.insert(usage_path, usage_text.into_bytes());
     }
     let tmp_asar = asar_path.with_extension("asar.t3jcode-tmp");
     if let Err(err) = source_archive.rewrite_with_replacements(&replacements, &tmp_asar) {
@@ -1503,10 +1952,29 @@ fn apply_t3_sea_patch(
         let needs_ws_skills = current_text.contains("restamp")
             && !current_text.contains("__t3jcodeMergeWorkspaceSkills");
         let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
+        let needs_subprovider_live_fix =
+            desired.sub_providers && current_text.contains("description:null}))");
         let needs_icon_upgrade = desired.sub_providers
             && find_disk_model_picker_chunk(client_assets_dir)
                 .is_some_and(|(_, text)| !text.contains("__t3jcodeIconDriver"));
-        if !needs_exp_gate && !needs_ws_skills && !needs_port_discovery && !needs_icon_upgrade {
+        let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
+            && find_disk_chat_view_chunk(client_assets_dir)
+                .is_some_and(|(_, text)| !text.contains("__t3jcodeFilterModels"));
+        let needs_usage_sources_upgrade = desired.quota
+            && current_text.contains("UsageLimitSources.publish")
+            && !current_text.contains("__t3jcodeAttachUsageSources");
+        let needs_usage_pool_upgrade = desired.quota
+            && find_disk_usage_limits_chunk(client_assets_dir)
+                .is_some_and(|(_, text)| !text.contains("__t3jcodeScopeUsageAccounts"));
+        if !needs_exp_gate
+            && !needs_ws_skills
+            && !needs_port_discovery
+            && !needs_subprovider_live_fix
+            && !needs_icon_upgrade
+            && !needs_account_scope_upgrade
+            && !needs_usage_sources_upgrade
+            && !needs_usage_pool_upgrade
+        {
             return Ok(T3PatchReport {
                 asar_path: Some(binary_path.to_path_buf()),
                 backup_path: Some(bak_path.to_path_buf()),
@@ -1571,6 +2039,36 @@ fn apply_t3_sea_patch(
         None
     };
 
+    let client_account_scope_patch = if desired.quota || desired.sub_providers {
+        match find_disk_chat_view_chunk(client_assets_dir) {
+            Some((path, text)) => match patch_chat_view_account_scope(&text) {
+                Ok(patched) => Some((path, text, patched)),
+                Err(err) => {
+                    warnings.push(format!("account scope not applied: {err}"));
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let client_usage_pool_patch = if desired.quota {
+        match find_disk_usage_limits_chunk(client_assets_dir) {
+            Some((path, text)) => match patch_usage_limits_pooled(&text) {
+                Ok(patched) => Some((path, text, patched)),
+                Err(err) => {
+                    warnings.push(format!("usage pool scoping not applied: {err}"));
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
     if dry_run {
         return Ok(T3PatchReport {
             asar_path: Some(binary_path.to_path_buf()),
@@ -1613,6 +2111,38 @@ fn apply_t3_sea_patch(
         {
             let _ = fs::remove_file(&picker_tmp);
             warnings.push(format!("model icons not applied: {err}"));
+        }
+    }
+
+    if let Some((chat_path, orig_chat, patched_chat)) = client_account_scope_patch
+        && patched_chat != orig_chat
+    {
+        let chat_bak = backup_path_for(&chat_path);
+        if !orig_chat.contains("__t3jcodeFilterModels") && !chat_bak.is_file() {
+            let _ = fs::write(&chat_bak, orig_chat.as_bytes());
+        }
+        let chat_tmp = chat_path.with_extension("js.t3jcode-tmp");
+        if fs::write(&chat_tmp, patched_chat.as_bytes()).is_ok()
+            && let Err(err) = replace_file_atomically(&chat_tmp, &chat_path)
+        {
+            let _ = fs::remove_file(&chat_tmp);
+            warnings.push(format!("account scope not applied: {err}"));
+        }
+    }
+
+    if let Some((usage_path, orig_usage, patched_usage)) = client_usage_pool_patch
+        && patched_usage != orig_usage
+    {
+        let usage_bak = backup_path_for(&usage_path);
+        if !orig_usage.contains("__t3jcodeScopeUsageAccounts") && !usage_bak.is_file() {
+            let _ = fs::write(&usage_bak, orig_usage.as_bytes());
+        }
+        let usage_tmp = usage_path.with_extension("js.t3jcode-tmp");
+        if fs::write(&usage_tmp, patched_usage.as_bytes()).is_ok()
+            && let Err(err) = replace_file_atomically(&usage_tmp, &usage_path)
+        {
+            let _ = fs::remove_file(&usage_tmp);
+            warnings.push(format!("usage pool scoping not applied: {err}"));
         }
     }
 
@@ -1765,6 +2295,34 @@ fn revert_t3_sea_patch(
         }
     }
 
+    if let Some((chat_path, _)) = find_disk_chat_view_chunk(client_assets_dir) {
+        let chat_bak = backup_path_for(&chat_path);
+        if chat_bak.is_file() {
+            let chat_tmp = chat_path.with_extension("js.t3jcode-restore");
+            if fs::copy(&chat_bak, &chat_tmp).is_ok()
+                && replace_file_atomically(&chat_tmp, &chat_path).is_ok()
+            {
+                let _ = fs::remove_file(&chat_bak);
+            } else {
+                let _ = fs::remove_file(&chat_tmp);
+            }
+        }
+    }
+
+    if let Some((usage_path, _)) = find_disk_usage_limits_chunk(client_assets_dir) {
+        let usage_bak = backup_path_for(&usage_path);
+        if usage_bak.is_file() {
+            let usage_tmp = usage_path.with_extension("js.t3jcode-restore");
+            if fs::copy(&usage_bak, &usage_tmp).is_ok()
+                && replace_file_atomically(&usage_tmp, &usage_path).is_ok()
+            {
+                let _ = fs::remove_file(&usage_bak);
+            } else {
+                let _ = fs::remove_file(&usage_tmp);
+            }
+        }
+    }
+
     Ok(T3PatchReport {
         asar_path: Some(binary_path.to_path_buf()),
         backup_path: Some(bak_path.to_path_buf()),
@@ -1913,5 +2471,41 @@ mod tests {
             patch_port_discovery_agy_acp(&patched).is_none(),
             "re-patching must be a no-op"
         );
+    }
+
+    #[test]
+    fn chat_view_account_scope_patch_is_idempotent_and_rewires_memo() {
+        let sample = concat!(
+            "let Zi=ii.promptEffort,$i=ii.modelOptionsForDispatch,ea;",
+            "let ta=ea,na=ni,ra,ia;",
+            "if(t[169]!==Kr){ra=new Map;for(let e of Kr)ra.set(e.instanceId,oi(fe,e,e.instanceId===Zr?na:null));",
+            "ia=(ra.get(Zr)??[]).some(e=>e.slug===na)?na:at(na,$r)??na,t[169]=Kr,t[174]=ra,t[175]=ia}",
+            "else ra=t[174],ia=t[175];",
+            "let ac=ec?.instanceId??null,lc=[Os?yt:null,Lr?.modelSelection].find(e=>e?.instanceId===ac)?.model??null;",
+            "let p=O7({environmentId:i,threadKey:T,panelKey:$c,providerInstanceId:ac,model:lc,providerDriver:cc?.driver??null,providers:Ds,sources:Cs?.usageLimitSources??EP});",
+            "if(t[817]!==Ds){x({usage:{providerInstanceId:ac,model:lc,providers:Ds,sources:Cs?.usageLimitSources??EP,contextWindow:jl}});t[817]=Ds}"
+        );
+        let patched = patch_chat_view_account_scope(sample).expect("should patch ChatView sample");
+        assert!(patched.contains("__t3jcodeFilterModels(ra,Kr,Zr,$i,null,na,null);"));
+        assert!(patched.contains("__t3jcodeUp=__t3jcodeScopeProvidersQuota(Ds,ac,"));
+        assert!(patched.contains("providerDriver:cc?.driver??null,providers:__t3jcodeUp,sources:"));
+        assert!(patched.contains("t[817]!==__t3jcodeUp"));
+        assert!(
+            patched
+                .contains("usage:{providerInstanceId:ac,model:lc,providers:__t3jcodeUp,sources:")
+        );
+        assert!(patched.contains("t[817]=__t3jcodeUp"));
+        let again = patch_chat_view_account_scope(&patched).expect("re-patch should be idempotent");
+        assert_eq!(patched, again);
+    }
+
+    #[test]
+    fn usage_limits_pooled_patch_is_idempotent() {
+        let sample = "function yt(e){let e=A(E(n),r),g=k(n);return `No provider on the selected environments reports subscription limits.`;}";
+        let patched = patch_usage_limits_pooled(sample).expect("should patch UsageLimitsPooled");
+        assert!(patched.contains("const __t3jcodeScopeUsageAccounts="));
+        assert!(patched.contains("let e=A(__t3jcodeScopeUsageAccounts(E(n)),r),"));
+        let again = patch_usage_limits_pooled(&patched).expect("re-patch should be idempotent");
+        assert_eq!(patched, again);
     }
 }
