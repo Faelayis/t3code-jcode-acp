@@ -170,8 +170,24 @@ All experimental flags default to **off**. Adding `--experiment` (or `--experime
 | `subproviders` | Structured `subProvider` / `subProviders` grouping and brand icons (row + trigger) in T3 Code's model picker (passed via `_meta.subProvider`) | Flat model list with default ACP icon |
 | `limits` | Expands T3 `acpRegistry` bounds (`256 → 1024` models, `64 → 256` option choices, `16 → 32` descriptors) | Caps cleanly to `256 / 64 / 16` while keeping the active model |
 | `mcp` | Removes `deferMcpTools` filtering (`mcpExposure`) and sets `reportsPerTurnPromptUsage` in patched `server.asar` | Standard T3 MCP exposure (`t3-tool-exposure`) |
-| `quota` | Attaches `ServerProvider.usageLimits` from `~/.jcode/t3-quota.json` to matching `acpRegistry` snapshots so the sidebar `/usage` panel renders J-Code + cached Antigravity bars | `/usage` and `/ag --live` commands inside a thread |
+| `quota` | Attaches `ServerProvider.usageLimits` from `~/.jcode/t3-quota.json` to matching `acpRegistry` snapshots so the sidebar `Usage limits` panel renders J-Code + Antigravity bars, with 0ms client-side Antigravity account scoping (`ChatView`) | `/usage` and `/ag --live` commands inside a thread |
 | `autopatch` | Auto-patches `server.asar` on `--experiment` launch if missing or stale (restart T3 Code once to activate) | Falls back safely until T3 restarts or `experiments apply` runs |
+
+#### Sidebar Quota Panel (`Usage limits`) Support
+
+With `--experiment` (`quota` enabled + patched T3 runtime), the Thread Details sidebar `Usage limits` panel and `/usage-limits` render percentage quota windows for the active J-Code instance:
+
+| Provider | Sidebar `Usage limits` | Live Switch (0ms) | Data Source | Notes |
+| --- | :---: | :---: | --- | --- |
+| **Antigravity** | ✅ | ✅ | T3 live cache / `providers` in memory | Instant 0ms model + quota filter when switching `Account` (`Gemini Models` & `Claude and GPT models`, 5-hour / Weekly); never background-polls `agy` |
+| **OpenAI (ChatGPT / Codex OAuth)** | ✅ | Backend refresh | `jcode usage --no-update` → `~/.jcode/t3-quota.json` | Session / Weekly / Monthly windows; filtered by pinned OAuth account |
+| **Claude (Anthropic OAuth)** | ✅ | Backend refresh | `jcode usage --no-update` → `~/.jcode/t3-quota.json` | 5-hour / 7-day windows; filtered by pinned OAuth account |
+| **Gemini (Google OAuth)** | ✅ | Backend refresh | `jcode usage --no-update` → `~/.jcode/t3-quota.json` | Shown when J-Code returns percentage windows |
+| **GitHub Copilot** | ✅ | Backend refresh | `jcode usage --no-update` → `~/.jcode/t3-quota.json` | Premium request / monthly windows |
+| **Kimi for Coding / Z.ai Coding Plan / Cursor / OpenRouter** | ✅ | Backend refresh | `jcode usage --no-update` (generic bar parser) | Auto-parsed whenever `jcode usage` outputs percentage bars |
+| **OpenCode Go / API-Key Providers** *(DeepSeek, Moonshot, OpenAI/Anthropic API keys, etc.)* | ❌ *(no % bar)* | — | `jcode usage` (`Key status` / `Balance` / `Local spend`) | Upstream API exposes no percentage quota windows; view status & local spend via `/usage` in-thread |
+
+> On linked remote environments (e.g. Windows T3 Desktop connected to a remote Linux host), 0ms client-side filtering requires patching the local client runtime too; `~/.jcode/t3-quota.json` bars still display from the remote host.
 
 Patched `server.asar` also isolates all experiment hooks per instance (`--experiment` / `--no-experiment`) and adds per-workspace `snapshotForCwd` skill discovery so project-local `$skills` appear immediately per project without leaking across workspaces (non-experiment instances stay untouched, and `/experiments` UI stays hidden unless enabled).
 

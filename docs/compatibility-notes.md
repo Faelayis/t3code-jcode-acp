@@ -109,6 +109,6 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | --- | :---: | --- |
 | **T3 Built-in Drivers** | ✅ | Built-in sidebar quota widget probes first-party drivers directly. |
 | **Standalone J-Code** | — | No T3 Code sidebar UI (use TUI usage commands). |
-| **T3 + `t3code-jcode-acp`** | ⚠️ | Without experiments, T3 Code's sidebar quota widget does not probe custom `acpRegistry` providers: use `/usage` (`/usage all`) and `/ag --live` inside any thread. With `experiments quota` + a patched `server.asar`, J-Code and cached Antigravity bars render directly in the sidebar `/usage` panel (proxy refreshes `~/.jcode/t3-quota.json`; never background-polls `agy`). |
+| **T3 + `t3code-jcode-acp`** | ⚠️ | Without experiments, T3 Code's sidebar quota widget does not probe custom `acpRegistry` providers: use `/usage` (`/usage all`) and `/ag --live` inside any thread. With `experiments quota` + a patched T3 runtime, J-Code OAuth/plan bars (`~/.jcode/t3-quota.json`) and live 0ms Antigravity account-scoped bars render directly in the sidebar `Usage limits` panel (never background-polls `agy`). API-key providers without percentage windows (e.g. OpenCode Go) remain available via `/usage` in-thread. |
 
 - See [Sidebar Quota Panel](feature-compatibility.md#ui).
