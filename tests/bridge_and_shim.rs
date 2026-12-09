@@ -1709,7 +1709,9 @@ fn mcp_bridge_exposes_and_relays_ask_question_tool() {
 
 #[test]
 fn context_bloat_guard_clean_ask_question_swarm_strip_and_quota_helpers() {
-    use t3code_jcode_acp::acp::labels::is_quota_or_rate_limit_error;
+    use t3code_jcode_acp::acp::labels::{
+        is_provider_auth_or_unavailable_error, is_quota_or_rate_limit_error,
+    };
     use t3code_jcode_acp::acp::plan::PlanTracker;
     use t3code_jcode_acp::acp::proxy::parse_quota_recovery_action;
     use t3code_jcode_acp::acp::tokens::TokenTracker;
@@ -1797,6 +1799,24 @@ fn context_bloat_guard_clean_ask_question_swarm_strip_and_quota_helpers() {
     assert_eq!(
         parse_quota_recovery_action(&json!({ "result": { "action": "cancel" } })),
         None
+    );
+
+    // Provider auth/unusable classifier & disable action parsing
+    assert!(is_provider_auth_or_unavailable_error(&json!({
+        "code": -32603,
+        "message": "No tokens/providers left: no usable provider right now. GitHub Copilot is not authenticated."
+    })));
+    assert!(is_provider_auth_or_unavailable_error(&json!({
+        "message": "HTTP 403 Forbidden"
+    })));
+    assert!(!is_provider_auth_or_unavailable_error(&json!({
+        "message": "Context length exceeded: 200000 tokens"
+    })));
+    assert_eq!(
+        parse_quota_recovery_action(&json!({
+            "result": { "action": "accept", "content": { "action": "disable:copilot" } }
+        })),
+        Some("disable:copilot".to_string())
     );
 
     let _ = fs::remove_dir_all(tmp);

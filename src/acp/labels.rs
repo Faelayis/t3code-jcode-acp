@@ -86,6 +86,13 @@ static QUOTA_RATE_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:429|resource_exhausted|too many requests)\b|rate[\s_-]?limit|quota|credits?\s+balance\s+is\s+too\s+low|exhausted")
         .expect("valid regex")
 });
+/// Matches unusable-provider / 403 / no-usable-provider errors alongside `LIKELY_AUTH_RE`.
+static PROVIDER_UNAVAILABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)no\s+tokens/providers\s+left|no\s+usable\s+provider|\bhttp\s+403\b|\bforbidden\b",
+    )
+    .expect("valid regex")
+});
 /// Captures the leading lowercase alphabetical family prefix (e.g. `"claude"`, `"gemini"`, `"gpt"`) for sorting.
 static FAMILY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([a-z]+)").expect("valid regex"));
@@ -279,6 +286,20 @@ pub fn is_quota_or_rate_limit_error(err_obj: &serde_json::Value) -> bool {
         None => err_obj.to_string(),
     };
     QUOTA_RATE_LIMIT_RE.is_match(&msg)
+}
+
+/// Returns `true` if `err_obj` describes an unauthenticated, 401/403, or unusable provider error.
+///
+/// Used strictly to offer a manual user-confirmed recovery card (switch model or disable provider).
+pub fn is_provider_auth_or_unavailable_error(err_obj: &serde_json::Value) -> bool {
+    if err_obj.is_null() {
+        return false;
+    }
+    let msg = match err_obj.as_str() {
+        Some(s) => s.to_string(),
+        None => err_obj.to_string(),
+    };
+    is_likely_auth_error_message(&msg) || PROVIDER_UNAVAILABLE_RE.is_match(&msg)
 }
 
 /// Converts kebab-case, snake_case, or camelCase identifiers into space-separated Title Case labels.

@@ -51,8 +51,9 @@ use crate::acp::labels::{
     EFFORT_SORT_ORDER, PREFERRED_EFFORT_ORDER, extract_bare_model_slug,
     extract_effort_from_raw_model, format_effort_label, is_antigravity_broken_pipe_error,
     is_antigravity_session_not_found_error, is_likely_auth_error_message,
-    is_quota_or_rate_limit_error, is_reasoning_option_id, is_unsupported_reasoning_effort_error,
-    load_t3_model_reasoning_map, normalize_merge_key, to_title_case_label,
+    is_provider_auth_or_unavailable_error, is_quota_or_rate_limit_error, is_reasoning_option_id,
+    is_unsupported_reasoning_effort_error, load_t3_model_reasoning_map, normalize_merge_key,
+    to_title_case_label,
 };
 use crate::acp::plan::{PlanTracker, annotate_subagent_tool_call};
 use crate::acp::skills::{
@@ -1253,10 +1254,11 @@ impl ProxyState {
         None
     }
 
-    /// Offers a manual-only `elicitation/create` recovery card when a prompt fails with 429/quota.
+    /// Offers a manual-only `elicitation/create` recovery card when a prompt fails with 429/quota
+    /// or an unauthenticated/unusable provider error.
     ///
     /// Never auto-switches or auto-retries: holds `err_resp` until the user explicitly chooses
-    /// another Antigravity account, a J-Code native model, or `"stop"`.
+    /// another Antigravity account, another model, disabling the broken provider, or `"stop"`.
     fn maybe_prompt_quota_recovery(
         &mut self,
         entry: InFlightPrompt,
@@ -1272,7 +1274,9 @@ impl ProxyState {
         let Some(err_obj) = err_resp.get("error") else {
             return Some(err_resp);
         };
-        if !is_quota_or_rate_limit_error(err_obj) {
+        let is_auth_unavail = is_provider_auth_or_unavailable_error(err_obj);
+        let is_quota = !is_auth_unavail && is_quota_or_rate_limit_error(err_obj);
+        if !is_auth_unavail && !is_quota {
             return Some(err_resp);
         }
         let mut options = Vec::new();
@@ -1299,7 +1303,12 @@ impl ProxyState {
             .exposed_list
             .iter()
             .filter(|m| {
-                !m.primary_provider.eq_ignore_ascii_case("antigravity")
+                let exclude_prov = if is_auth_unavail {
+                    active_prov
+                } else {
+                    "antigravity"
+                };
+                !m.primary_provider.eq_ignore_ascii_case(exclude_prov)
                     && m.id != self.current_exposed_model_id
             })
             .take(2)
@@ -1307,7 +1316,17 @@ impl ProxyState {
             options.push(json!({
                 "value": format!("model:{}", model.id),
                 "label": format!("Switch model → {} ({})", model.name, model.primary_provider),
-                "description": "Continue in this thread using a J-Code-managed model."
+                "description": "Continue in this thread using another available model."
+            }));
+        }
+        if is_auth_unavail
+            && !active_prov.is_empty()
+            && !active_prov.eq_ignore_ascii_case("antigravity")
+        {
+            options.push(json!({
+                "value": format!("disable:{active_prov}"),
+                "label": format!("Disable {active_prov} in catalog & stop"),
+                "description": "Hide this unauthenticated provider from T3's model picker and keep the error."
             }));
         }
         if options.is_empty() {
@@ -1318,11 +1337,22 @@ impl ProxyState {
             "label": "Stop (keep error)",
             "description": "Do not switch account or model; return the original error."
         }));
+        let (card_msg, card_header) = if is_auth_unavail {
+            (
+                "Provider authentication failed or unavailable. Choose how to continue:",
+                "Provider Auth",
+            )
+        } else {
+            (
+                "Quota or rate limit reached (429). Choose how to continue:",
+                "Quota / 429",
+            )
+        };
         let args = json!({
-            "message": "Quota or rate limit reached (429). Choose how to continue:",
+            "message": card_msg,
             "questions": [{
                 "id": "action",
-                "header": "Quota / 429",
+                "header": card_header,
                 "question": "How would you like to recover this turn?",
                 "options": options
             }]
@@ -1455,6 +1485,41 @@ impl ProxyState {
                 self.emit_json(&out);
                 return Some(Vec::new());
             }
+        } else if let Some(prov_id) = choice.strip_prefix("disable:") {
+            let id = resolve_provider_id(prov_id, &self.bundle.provider_registry);
+            if !id.is_empty() {
+                let mut disabled = self.bundle.acp_config.disabled_providers.clone();
+                disabled.push(id.clone());
+                let disabled = normalize_provider_id_list(disabled);
+                let enabled: Vec<String> = self
+                    .bundle
+                    .acp_config
+                    .enabled_providers
+                    .iter()
+                    .filter(|p| *p != &id)
+                    .cloned()
+                    .collect();
+                let _ = update_acp_config(
+                    AcpConfigPatch {
+                        enabled_providers: Some(enabled),
+                        disabled_providers: Some(disabled),
+                        ..AcpConfigPatch::default()
+                    },
+                    &self.paths.jcode_dir,
+                );
+                self.reload_catalog_bundle(true);
+                self.emit_config_options_update(&held.entry.session_id);
+                self.emit_chat_chunk(
+                    &held.entry.session_id,
+                    &format!(
+                        "> 🚫 Disabled provider `{id}` in catalog ({} models active)\n\n",
+                        self.bundle.catalog.exposed_list.len()
+                    ),
+                );
+            }
+            let out = self.transform_outbound(held.original_err);
+            self.emit_json(&out);
+            return Some(Vec::new());
         } else {
             let out = self.transform_outbound(held.original_err);
             self.emit_json(&out);
@@ -1467,6 +1532,36 @@ impl ProxyState {
             .insert(held.prompt_id_key, held.entry);
         to_child.push(retry_msg);
         Some(to_child)
+    }
+
+    /// Emits clean JSON-RPC internal error responses for any in-flight prompts if `jcode acp`
+    /// exits unexpectedly, preventing T3 Code from seeing an opaque EOF stream-closed failure.
+    fn fail_in_flight_prompts_on_child_exit(&mut self, exit_code: i32) {
+        let mut pending: Vec<Value> = self
+            .in_flight_prompts
+            .drain()
+            .filter_map(|(_, entry)| entry.msg.get("id").cloned())
+            .filter(|id| !id.is_null())
+            .collect();
+        if let Some(held) = self.held_quota_prompt.take()
+            && let Some(id) = held.entry.msg.get("id").cloned()
+            && !id.is_null()
+        {
+            pending.push(id);
+        }
+        for req_id in pending {
+            // Use `JSONRPC_INTERNAL_ERROR` (-32603) so T3 does not misclassify a child exit as auth (-32000).
+            self.emit_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": JSONRPC_INTERNAL_ERROR,
+                    "message": format!(
+                        "J-Code ACP subprocess exited unexpectedly (exit code {exit_code}) before completing the turn. Retry the turn or run `t3code-jcode-acp doctor`."
+                    )
+                }
+            }));
+        }
     }
 
     /// Consumes an inbound JSON-RPC response from T3 Code if it matches an outstanding reverse
@@ -5957,9 +6052,12 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             let _ = state.out_tx.send(line);
                         }
                     }
-                    // Child `jcode acp` exited or closed stdout: capture status and exit loop.
+                    // Child `jcode acp` exited or closed stdout: fail pending prompts cleanly before exiting.
                     Ok(None) | Err(_) => {
                         exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(0);
+                        if !close_requested {
+                            state.fail_in_flight_prompts_on_child_exit(exit_code);
+                        }
                         break;
                     }
                 }
