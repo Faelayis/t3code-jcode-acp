@@ -2,6 +2,19 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.3] - 2026-12-09
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Features
+
+- [`25018b4`](https://github.com/Faelayis/t3code-jcode-acp/commit/25018b4ac411cdff54a908409595ade8b708d379) Support T3 Provider update checks and isolate restart override (@Faelayis)
+
+**Full Changelog**: [`v0.4.2...v0.4.3`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.2...v0.4.3)
 ## [v0.4.2] - 2026-12-09
 
 ### Compatibility
