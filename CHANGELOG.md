@@ -2,6 +2,25 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.2] - 2026-12-09
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Changed
+
+- [`e1b1255`](https://github.com/Faelayis/t3code-jcode-acp/commit/e1b1255af783ea0c3939353f66d4bf007639ad4f) Improve ACP provider recovery and child exit handling (@Faelayis)
+- [`fc2475c`](https://github.com/Faelayis/t3code-jcode-acp/commit/fc2475cfec0644761b98d1d24a03daad65a2c470) Improve Antigravity ACP recovery, context guard, and usage telemetry (@Faelayis)
+
+### Maintenance
+
+- [`57a7851`](https://github.com/Faelayis/t3code-jcode-acp/commit/57a7851a8cb6b2e1e2929502dcb404bc052a1f01) Relaunch T3 Code outside its Windows job object (@Faelayis)
+- [`65cc0c0`](https://github.com/Faelayis/t3code-jcode-acp/commit/65cc0c078cfe94bdb2b17fc15ce14b0b64d033fa) Find agent message chunks in ACP response (@Faelayis)
+
+**Full Changelog**: [`v0.4.1...v0.4.2`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.1...v0.4.2)
 ## [v0.4.1] - 2026-12-09
 
 ### Compatibility
