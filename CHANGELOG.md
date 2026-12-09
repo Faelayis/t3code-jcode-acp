@@ -2,6 +2,24 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.6] - 2026-12-09
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Documentation
+
+- [`10cd7b7`](https://github.com/Faelayis/t3code-jcode-acp/commit/10cd7b7ad45209dda6914f5d2e92cd629a627414) Document sidebar quota panel provider support (@Faelayis)
+
+### Maintenance
+
+- [`650680d`](https://github.com/Faelayis/t3code-jcode-acp/commit/650680d67565db2a5f2f48725652ff907b6c174a) Scope models and pooled usage limits in T3 runtime patches (@Faelayis)
+- [`afab0fa`](https://github.com/Faelayis/t3code-jcode-acp/commit/afab0fac3ad3da0270bc1d3a3ec27b4e4982642b) Scope quota windows by model family and add per-account snapshots (@Faelayis)
+
+**Full Changelog**: [`v0.4.5...v0.4.6`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.5...v0.4.6)
 ## [v0.4.5] - 2026-12-09
 
 ### Compatibility
