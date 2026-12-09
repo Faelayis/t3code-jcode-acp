@@ -1485,3 +1485,22 @@ fn autopatch_restart_slot_prevents_loops_and_allows_new_build() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn format_windows_shell_args_quotes_spaces_and_quotes() {
+    use t3code_jcode_acp::commands::experiments::format_windows_shell_args;
+
+    let args = vec![
+        "experiments".to_string(),
+        "restart".to_string(),
+        "--apply".to_string(),
+        "--t3-resources-dir".to_string(),
+        r"C:\Program Files\T3 Code (Nightly)\resources\".to_string(),
+        "say \"hi\"".to_string(),
+        "".to_string(),
+    ];
+    assert_eq!(
+        format_windows_shell_args(&args),
+        r#"experiments restart --apply --t3-resources-dir "C:\Program Files\T3 Code (Nightly)\resources\\" "say \"hi\"" """#
+    );
+}

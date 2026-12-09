@@ -319,8 +319,9 @@ fn restart_t3_code_with_experiments(
                 break;
             }
             if attempt == 12 {
+                // Omit /T so force-kill targets T3 processes only and never walks back to a restart helper.
                 let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/IM", exe_name])
+                    .args(["/F", "/IM", exe_name])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
@@ -421,18 +422,132 @@ pub fn claim_autopatch_restart_slot(
     writeln!(file, "{now_secs}\n{stamp}").is_ok()
 }
 
+/// Formats CLI arguments into a single Win32 `CommandLineToArgvW`-compatible string for `ShellExecute`.
+pub fn format_windows_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+                return arg.clone();
+            }
+            let mut out = String::with_capacity(arg.len() + 2);
+            out.push('"');
+            let mut backslashes = 0usize;
+            for ch in arg.chars() {
+                match ch {
+                    '\\' => backslashes += 1,
+                    '"' => {
+                        for _ in 0..(backslashes * 2 + 1) {
+                            out.push('\\');
+                        }
+                        backslashes = 0;
+                        out.push('"');
+                    }
+                    _ => {
+                        for _ in 0..backslashes {
+                            out.push('\\');
+                        }
+                        backslashes = 0;
+                        out.push(ch);
+                    }
+                }
+            }
+            for _ in 0..(backslashes * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Appends a single timestamped line to `~/.jcode/restart-helper.log` (best-effort).
+fn append_restart_helper_log(jcode_dir: &Path, message: &str) {
+    let _ = fs::create_dir_all(jcode_dir);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(jcode_dir.join("restart-helper.log"))
+    {
+        let _ = writeln!(file, "[{now_secs}] {message}");
+    }
+}
+
+/// Delegates process launch to the Desktop `explorer.exe` shell (`IShellWindows::FindWindowSW`),
+/// escaping T3 Code's `KILL_ON_JOB_CLOSE` Windows Job Object and process tree while staying in the
+/// interactive desktop session so the relaunched GUI window is visible.
+#[cfg(windows)]
+fn spawn_via_windows_desktop_shell(exe: &Path, args: &[String]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const SCRIPT: &str = "$s=[Activator]::CreateInstance([Type]::GetTypeFromCLSID([Guid]'9BA05972-F6A8-11CF-A442-00A0C90A8F39'));$h=0;$d=$s.FindWindowSW(0,$null,8,[ref]$h,1);if($null -eq $d -or $null -eq $d.Document){exit 2};$d.Document.Application.ShellExecute($env:T3CODE_JCODE_SHELL_EXE,$env:T3CODE_JCODE_SHELL_ARGS,'','open',0)";
+    let arg_str = format_windows_shell_args(args);
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("T3CODE_JCODE_SHELL_EXE", exe)
+        .env("T3CODE_JCODE_SHELL_ARGS", &arg_str)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("Failed to invoke powershell.exe for desktop ShellExecute: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(format!(
+            "Desktop ShellExecute failed (exit {:?}): {}",
+            output.status.code(),
+            if stderr.is_empty() {
+                "no explorer.exe desktop shell"
+            } else {
+                &stderr
+            }
+        ))
+    }
+}
+
 /// Spawns `t3code-jcode-acp experiments restart [--apply]` detached so it survives T3 shutting down this proxy.
 pub fn spawn_detached_t3_restart(override_dir: Option<&str>, apply: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("experiments").arg("restart");
+    let mut args = vec!["experiments".to_string(), "restart".to_string()];
     if apply {
-        cmd.arg("--apply");
+        args.push("--apply".to_string());
     }
     if let Some(dir) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.arg("--t3-resources-dir").arg(dir);
+        args.push("--t3-resources-dir".to_string());
+        args.push(dir.to_string());
     }
+
+    #[cfg(windows)]
+    {
+        match spawn_via_windows_desktop_shell(&exe, &args) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let paths = AppPaths::from_env();
+                append_restart_helper_log(
+                    &paths.jcode_dir,
+                    &format!("warning: {err}; falling back to direct detached spawn"),
+                );
+            }
+        }
+    }
+
+    let mut cmd = Command::new(exe);
+    cmd.args(&args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -870,10 +985,16 @@ pub async fn run_experiments(args: &[String]) -> i32 {
             }
             match restart_t3_code(dir_override.as_deref(), apply_patch) {
                 Ok(msg) => {
+                    if !io::stderr().is_terminal() {
+                        append_restart_helper_log(&paths.jcode_dir, &format!("ok: {msg}"));
+                    }
                     println!("{msg}");
                     0
                 }
                 Err(err) => {
+                    if !io::stderr().is_terminal() {
+                        append_restart_helper_log(&paths.jcode_dir, &format!("error: {err}"));
+                    }
                     eprintln!("{err}");
                     1
                 }
