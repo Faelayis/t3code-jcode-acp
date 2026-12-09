@@ -86,6 +86,38 @@ fn read_t3_configured_command(t3_settings_path: &Path) -> String {
     }
 }
 
+/// Returns the last `--experiment` / `--experiments[=<spec>]` value from T3's configured jcode
+/// `commandArgs`, so `doctor` reflects experiments enabled through T3 Arguments rather than only
+/// `acp-config.json`. Later flags win; `--no-experiment` clears it.
+fn read_t3_configured_experiment_spec(t3_settings_path: &Path) -> Option<String> {
+    let content = fs::read_to_string(t3_settings_path).ok()?;
+    let parsed = parse_json_lenient(&content).ok()?;
+    let args = parsed
+        .get("providerInstances")?
+        .get("jcode")?
+        .get("config")?
+        .get("commandArgs")?
+        .as_array()?;
+
+    let mut spec: Option<Option<String>> = None;
+    for arg in args.iter().filter_map(|v| v.as_str()).map(str::trim) {
+        if arg == "--no-experiment" || arg == "--no-experiments" {
+            spec = Some(None);
+        } else if arg == "--experiment" || arg == "--experiments" {
+            spec = Some(Some("all".to_string()));
+        } else if let Some(value) = arg
+            .strip_prefix("--experiment=")
+            .or_else(|| arg.strip_prefix("--experiments="))
+        {
+            let value = value.trim();
+            spec = Some(Some(
+                if value.is_empty() { "all" } else { value }.to_string(),
+            ));
+        }
+    }
+    spec.flatten()
+}
+
 /// Prints aligned human-readable diagnostics for the T3 Code <-> J-Code integration to stdout.
 ///
 /// Inspects and reports:
@@ -118,6 +150,8 @@ pub fn run_doctor(paths: &AppPaths) {
         } else {
             format!("enabled [{}]", tags.join(", "))
         }
+    } else if let Some(spec) = read_t3_configured_experiment_spec(&t3_settings_path) {
+        format!("enabled via T3 Arguments [--experiment={spec}]")
     } else {
         "off (pass --experiment in T3 Arguments or run `experiments enable all`)".to_string()
     };

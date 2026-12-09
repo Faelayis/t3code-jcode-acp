@@ -240,6 +240,29 @@ fn install_doctor_config_clear_and_uninstall_preserve_other_settings() {
     assert!(doc_out.contains("t3code-jcode-acp v"));
     assert!(doc_out.contains("installed"));
 
+    // doctor reports experiments enabled through T3 provider Arguments (settings.json), not only
+    // through acp-config.json.
+    let settings_path = t3_dir.join("userdata").join("settings.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    settings["providerInstances"]["jcode"]["config"]["commandArgs"] =
+        json!(["--experiment=autorestart"]);
+    fs::write(&settings_path, serde_json::to_string(&settings).unwrap()).unwrap();
+    let doc_exp = Command::new(bin_exe())
+        .args(["doctor"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .output()
+        .unwrap();
+    assert!(doc_exp.status.success());
+    assert!(
+        String::from_utf8_lossy(&doc_exp.stdout)
+            .contains("enabled via T3 Arguments [--experiment=autorestart]")
+    );
+
     // clear
     fs::write(jcode_dir.join("acp-model-catalog-cache.json"), "{}").unwrap();
     let clr = Command::new(bin_exe())
