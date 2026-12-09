@@ -2,6 +2,19 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.7] - 2026-12-09
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Maintenance
+
+- [`32ff44f`](https://github.com/Faelayis/t3code-jcode-acp/commit/32ff44f4f790d335d7e44af039de62d7c57156e2) Report T3 argument experiments in doctor (@Faelayis)
+
+**Full Changelog**: [`v0.4.6...v0.4.7`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.6...v0.4.7)
 ## [v0.4.6] - 2026-12-09
 
 ### Compatibility
