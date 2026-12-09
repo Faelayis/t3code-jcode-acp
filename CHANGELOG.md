@@ -2,6 +2,19 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.1] - 2026-12-09
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Maintenance
+
+- [`971032a`](https://github.com/Faelayis/t3code-jcode-acp/commit/971032a50011ee9b9e11aac7097cb7203b80402d) Ignore agy ACP ports in T3 discovery (@Faelayis)
+
+**Full Changelog**: [`v0.4.0...v0.4.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.0...v0.4.1)
 ## [v0.4.0] - 2026-12-08
 
 ### Compatibility
