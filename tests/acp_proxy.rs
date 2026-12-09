@@ -276,8 +276,13 @@ fn acp_proxy_end_to_end_catalog_menus_commands_plan_tokens_and_cleanup() {
         .unwrap();
         stdin.flush().unwrap();
         let msgs = read_until_id(&mut reader, id);
-        let chunk_text = msgs[0]["params"]["update"]["content"]["text"]
-            .as_str()
+        let chunk_text = msgs
+            .iter()
+            .find_map(|m| {
+                (m["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+                    .then(|| m["params"]["update"]["content"]["text"].as_str())
+                    .flatten()
+            })
             .unwrap();
         assert!(
             chunk_text.contains(expect),
