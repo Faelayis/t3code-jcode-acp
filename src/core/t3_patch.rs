@@ -961,6 +961,12 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         ) {
             out = updated;
         }
+
+        // Preserve `subProvider` across `AcpRegistryProbeResult.make(...)` during Refresh provider
+        // status (`AcpRegistryProbeModel` schema strips unknown keys like `subProvider`).
+        if let Some(updated) = patch_probe_result_subprovider(&out) {
+            out = updated;
+        }
     }
 
     // 4. Patch `acpLimits` (MAX_MODELS 256 -> 1024, MAX_OPTION_CHOICES 64 -> 256, MAX_OPTION_DESCRIPTORS 16 -> 32).
@@ -1284,8 +1290,9 @@ fn find_chat_view_chunk(archive: &AsarArchive) -> Option<(String, String)> {
 const CHAT_VIEW_ACCOUNT_SCOPE_HELPER_JS: &str = r#"const __t3jcodeAgDesc=(__models)=>{for(const __m of __models||[]){for(const __d of __m?.capabilities?.optionDescriptors||[]){if(__d?.id===`account`&&__d?.type===`select`&&Array.isArray(__d.options)&&(__d.options.some(__o=>String(__o?.id??__o?.value??``).startsWith(`t3:`))||String(__d.description??``).toLowerCase().includes(`antigravity`)))return __d}}return null};
 const __t3jcodeMatchAgProvider=(__providers,__desc,__val)=>{if(!__desc||!__val||__val===`jcode`)return null;const __lv=String(__val).trim().toLowerCase();const __opt=__desc.options.find(__o=>String(__o?.id??__o?.value??``).toLowerCase()===__lv);const __lbl=String(__opt?.label??__opt?.name??``).trim().toLowerCase();const __em=String(__opt?.description??``).split(` · `)[0].trim().toLowerCase();for(const __p of __providers||[]){if(__p?.driver!==`antigravity`)continue;if(__lbl&&String(__p.displayName??``).trim().toLowerCase()===__lbl)return __p;if(__em&&__em.includes(`@`)&&String(__p.auth?.email??``).trim().toLowerCase()===__em)return __p;if(String(__p.instanceId??``).toLowerCase()===__lv)return __p}return null};
 const __t3jcodeActiveAccVal=(__desc,__opts)=>{const __sel=Array.isArray(__opts)?__opts.find(__o=>__o?.id===`account`)?.value:void 0;return typeof __sel===`string`&&__sel.trim()?__sel.trim():typeof __desc?.currentValue===`string`?__desc.currentValue.trim():``};
-let __t3jcodeModelCache={map:null,entries:null,selId:null,accKey:``,out:null},__t3jcodeLastSwitch=``;
-const __t3jcodeFilterModels=(__map,__entries,__selId,__selOpts,__allOpts,__selModel,__onSelect)=>{try{if(!(__map instanceof Map)||!Array.isArray(__entries))return __map;const __agSnaps=[],__allAg=new Set();for(const __e of __entries){if(__e?.driverKind===`antigravity`&&__e.snapshot){__agSnaps.push(__e.snapshot);for(const __m of __e.snapshot.models||[]){if(__m?.slug)__allAg.add(String(__m.slug).toLowerCase())}}}if(__agSnaps.length===0)return __map;const __accParts=[];for(const __e of __entries){if(__e?.driverKind!==`acpRegistry`||!__e.snapshot)continue;const __eo=__e.instanceId===__selId?__selOpts:__allOpts&&typeof __allOpts===`object`?__allOpts[__e.instanceId]:null;const __av=Array.isArray(__eo)?String(__eo.find(__o=>__o?.id===`account`)?.value??``):``;__accParts.push(__e.instanceId+`=`+__av)}const __accKey=__accParts.join(`|`);let __next=__map;if(__t3jcodeModelCache.map===__map&&__t3jcodeModelCache.entries===__entries&&__t3jcodeModelCache.selId===__selId&&__t3jcodeModelCache.accKey===__accKey&&__t3jcodeModelCache.out){__next=__t3jcodeModelCache.out}else{for(const __e of __entries){if(__e?.driverKind!==`acpRegistry`||!__e.snapshot)continue;const __desc=__t3jcodeAgDesc(__e.snapshot.models);if(!__desc)continue;const __eo=__e.instanceId===__selId?__selOpts:__allOpts&&typeof __allOpts===`object`?__allOpts[__e.instanceId]:null;const __val=__t3jcodeActiveAccVal(__desc,__eo);const __ag=__t3jcodeMatchAgProvider(__agSnaps,__desc,__val);if(!__ag||!Array.isArray(__ag.models)||__ag.models.length===0)continue;const __allowed=new Set(__ag.models.map(__m=>String(__m?.slug??``).toLowerCase()).filter(Boolean));const __opts=__map.get(__e.instanceId);if(!Array.isArray(__opts)||__opts.length===0)continue;const __bySlug=new Map((__e.snapshot.models||[]).map(__m=>[__m.slug,__m]));const __filtered=__opts.filter(__o=>{const __sm=__bySlug.get(__o.slug);const __ds=__sm?.capabilities?.optionDescriptors||[];const __prov=__ds.find(__d=>__d?.id===`provider`);const __pids=(__prov?.options||[]).map(__x=>String(__x?.id??__x?.value??``).toLowerCase()).filter(Boolean);if(__pids.some(__id=>__id!==`antigravity`))return !0;const __sp=String(__o.subProvider??__sm?.subProvider??``).toLowerCase();if(__sp&&!__sp.includes(`antigravity`))return !0;const __isAg=__sp.includes(`antigravity`)||(__pids.length>0&&__pids.every(__id=>__id===`antigravity`))||__ds.some(__d=>__d?.id===`account`&&String(__d.description??``).toLowerCase().includes(`antigravity`))||(__pids.length===0&&!__sp&&__allAg.has(String(__o.slug??``).toLowerCase()));return !__isAg||__allowed.has(String(__o.slug??``).toLowerCase())});if(__filtered.length>0&&__filtered.length<__opts.length){if(__next===__map)__next=new Map(__map);__next.set(__e.instanceId,__filtered);if(__e.instanceId===__selId&&__selModel&&typeof __onSelect===`function`&&__opts.some(__o=>__o.slug===__selModel)&&!__filtered.some(__o=>__o.slug===__selModel)){const __fb=__filtered.find(__o=>__allowed.has(String(__o.slug??``).toLowerCase()))?.slug;const __sk=__selId+`:`+__val+`:`+__selModel+`->`+(__fb??``);if(__fb&&__t3jcodeLastSwitch!==__sk){__t3jcodeLastSwitch=__sk;queueMicrotask(()=>{try{__onSelect(__selId,__fb)}catch{}})}}}}__t3jcodeModelCache={map:__map,entries:__entries,selId:__selId,accKey:__accKey,out:__next}}return __next}catch{return __map}};
+const __t3jcodePickFallback=(__filtered,__allowed,__prevSlug,__agModels)=>{const __agOpts=__filtered.filter(__o=>__allowed.has(String(__o.slug??``).toLowerCase()));if(__agOpts.length===0)return ``;const __parts=String(__prevSlug??``).toLowerCase().split(`-`).filter(Boolean);if(__parts.length>=2){const __p2=__parts[0]+`-`+__parts[1]+`-`;const __m2=__agOpts.find(__o=>String(__o.slug??``).toLowerCase().startsWith(__p2));if(__m2)return __m2.slug}if(__parts.length>=1){const __p1=__parts[0]+`-`;const __m1=__agOpts.find(__o=>String(__o.slug??``).toLowerCase().startsWith(__p1));if(__m1)return __m1.slug}const __defSlug=String((__agModels||[]).find(__m=>__m?.isDefault)?.slug??``).toLowerCase();if(__defSlug){const __md=__agOpts.find(__o=>String(__o.slug??``).toLowerCase()===__defSlug);if(__md)return __md.slug}return __agOpts[0].slug};
+let __t3jcodeModelCache={map:null,entries:null,selId:null,selModel:null,accKey:``,out:null},__t3jcodeLastSwitch=``;
+const __t3jcodeFilterModels=(__map,__entries,__selId,__selOpts,__allOpts,__selModel,__onSelect)=>{try{if(!(__map instanceof Map)||!Array.isArray(__entries))return __map;const __agSnaps=[],__allAg=new Set();for(const __e of __entries){if(__e?.driverKind===`antigravity`&&__e.snapshot){__agSnaps.push(__e.snapshot);for(const __m of __e.snapshot.models||[]){if(__m?.slug)__allAg.add(String(__m.slug).toLowerCase())}}}if(__agSnaps.length===0)return __map;const __accParts=[];for(const __e of __entries){if(__e?.driverKind!==`acpRegistry`||!__e.snapshot)continue;const __eo=__e.instanceId===__selId?__selOpts:__allOpts&&typeof __allOpts===`object`?__allOpts[__e.instanceId]:null;const __av=Array.isArray(__eo)?String(__eo.find(__o=>__o?.id===`account`)?.value??``):``;__accParts.push(__e.instanceId+`=`+__av)}const __accKey=__accParts.join(`|`);let __next=__map;if(__t3jcodeModelCache.map===__map&&__t3jcodeModelCache.entries===__entries&&__t3jcodeModelCache.selId===__selId&&__t3jcodeModelCache.selModel===__selModel&&__t3jcodeModelCache.accKey===__accKey&&__t3jcodeModelCache.out){__next=__t3jcodeModelCache.out}else{for(const __e of __entries){if(__e?.driverKind!==`acpRegistry`||!__e.snapshot)continue;const __desc=__t3jcodeAgDesc(__e.snapshot.models);if(!__desc)continue;const __eo=__e.instanceId===__selId?__selOpts:__allOpts&&typeof __allOpts===`object`?__allOpts[__e.instanceId]:null;const __val=__t3jcodeActiveAccVal(__desc,__eo);const __ag=__t3jcodeMatchAgProvider(__agSnaps,__desc,__val);if(!__ag||!Array.isArray(__ag.models)||__ag.models.length===0)continue;const __allowed=new Set(__ag.models.map(__m=>String(__m?.slug??``).toLowerCase()).filter(Boolean));const __opts=__map.get(__e.instanceId);if(!Array.isArray(__opts)||__opts.length===0)continue;const __bySlug=new Map((__e.snapshot.models||[]).map(__m=>[__m.slug,__m]));const __filtered=__opts.filter(__o=>{const __sm=__bySlug.get(__o.slug);const __ds=__sm?.capabilities?.optionDescriptors||[];const __prov=__ds.find(__d=>__d?.id===`provider`);const __pids=(__prov?.options||[]).map(__x=>String(__x?.id??__x?.value??``).toLowerCase()).filter(Boolean);if(__pids.some(__id=>__id!==`antigravity`))return !0;const __sp=String(__o.subProvider??__sm?.subProvider??``).toLowerCase();if(__sp&&!__sp.includes(`antigravity`))return !0;const __isAg=__sp.includes(`antigravity`)||(__pids.length>0&&__pids.every(__id=>__id===`antigravity`))||__ds.some(__d=>__d?.id===`account`&&String(__d.description??``).toLowerCase().includes(`antigravity`))||(__pids.length===0&&!__sp&&__allAg.has(String(__o.slug??``).toLowerCase()));return !__isAg||__allowed.has(String(__o.slug??``).toLowerCase())});if(__filtered.length>0&&__filtered.length<__opts.length){if(__next===__map)__next=new Map(__map);__next.set(__e.instanceId,__filtered);if(__e.instanceId===__selId&&__selModel){if(__filtered.some(__o=>__o.slug===__selModel)){__t3jcodeLastSwitch=``}else if(typeof __onSelect===`function`&&__opts.some(__o=>__o.slug===__selModel)){const __fb=__t3jcodePickFallback(__filtered,__allowed,__selModel,__ag.models);const __sk=__selId+`:`+__val+`:`+__selModel+`->`+(__fb??``);if(__fb&&__t3jcodeLastSwitch!==__sk){__t3jcodeLastSwitch=__sk;queueMicrotask(()=>{try{__onSelect(__selId,__fb)}catch{}})}}}}}__t3jcodeModelCache={map:__map,entries:__entries,selId:__selId,selModel:__selModel,accKey:__accKey,out:__next}}return __next}catch{return __map}};
 let __t3jcodeQuotaScopeCache={providers:null,activeId:null,accKey:``,out:null};
 const __t3jcodeScopeProvidersQuota=(__providers,__activeId,__activeOpts)=>{try{if(!Array.isArray(__providers)||!__activeId)return __providers;const __accKey=Array.isArray(__activeOpts)?String(__activeOpts.find(__o=>__o?.id===`account`)?.value??``):``;if(__t3jcodeQuotaScopeCache.providers===__providers&&__t3jcodeQuotaScopeCache.activeId===__activeId&&__t3jcodeQuotaScopeCache.accKey===__accKey&&__t3jcodeQuotaScopeCache.out)return __t3jcodeQuotaScopeCache.out;const __idx=__providers.findIndex(__p=>__p?.instanceId===__activeId);let __out=__providers;if(__idx>=0){const __p=__providers[__idx];if(__p?.driver===`acpRegistry`){const __desc=__t3jcodeAgDesc(__p.models);const __val=__t3jcodeActiveAccVal(__desc,__activeOpts);const __ag=__t3jcodeMatchAgProvider(__providers,__desc,__val);if(__ag?.usageLimits&&Array.isArray(__ag.usageLimits.windows)&&__ag.usageLimits.windows.length>0){const __base=Array.isArray(__p.usageLimits?.windows)?__p.usageLimits.windows.filter(__w=>!String(__w?.id??``).startsWith(`ag-`)&&!(Array.isArray(__w?.providerIds)&&__w.providerIds.includes(`antigravity`))):[];const __slugs=(__ag.models||[]).map(__m=>__m?.slug).filter(Boolean);const __agWins=__ag.usageLimits.windows.map(__w=>{const __wid=String(__w?.id??``),__wl=__wid.toLowerCase(),__lbl=String(__w?.label??``);const __fam=__wl.startsWith(`gemini`)?__slugs.filter(__s=>String(__s).toLowerCase().startsWith(`gemini`)):__wl.startsWith(`3p`)?__slugs.filter(__s=>!String(__s).toLowerCase().startsWith(`gemini`)):__slugs;const __mids=__fam.length>0?__fam:__slugs;return{...__w,id:__wid.startsWith(`ag-`)?__wid:`ag-`+__wid,label:__lbl.replace(/^Antigravity\s*·\s*/i,``)||__wid,providerIds:[`antigravity`],...(__mids.length>0?{modelIds:__mids}:{})}});__out=__providers.slice();__out[__idx]={...__p,usageLimits:{...(__p.usageLimits||{}),checkedAt:__ag.usageLimits.checkedAt||__p.usageLimits?.checkedAt||new Date().toISOString(),windows:[...__base,...__agWins]}}}}}__t3jcodeQuotaScopeCache={providers:__providers,activeId:__activeId,accKey:__accKey,out:__out};return __out}catch{return __providers}};
 "#;
@@ -1576,6 +1583,45 @@ fn has_unpatched_accepted_fallback(source: &str) -> bool {
     .is_ok_and(|re| re.is_match(source))
 }
 
+/// Regex matching `acpRegistryProbeResult` before wrapping `AcpRegistryProbeResult.make(...)`
+/// to preserve `subProvider` on `models` across provider status refreshes.
+fn unpatched_probe_result_regex() -> Option<Regex> {
+    Regex::new(
+        r"function acpRegistryProbeResult\([^)]*\)\{let ([A-Za-z0-9_$]+)=[^;]+;return ([A-Za-z0-9_$]+\.make\(\{[\s\S]{0,1200}?canConfigureProviders:[^}]+\},\.\.\.([A-Za-z0-9_$]+)\}\))\}",
+    )
+    .ok()
+}
+
+/// Patches `acpRegistryProbeResult` so `models` keeps `subProvider` stripped by `AcpRegistryProbeModel`.
+fn patch_probe_result_subprovider(source: &str) -> Option<String> {
+    let re = unpatched_probe_result_regex()?;
+    let caps = re.captures(source)?;
+    if caps[1] != caps[3] {
+        return None;
+    }
+    let m = caps.get(0)?;
+    let cfg_var = &caps[1];
+    let make_expr = &caps[2];
+    let needle = format!("return {make_expr}}}");
+    let replacement = format!("return {{...{make_expr},models:{cfg_var}.models}}}}");
+    let patched_fn = m.as_str().replacen(&needle, &replacement, 1);
+    if patched_fn == m.as_str() {
+        return None;
+    }
+    let mut out = String::with_capacity(source.len() + 32);
+    out.push_str(&source[..m.start()]);
+    out.push_str(&patched_fn);
+    out.push_str(&source[m.end()..]);
+    Some(out)
+}
+
+/// Returns `true` when `runtimeLayer` still contains an unpatched `acpRegistryProbeResult`
+/// whose `AcpRegistryProbeResult.make(...)` strips `subProvider` during provider refresh.
+fn has_unpatched_probe_result(source: &str) -> bool {
+    unpatched_probe_result_regex()
+        .is_some_and(|re| re.captures(source).is_some_and(|caps| caps[1] == caps[3]))
+}
+
 /// Patches `ProviderModelPicker-*.js` so both `ModelListRow` (with React Compiler memo coherence)
 /// and the active-model composer trigger display brand icons derived from `model.subProvider`.
 pub fn patch_model_picker_model_icons(source: &str) -> Result<String, String> {
@@ -1831,7 +1877,8 @@ pub fn apply_t3_patch(
         let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
         let needs_subprovider_live_fix = desired.sub_providers
             && (current_text.contains("description:null}))")
-                || has_unpatched_accepted_fallback(&current_text));
+                || has_unpatched_accepted_fallback(&current_text)
+                || has_unpatched_probe_result(&current_text));
         let needs_icon_upgrade = desired.sub_providers
             && find_model_picker_chunk(&current_archive).is_some_and(|(_, text)| {
                 !text.contains("__t3jcodeIconDriver")
@@ -1840,8 +1887,9 @@ pub fn apply_t3_patch(
                         && !text.contains("__t3jcodeHideSp"))
             });
         let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
-            && find_chat_view_chunk(&current_archive)
-                .is_some_and(|(_, text)| !text.contains("__t3jcodeFilterModels"));
+            && find_chat_view_chunk(&current_archive).is_some_and(|(_, text)| {
+                !text.contains("__t3jcodeFilterModels") || !text.contains("__t3jcodePickFallback")
+            });
         let needs_usage_sources_upgrade = desired.quota
             && current_text.contains("UsageLimitSources.publish")
             && !current_text.contains("__t3jcodeAttachUsageSources");
@@ -2075,7 +2123,8 @@ fn apply_t3_sea_patch(
         let needs_port_discovery = current_text.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE);
         let needs_subprovider_live_fix = desired.sub_providers
             && (current_text.contains("description:null}))")
-                || has_unpatched_accepted_fallback(&current_text));
+                || has_unpatched_accepted_fallback(&current_text)
+                || has_unpatched_probe_result(&current_text));
         let needs_icon_upgrade = desired.sub_providers
             && find_disk_model_picker_chunk(client_assets_dir).is_some_and(|(_, text)| {
                 !text.contains("__t3jcodeIconDriver")
@@ -2084,8 +2133,9 @@ fn apply_t3_sea_patch(
                         && !text.contains("__t3jcodeHideSp"))
             });
         let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
-            && find_disk_chat_view_chunk(client_assets_dir)
-                .is_some_and(|(_, text)| !text.contains("__t3jcodeFilterModels"));
+            && find_disk_chat_view_chunk(client_assets_dir).is_some_and(|(_, text)| {
+                !text.contains("__t3jcodeFilterModels") || !text.contains("__t3jcodePickFallback")
+            });
         let needs_usage_sources_upgrade = desired.quota
             && current_text.contains("UsageLimitSources.publish")
             && !current_text.contains("__t3jcodeAttachUsageSources");
@@ -2659,6 +2709,8 @@ mod tests {
             "if(t[817]!==Ds){x({usage:{providerInstanceId:ac,model:lc,providers:Ds,sources:Cs?.usageLimitSources??EP,contextWindow:jl}});t[817]=Ds}"
         );
         let patched = patch_chat_view_account_scope(sample).expect("should patch ChatView sample");
+        assert!(patched.contains("const __t3jcodePickFallback="));
+        assert!(patched.contains("selModel:__selModel"));
         assert!(patched.contains("__t3jcodeFilterModels(ra,Kr,Zr,$i,null,na,null);"));
         assert!(patched.contains("__t3jcodeUp=__t3jcodeScopeProvidersQuota(Ds,ac,"));
         assert!(patched.contains("providerDriver:cc?.driver??null,providers:__t3jcodeUp,sources:"));
@@ -2668,8 +2720,23 @@ mod tests {
                 .contains("usage:{providerInstanceId:ac,model:lc,providers:__t3jcodeUp,sources:")
         );
         assert!(patched.contains("t[817]=__t3jcodeUp"));
+        verify_js_syntax(&patched, "chat_view_account_scope.js")
+            .expect("patched ChatView sample must be valid JS");
         let again = patch_chat_view_account_scope(&patched).expect("re-patch should be idempotent");
         assert_eq!(patched, again);
+    }
+
+    #[test]
+    fn probe_result_subprovider_patch_preserves_models_and_is_idempotent() {
+        let sample = "function acpRegistryProbeResult(e,t,n=null,r,i){let a=i??normalizeAcpRegistryLiveConfiguration(t.sessionSetupResult.configOptions??[],parseSessionModeState(t.sessionSetupResult),t.sessionSetupResult.models);return br.make({instanceId:e,ready:!0,icon:n,sessionManagement:{canList:!0,canConfigureProviders:!1},...a})}";
+        assert!(has_unpatched_probe_result(sample));
+        let patched =
+            patch_probe_result_subprovider(sample).expect("should patch acpRegistryProbeResult");
+        assert!(patched.contains("return {...br.make({instanceId:e,ready:!0,icon:n,sessionManagement:{canList:!0,canConfigureProviders:!1},...a}),models:a.models}}"));
+        assert!(!has_unpatched_probe_result(&patched));
+        assert!(patch_probe_result_subprovider(&patched).is_none());
+        verify_js_syntax(&patched, "probe_result_subprovider.mjs")
+            .expect("patched acpRegistryProbeResult must be valid JS");
     }
 
     #[test]

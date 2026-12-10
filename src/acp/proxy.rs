@@ -4000,23 +4000,12 @@ impl ProxyState {
                     .insert(ent.id.clone(), ent.primary_provider.clone());
             }
             ent.id.clone()
-        } else if let Some(fallback_entry) = visible_entries
-            .iter()
-            .find(|e| {
-                !self.current_provider_prefix.is_empty()
-                    && e.providers
-                        .iter()
-                        .any(|p| p.provider_id == self.current_provider_prefix)
-            })
-            .or_else(|| {
-                self.bundle
-                    .catalog
-                    .default_model_id
-                    .as_deref()
-                    .and_then(|id| visible_entries.iter().find(|e| e.id == id))
-            })
-            .or_else(|| visible_entries.first())
-        {
+        } else if let Some(fallback_entry) = pick_account_fallback_entry(
+            &visible_entries,
+            &prev_model,
+            &self.current_provider_prefix,
+            self.bundle.catalog.default_model_id.as_deref(),
+        ) {
             if !fallback_entry
                 .providers
                 .iter()
@@ -6374,4 +6363,122 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         g.cleanup();
     }
     exit_code
+}
+
+/// Picks the best fallback entry when `prev_model` is unavailable on the active account.
+///
+/// Prefers the same model family (`<seg0>-<seg1>-`, then `<seg0>-`) within `provider_prefix`,
+/// then `default_model_id`, then the first entry on `provider_prefix`, before falling back across
+/// all visible entries.
+fn pick_account_fallback_entry<'a>(
+    visible_entries: &'a [UnifiedModelEntry],
+    prev_model: &str,
+    provider_prefix: &str,
+    default_model_id: Option<&str>,
+) -> Option<&'a UnifiedModelEntry> {
+    let matches_provider = |e: &&UnifiedModelEntry| {
+        !provider_prefix.is_empty() && e.providers.iter().any(|p| p.provider_id == provider_prefix)
+    };
+    let prev_lower = prev_model.to_ascii_lowercase();
+    let parts: Vec<&str> = prev_lower.split('-').filter(|s| !s.is_empty()).collect();
+
+    if !provider_prefix.is_empty() {
+        if parts.len() >= 2 {
+            let p2 = format!("{}-{}-", parts[0], parts[1]);
+            if let Some(hit) = visible_entries
+                .iter()
+                .find(|e| matches_provider(e) && e.id.to_ascii_lowercase().starts_with(&p2))
+            {
+                return Some(hit);
+            }
+        }
+        if let Some(first) = parts.first() {
+            let p1 = format!("{first}-");
+            if let Some(hit) = visible_entries
+                .iter()
+                .find(|e| matches_provider(e) && e.id.to_ascii_lowercase().starts_with(&p1))
+            {
+                return Some(hit);
+            }
+        }
+        if let Some(def_id) = default_model_id
+            && let Some(hit) = visible_entries
+                .iter()
+                .find(|e| matches_provider(e) && e.id == def_id)
+        {
+            return Some(hit);
+        }
+        if let Some(hit) = visible_entries.iter().find(|e| matches_provider(e)) {
+            return Some(hit);
+        }
+    }
+
+    default_model_id
+        .and_then(|id| visible_entries.iter().find(|e| e.id == id))
+        .or_else(|| visible_entries.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(id: &str, provider: &str) -> UnifiedModelEntry {
+        UnifiedModelEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            primary_provider: provider.to_string(),
+            providers: vec![ProviderRoute {
+                provider_id: provider.to_string(),
+                provider_label: provider.to_string(),
+                default_raw: id.to_string(),
+                jcode_target: format!("{provider}:{id}"),
+                raw_slugs: vec![id.to_string()],
+                variants: None,
+            }],
+            entry_key: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn account_fallback_prefers_same_family_then_default_over_first_alphabetical() {
+        let entries = vec![
+            mk_entry("beam-contributor", "antigravity"),
+            mk_entry("claude-sonnet-4.6", "antigravity"),
+            mk_entry("gemini-3.1-pro", "antigravity"),
+            mk_entry("gemini-4-hydrogen", "antigravity"),
+        ];
+        // Same 2-segment family (`gemini-4-*`) beats `beam-contributor` and `gemini-3.1-pro`.
+        assert_eq!(
+            pick_account_fallback_entry(
+                &entries,
+                "gemini-4-neon",
+                "antigravity",
+                Some("claude-sonnet-4.6"),
+            )
+            .map(|e| e.id.as_str()),
+            Some("gemini-4-hydrogen")
+        );
+        // Same 1-segment family (`claude-*`) beats `beam-contributor`.
+        assert_eq!(
+            pick_account_fallback_entry(
+                &entries,
+                "claude-opus-4.6",
+                "antigravity",
+                Some("gemini-3.1-pro"),
+            )
+            .map(|e| e.id.as_str()),
+            Some("claude-sonnet-4.6")
+        );
+        // Unrelated family falls back to default model, not `beam-contributor`.
+        assert_eq!(
+            pick_account_fallback_entry(
+                &entries,
+                "gpt-5.4",
+                "antigravity",
+                Some("gemini-3.1-pro"),
+            )
+            .map(|e| e.id.as_str()),
+            Some("gemini-3.1-pro")
+        );
+    }
 }
