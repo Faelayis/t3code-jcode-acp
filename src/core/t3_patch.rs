@@ -1893,6 +1893,7 @@ pub fn apply_t3_patch(
         Some(&quota_ctx),
         Some(&updates_ctx),
     )?;
+    verify_js_syntax(&patched_text, &chunk_path)?;
     let desired_caps: Vec<String> = desired
         .active_feature_tags()
         .into_iter()
@@ -1903,7 +1904,9 @@ pub fn apply_t3_patch(
     let mut warnings: Vec<String> = Vec::new();
     let client_icon_patch = if desired.sub_providers {
         match find_model_picker_chunk(&source_archive) {
-            Some((path, text)) => match patch_model_picker_model_icons(&text) {
+            Some((path, text)) => match patch_model_picker_model_icons(&text)
+                .and_then(|patched| verify_js_syntax(&patched, &path).map(|()| patched))
+            {
                 Ok(patched) => Some((path, patched)),
                 Err(err) => {
                     warnings.push(format!("model icons not applied: {err}"));
@@ -1923,7 +1926,9 @@ pub fn apply_t3_patch(
 
     let client_account_scope_patch = if desired.quota || desired.sub_providers {
         match find_chat_view_chunk(&source_archive) {
-            Some((path, text)) => match patch_chat_view_account_scope(&text) {
+            Some((path, text)) => match patch_chat_view_account_scope(&text)
+                .and_then(|patched| verify_js_syntax(&patched, &path).map(|()| patched))
+            {
                 Ok(patched) => Some((path, patched)),
                 Err(err) => {
                     warnings.push(format!("account scope not applied: {err}"));
@@ -1938,7 +1943,9 @@ pub fn apply_t3_patch(
 
     let client_usage_pool_patch = if desired.quota {
         match find_usage_limits_chunk(&source_archive) {
-            Some((path, text)) => match patch_usage_limits_pooled(&text) {
+            Some((path, text)) => match patch_usage_limits_pooled(&text)
+                .and_then(|patched| verify_js_syntax(&patched, &path).map(|()| patched))
+            {
                 Ok(patched) => Some((path, patched)),
                 Err(err) => {
                     warnings.push(format!("usage pool scoping not applied: {err}"));
@@ -2136,11 +2143,16 @@ fn apply_t3_sea_patch(
         Some(&updates_ctx),
     )?;
     let fitted_bytes = fit_exact_byte_len(&patched_text, slot_len)?;
+    let fitted_str = std::str::from_utf8(&fitted_bytes)
+        .map_err(|e| format!("Fitted SEA {chunk_path} is not valid UTF-8: {e}"))?;
+    verify_js_syntax(fitted_str, &chunk_path)?;
 
     let mut warnings: Vec<String> = Vec::new();
     let client_icon_patch = if desired.sub_providers {
         match find_disk_model_picker_chunk(client_assets_dir) {
-            Some((path, text)) => match patch_model_picker_model_icons(&text) {
+            Some((path, text)) => match patch_model_picker_model_icons(&text).and_then(|patched| {
+                verify_js_syntax(&patched, &path.display().to_string()).map(|()| patched)
+            }) {
                 Ok(patched) => Some((path, text, patched)),
                 Err(err) => {
                     warnings.push(format!("model icons not applied: {err}"));
@@ -2160,7 +2172,9 @@ fn apply_t3_sea_patch(
 
     let client_account_scope_patch = if desired.quota || desired.sub_providers {
         match find_disk_chat_view_chunk(client_assets_dir) {
-            Some((path, text)) => match patch_chat_view_account_scope(&text) {
+            Some((path, text)) => match patch_chat_view_account_scope(&text).and_then(|patched| {
+                verify_js_syntax(&patched, &path.display().to_string()).map(|()| patched)
+            }) {
                 Ok(patched) => Some((path, text, patched)),
                 Err(err) => {
                     warnings.push(format!("account scope not applied: {err}"));
@@ -2175,7 +2189,9 @@ fn apply_t3_sea_patch(
 
     let client_usage_pool_patch = if desired.quota {
         match find_disk_usage_limits_chunk(client_assets_dir) {
-            Some((path, text)) => match patch_usage_limits_pooled(&text) {
+            Some((path, text)) => match patch_usage_limits_pooled(&text).and_then(|patched| {
+                verify_js_syntax(&patched, &path.display().to_string()).map(|()| patched)
+            }) {
                 Ok(patched) => Some((path, text, patched)),
                 Err(err) => {
                     warnings.push(format!("usage pool scoping not applied: {err}"));
@@ -2536,6 +2552,44 @@ pub fn revert_t3_patch(override_dir: Option<&str>, dry_run: bool) -> Result<T3Pa
     })
 }
 
+/// Best-effort ESM syntax check via `node --input-type=module --check` on stdin.
+///
+/// Skips silently when `node` is unavailable (or too old for `--input-type=module`) so desktop-only
+/// hosts without Node on `PATH` still work; fails closed whenever `node` reports a syntax error.
+fn verify_js_syntax(source: &str, label: &str) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("node");
+    cmd.args(["--input-type=module", "--check"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(source.as_bytes());
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return Ok(());
+    };
+    if output.status.success() || output.status.code() == Some(9) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let summary = stderr
+        .lines()
+        .find(|line| line.contains("SyntaxError"))
+        .or_else(|| stderr.lines().find(|line| !line.trim().is_empty()))
+        .unwrap_or("JS syntax error")
+        .trim();
+    Err(format!("Patched {label} failed JS syntax check: {summary}"))
+}
+
 /// Replaces `dst` with `src` atomically, handling Windows existing-target semantics.
 fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
     if fs::rename(src, dst).is_ok() {
@@ -2626,5 +2680,22 @@ mod tests {
         assert!(patched.contains("let e=A(__t3jcodeScopeUsageAccounts(E(n)),r),"));
         let again = patch_usage_limits_pooled(&patched).expect("re-patch should be idempotent");
         assert_eq!(patched, again);
+    }
+
+    #[test]
+    fn verify_js_syntax_accepts_valid_esm_and_rejects_broken_js() {
+        verify_js_syntax("#!/usr/bin/env node\nexport const ok = 1;\n", "valid.mjs")
+            .expect("valid ESM should pass");
+        if std::process::Command::new("node")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let err = verify_js_syntax("export const broken = (;\n", "broken.mjs")
+                .expect_err("broken JS should fail syntax check when node is installed");
+            assert!(err.contains("SyntaxError"), "got: {err}");
+        }
     }
 }

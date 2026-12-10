@@ -1695,7 +1695,7 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
         "function acpProviderOptionDescriptors(e){let t=[];for(let a of e.configOptions??[]){if(t.length===16)return t}return t.slice(0,16)}",
         "function normalizeAcpRegistryLiveConfiguration(e,t,n,r){let i=x,o=i===void 0?(n?.availableModels??[]).map(e=>({id:e.modelId,name:e.name,description:e.description??null})):flattenSelectChoices(i.options).map(e=>({id:e.value,name:e.name,description:e.description??null}));return o}",
         "function withUsageLimits(e,t){if(e.usageLimits===t)return e;let{usageLimits:n,...r}=e;return t?{...r,usageLimits:t}:r}",
-        "function makeAcpRegistryAdapterV2(){const resolve=(e,t,n)=>({distribution:`local`,spawn:{command:i.isAbsolute(o)?o:`${i.resolve(s)}${i.sep}${o.slice(s.length)}`,args:e.commandArgs,cwd:t,env:a,shell:!1}});return yield*J6({instanceId:e.instanceId,flavor:x,selfInvocation:e.selfInvocation})}",
+        "function* makeAcpRegistryAdapterV2(){const resolve=(e,t,n)=>({distribution:`local`,spawn:{command:i.isAbsolute(o)?o:`${i.resolve(s)}${i.sep}${o.slice(s.length)}`,args:e.commandArgs,cwd:t,env:a,shell:!1}});return yield*J6({instanceId:e.instanceId,flavor:x,selfInvocation:e.selfInvocation})}",
         "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
         "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
         "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
@@ -1835,14 +1835,14 @@ fn synthetic_runtime_with_workspace_skills() -> &'static str {
         "function acpProviderOptionDescriptors(e){let t=[];for(let a of e.configOptions??[]){if(t.length===16)return t}return t.slice(0,16)}",
         "function normalizeAcpRegistryLiveConfiguration(e,t,n,r){let i=x,o=i===void 0?(n?.availableModels??[]).map(e=>({id:e.modelId,name:e.name,description:e.description??null})):flattenSelectChoices(i.options).map(e=>({id:e.value,name:e.name,description:e.description??null}));return o}",
         "function withUsageLimits(e,t){if(e.usageLimits===t)return e;let{usageLimits:n,...r}=e;return t?{...r,usageLimits:t}:r}",
-        "function makeAcpRegistryAdapterV2(){const resolve=(e,t,n)=>({distribution:`local`,spawn:{command:i.isAbsolute(o)?o:`${i.resolve(s)}${i.sep}${o.slice(s.length)}`,args:e.commandArgs,cwd:t,env:a,shell:!1}});return yield*J6({instanceId:e.instanceId,flavor:x,selfInvocation:e.selfInvocation})}",
+        "function* makeAcpRegistryAdapterV2(){const resolve=(e,t,n)=>({distribution:`local`,spawn:{command:i.isAbsolute(o)?o:`${i.resolve(s)}${i.sep}${o.slice(s.length)}`,args:e.commandArgs,cwd:t,env:a,shell:!1}});return yield*J6({instanceId:e.instanceId,flavor:x,selfInvocation:e.selfInvocation})}",
         "function modelsFromDiscovery(e){return r.map(t=>({slug:t.id,name:t.name,isCustom:!1,...t.id===e?.currentModelId?{isDefault:!0}:{},capabilities:capabilitiesFor(t)}))}",
         "function baseSnapshot(e){return{models:modelsFromDiscovery(e.probe?.probe,e.settings.customModels)}}",
         "function applyAcpRegistryLiveConfiguration(e,t,n,r=e.models){return{...a,status:e.enabled?`ready`:e.status,models:!l&&t.configOptions.length===0?withAcpRegistryDefaultModel(e.models,u):modelsFromDiscovery(d,n,r.filter(e=>!e.isCustom))}}",
         "function withAcceptedFallback(e,n,r,t){return withAcpRegistryLearnedModelOptions({...e,models:[...n,...r]},t)}",
         "function makeAcpRegistrySnapshot(e){return mde({resolveMaintenance:()=>Q(Sde),getSettings:e.getSettings,streamSettings:e.streamSettings,initialSnapshot:()=>Ub(x),checkProvider:e.checkProvider})}",
         "const builtIn={snapshotForCwd:e=>t(e).pipe(mapFn(restamp))};",
-        "function makeAcpDriver(st){return{instanceId:i,driverKind:d,continuationIdentity:c,displayName:n,accentColor:a,enabled:e,auth:u,snapshot:{...s,refresh:r},invalidateCaches:v,textGeneration:yield*tg({instanceId:i,settings:st,})}}"
+        "function* makeAcpDriver(st){return{instanceId:i,driverKind:d,continuationIdentity:c,displayName:n,accentColor:a,enabled:e,auth:u,snapshot:{...s,refresh:r},invalidateCaches:v,textGeneration:yield*tg({instanceId:i,settings:st,})}}"
     )
 }
 
@@ -2011,14 +2011,11 @@ fn t3_patch_handles_upstream_asar_update_and_stale_backup() {
     let bak_path = res_dir.join("server.asar.t3jcode-bak");
     let res_str = res_dir.to_string_lossy().into_owned();
 
-    let v1_js = format!(
-        "/*v1-upstream*/\n{}",
-        synthetic_runtime_with_workspace_skills()
-    );
-    let v2_js = format!(
-        "/*v2-upstream*/\n{}",
-        synthetic_runtime_with_workspace_skills()
-    );
+    let base_no_shebang = synthetic_runtime_with_workspace_skills()
+        .strip_prefix("#!/usr/bin/env node\n")
+        .unwrap();
+    let v1_js = format!("/*v1-upstream*/\n{base_no_shebang}");
+    let v2_js = format!("/*v2-upstream*/\n{base_no_shebang}");
     write_minimal_asar(
         &[(
             "apps/server/dist/runtimeLayer-V1.mjs",
@@ -2403,9 +2400,9 @@ fn sea_round_trip_exact_size_patch_and_revert() {
 
     // Include realistic `/* @__PURE__ */` annotations so exact-size fitting reclaims space
     // without growing the ELF `.note.node.sea` section.
-    let pure_padding = "const __p=/* @__PURE__ */new Set();\n".repeat(750);
+    let pure_padding = "void(/* @__PURE__ */new Set());\n".repeat(750);
     let runtime_js = format!(
-        "{pure_padding}{}const B7=/(?:^|[\\s\\0])--remote-debugging-port=/;",
+        "{}\n{pure_padding}const B7=/(?:^|[\\s\\0])--remote-debugging-port=/;",
         synthetic_runtime_with_workspace_skills()
     );
     write_minimal_sea_elf(
