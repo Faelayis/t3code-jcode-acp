@@ -2,6 +2,20 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.4.9] - 2026-12-10
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Maintenance
+
+- [`49e659c`](https://github.com/Faelayis/t3code-jcode-acp/commit/49e659cd97a16dc812531be2c77e7288a82986f7) Validate patched JavaScript syntax (@Faelayis)
+- [`7eb7ce9`](https://github.com/Faelayis/t3code-jcode-acp/commit/7eb7ce95dae4af55a760e269d0563bf8aadd812d) Preserve Gemini names and hide grouped provider labels (@Faelayis)
+
+**Full Changelog**: [`v0.4.8...v0.4.9`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.4.8...v0.4.9)
 ## [v0.4.8] - 2026-12-09
 
 ### Compatibility
