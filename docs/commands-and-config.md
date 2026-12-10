@@ -70,7 +70,7 @@ Answered directly by the ACP proxy without starting a model turn:
 - `/usage [all | <provider>]` — show live provider quota limits
 - `/provider [list | enable <id> | disable <id> | only <ids> | reset]` — inspect or configure exposed providers
 - `/experiments [status | enable <flag|all> | disable <flag|all>]` — inspect or toggle opt-in T3 experiment flags (run `t3code-jcode-acp experiments apply` in a terminal if `server.asar` is locked)
-- `/tokens [on | off | status]` — toggle per-turn token summary footer (`~/.jcode/tokens-config.json`)
+- `/tokens [on | off | status | preview | context | delta | minimal | billing | legacy]` — toggle the per-turn token footer, preview every style, or pick one (`~/.jcode/tokens-config.json`)
 - `/skills [project | all | <filter>]` — list discovered project and global skills
 - `/status` — show active session, model, effort, account, and skills count
 - `/version` — show `t3code-jcode-acp` and `jcode` versions

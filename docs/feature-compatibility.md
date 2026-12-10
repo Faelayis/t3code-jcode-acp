@@ -87,7 +87,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 - **Tasks & Swarm checklists (`plan_update`)**: [`src/acp/plan.rs`](../src/acp/plan.rs) maps J-Code `todo` tool calls and live daemon `todos` push snapshots (`ServerEvent::Todos`), J-Code `swarm_plan` / `swarm_status`, and Antigravity on-disk `swarm/members.json` rosters into isolated T3 `plan_update` / `plan_removed` slots (`todo`, `swarm:<id>`, `jcode-swarm-members`, `agy-swarm`) with normalized `priority` (`high`, `medium`, `low`) so swarm cards never clobber the session's `todo` checklist.
 - **Inline tool token badges**: [`src/acp/tokens.rs`](../src/acp/tokens.rs) attaches estimated `~N tok` badges to completed tool calls and reconciles exact `+N tok` (single tool) or character-weighted `≈+N tok` (concurrent batch) deltas from `usage_update`.
-- **Turn usage footer**: Controlled via `/tokens on|off|status` (persisted in `~/.jcode/tokens-config.json`, enabled by default).
+- **Turn usage footer**: Controlled via `/tokens on|off|status|preview|<style>` (persisted in `~/.jcode/tokens-config.json`, enabled by default).
 - **Compaction UI sync**: Emits synthetic `compaction_update` notifications when `usage_update.used` drops by `>= 35%` from `>= 30k` tokens so T3 Code's timeline reflects context compaction.
 
 ### Command & Skill Palette — ✅ Full

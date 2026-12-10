@@ -1886,3 +1886,55 @@ fn antigravity_usage_normalization_and_compaction_context_restore() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn token_footer_styles_preview_and_selection() {
+    use t3code_jcode_acp::acp::tokens::{
+        FooterStyle, TokenTracker, preview_footers, read_tokens_config, write_tokens_config,
+    };
+
+    let preview = preview_footers(FooterStyle::Context);
+    for style in FooterStyle::ALL {
+        assert!(
+            preview.contains(&format!("`{}`", style.as_str())),
+            "{preview}"
+        );
+        assert_eq!(FooterStyle::parse(style.as_str()), Some(style));
+    }
+    assert!(preview.contains(
+        "`context` (active): _198k/1.0m ctx (19%) · 7.0m in (97% cached) · 52k out · 110 tools_"
+    ));
+    assert!(preview.contains("`delta`: _+198k ctx · +52k out · 97% cached · 110 tools_"));
+    assert!(
+        preview
+            .contains("`billing`: _+198k ctx · +238k new in (97% cached) · +52k out · 110 tools_")
+    );
+    assert!(
+        preview
+            .contains("`legacy`: _7.0m in (6.8m cached, 97%) · 52k out · +198k ctx · 110 tools_")
+    );
+    assert_eq!(FooterStyle::parse("nope"), None);
+
+    // Selected style persists and drives the real footer.
+    let tmp = make_temp_dir("t3j-footer-style");
+    let cfg_path = tmp.join("tokens-config.json");
+    let mut cfg = read_tokens_config(&cfg_path);
+    assert_eq!(cfg.style, FooterStyle::Context);
+    cfg.style = FooterStyle::Minimal;
+    write_tokens_config(&cfg_path, &cfg);
+    assert_eq!(read_tokens_config(&cfg_path).style, FooterStyle::Minimal);
+
+    let mut tracker = TokenTracker::new(cfg_path);
+    tracker.record_prompt_start(&json!(1), "s1");
+    tracker.record_sideband_prompt_usage(
+        "s1",
+        json!({ "inputTokens": 1000, "outputTokens": 50, "cachedReadTokens": 9000 }),
+    );
+    let (_, footer) = tracker
+        .handle_prompt_completion(
+            &json!({ "jsonrpc": "2.0", "id": 1, "result": { "stopReason": "end_turn" } }),
+        )
+        .expect("footer");
+    assert_eq!(footer, "\n\n_+50 out_");
+    let _ = fs::remove_dir_all(tmp);
+}

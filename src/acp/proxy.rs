@@ -61,7 +61,9 @@ use crate::acp::skills::{
     discover_skills_in_roots, experiments_command, extra_slash_commands, get_project_skill_roots,
     get_skill_search_roots, rewrite_prompt_dollar_skills, usage_command,
 };
-use crate::acp::tokens::{TokenTracker, read_tokens_config, write_tokens_config};
+use crate::acp::tokens::{
+    FooterStyle, TokenTracker, preview_footers, read_tokens_config, write_tokens_config,
+};
 use crate::acp::types::{
     InFlightPrompt, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR,
     PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_MODELS,
@@ -5078,10 +5080,26 @@ impl ProxyState {
                 .trim()
                 .to_ascii_lowercase();
             let mut cfg = read_tokens_config(&self.tokens_config_path);
+            let usage = "Usage: /tokens on | off | status | preview | context | delta | minimal | billing | legacy";
             if arg.is_empty() || arg == "status" {
                 output = format!(
-                    "Turn token footer: {}\nUsage: /tokens on | off | status",
-                    if cfg.footer { "ON" } else { "OFF" }
+                    "Turn token footer: {} (style: {})\n{usage}",
+                    if cfg.footer { "ON" } else { "OFF" },
+                    cfg.style.as_str()
+                );
+            } else if arg == "preview" || arg == "styles" {
+                output = preview_footers(cfg.style);
+            } else if let Some(style) = FooterStyle::parse(&arg) {
+                cfg.style = style;
+                cfg.footer = true;
+                write_tokens_config(&self.tokens_config_path, &cfg);
+                output = format!(
+                    "Turn token footer: ON (style: {})\n{}",
+                    style.as_str(),
+                    preview_footers(style)
+                        .lines()
+                        .find(|l| l.contains(&format!("`{}`", style.as_str())))
+                        .unwrap_or_default()
                 );
             } else if arg == "on" || arg == "enable" {
                 cfg.footer = true;
@@ -5092,7 +5110,7 @@ impl ProxyState {
                 write_tokens_config(&self.tokens_config_path, &cfg);
                 output = "Turn token footer: OFF".to_string();
             } else {
-                output = "Usage: /tokens on | off | status".to_string();
+                output = usage.to_string();
             }
         } else if is_auth || is_doctor || is_mcp || is_version {
             let cli_args: &[&str] = if is_auth {

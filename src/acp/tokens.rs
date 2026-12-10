@@ -21,12 +21,174 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+/// Per-turn token footer layouts selectable via `/tokens <style>` and previewed via `/tokens preview`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FooterStyle {
+    /// Context occupancy first, then billed input/output: `198k/1.0m ctx (19%) · 7.0m in (97% cached) · 52k out`.
+    #[default]
+    Context,
+    /// Per-turn context growth + cache hit: `+198k ctx · +52k out · 97% cached`.
+    Delta,
+    /// Per-turn context growth and output only: `+198k ctx · +52k out`.
+    Minimal,
+    /// Context growth + uncached input: `+198k ctx · +238k new in (97% cached) · +52k out`.
+    Billing,
+    /// Cumulative input with cached tokens: `7.0m in (6.8m cached, 97%) · 52k out · +198k ctx`.
+    Legacy,
+}
+
+impl FooterStyle {
+    /// Every style in preview order.
+    pub const ALL: [Self; 5] = [
+        Self::Context,
+        Self::Delta,
+        Self::Minimal,
+        Self::Billing,
+        Self::Legacy,
+    ];
+
+    /// Canonical `/tokens <style>` name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Context => "context",
+            Self::Delta => "delta",
+            Self::Minimal => "minimal",
+            Self::Billing => "billing",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    /// Parses a `/tokens <style>` argument (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|s| s.as_str() == raw)
+    }
+}
+
+/// Inputs shared by every footer layout.
+pub struct FooterStats {
+    /// Current context occupancy (`usage_update.used`).
+    pub ctx_used: Option<f64>,
+    /// Context window size (`usage_update.size`).
+    pub ctx_size: Option<f64>,
+    /// Context growth during this turn.
+    pub ctx_delta: Option<f64>,
+    /// Total input tokens billed this turn (cached reads included).
+    pub total_in: f64,
+    /// Cached-read portion of `total_in`.
+    pub cached: f64,
+    /// Output tokens this turn.
+    pub out: f64,
+}
+
+/// Renders the footer segments (without tools/warnings) for `style`.
+pub fn footer_parts(style: FooterStyle, s: &FooterStats) -> Vec<String> {
+    let pct = (s.cached > 0.0 && s.total_in > 0.0)
+        .then(|| ((s.cached / s.total_in) * 100.0).round().clamp(1.0, 100.0) as u64);
+    let ctx_abs = s.ctx_used.map(|used| match s.ctx_size {
+        Some(size) => format!(
+            "{}/{} ctx ({}%)",
+            format_compact_num(used),
+            format_compact_num(size),
+            ((used / size) * 100.0).round().clamp(0.0, 100.0) as u64
+        ),
+        None => format!("{} ctx", format_compact_num(used)),
+    });
+    let delta = s
+        .ctx_delta
+        .map(|d| format!("+{} ctx", format_compact_num(d)));
+    let out =
+        |prefix: &str| (s.out > 0.0).then(|| format!("{prefix}{} out", format_compact_num(s.out)));
+    let mut parts: Vec<String> = Vec::new();
+    match style {
+        FooterStyle::Context => {
+            parts.extend(ctx_abs.clone());
+            parts.extend(input_part(s.total_in, pct, ""));
+            parts.extend(out(""));
+        }
+        FooterStyle::Delta => {
+            parts.extend(delta);
+            parts.extend(out("+"));
+            parts.extend(pct.map(|p| format!("{p}% cached")));
+        }
+        FooterStyle::Minimal => {
+            parts.extend(delta);
+            parts.extend(out("+"));
+        }
+        FooterStyle::Billing => {
+            parts.extend(delta);
+            if s.total_in > 0.0 {
+                let new_in = format_compact_num((s.total_in - s.cached).max(0.0));
+                parts.push(match pct {
+                    Some(p) => format!("+{new_in} new in ({p}% cached)"),
+                    None => format!("+{new_in} new in"),
+                });
+            }
+            parts.extend(out("+"));
+        }
+        FooterStyle::Legacy => {
+            if s.total_in > 0.0 {
+                parts.push(match pct {
+                    Some(p) => format!(
+                        "{} in ({} cached, {p}%)",
+                        format_compact_num(s.total_in),
+                        format_compact_num(s.cached)
+                    ),
+                    None => format!("{} in", format_compact_num(s.total_in)),
+                });
+            }
+            parts.extend(out(""));
+            parts.extend(delta);
+        }
+    }
+    if parts.is_empty() {
+        parts.extend(ctx_abs);
+    }
+    parts
+}
+
+fn input_part(total_in: f64, pct: Option<u64>, prefix: &str) -> Option<String> {
+    (total_in > 0.0).then(|| match pct {
+        Some(p) => format!("{prefix}{} in ({p}% cached)", format_compact_num(total_in)),
+        None => format!("{prefix}{} in", format_compact_num(total_in)),
+    })
+}
+
+/// Builds the `/tokens preview` text: every footer style rendered from one sample turn.
+pub fn preview_footers(active: FooterStyle) -> String {
+    let sample = FooterStats {
+        ctx_used: Some(198_000.0),
+        ctx_size: Some(1_048_576.0),
+        ctx_delta: Some(198_000.0),
+        total_in: 7_015_000.0,
+        cached: 6_777_000.0,
+        out: 52_000.0,
+    };
+    let mut lines = vec!["Token footer styles (sample turn, 110 tools):".to_string()];
+    for style in FooterStyle::ALL {
+        let mut parts = footer_parts(style, &sample);
+        parts.push("110 tools".to_string());
+        lines.push(format!(
+            "- `{}`{}: _{}_",
+            style.as_str(),
+            if style == active { " (active)" } else { "" },
+            parts.join(" · ")
+        ));
+    }
+    lines.push("Switch with `/tokens <style>`.".to_string());
+    lines.join("\n")
+}
+
 /// Persistent settings for per-turn token footers (`~/.jcode/tokens-config.json`), toggled via `/tokens`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokensConfig {
     /// Whether to append a Markdown italic usage footer after completed `end_turn` prompts.
     #[serde(default = "default_footer")]
     pub footer: bool,
+    /// Footer layout (`context` by default).
+    #[serde(default)]
+    pub style: FooterStyle,
 }
 
 /// Serde default helper returning `true` when `footer` is omitted from `tokens-config.json`.
@@ -37,7 +199,10 @@ fn default_footer() -> bool {
 impl Default for TokensConfig {
     /// Returns the default token footer configuration (`footer = true`).
     fn default() -> Self {
-        Self { footer: true }
+        Self {
+            footer: true,
+            style: FooterStyle::default(),
+        }
     }
 }
 
@@ -358,7 +523,8 @@ impl TokenTracker {
         if result.get("stopReason").and_then(|v| v.as_str()) != Some("end_turn") {
             return None;
         }
-        if !read_tokens_config(&self.tokens_config_path).footer {
+        let tokens_cfg = read_tokens_config(&self.tokens_config_path);
+        if !tokens_cfg.footer {
             return None;
         }
 
@@ -405,47 +571,24 @@ impl TokenTracker {
             return None;
         }
 
+        // Billed input includes cache reads; some providers report `inputTokens` without them.
         let total_in = if cached_tok > in_tok {
             in_tok + cached_tok
         } else {
             in_tok
         };
-        let cache_pct = if cached_tok > 0.0 && total_in > 0.0 {
-            Some(((cached_tok / total_in) * 100.0).round().clamp(1.0, 100.0) as u64)
-        } else {
-            None
+        let stats = FooterStats {
+            ctx_used: end_used.filter(|e| *e > 0.0),
+            ctx_size: ctx_size.filter(|s| *s > 0.0),
+            ctx_delta: end_used.and_then(|end| {
+                let baseline = turn_meta.start_used.unwrap_or(0.0);
+                (end > baseline).then_some(end - baseline)
+            }),
+            total_in,
+            cached: cached_tok,
+            out: out_tok,
         };
-
-        // Context-first footer: current context occupancy, then billed input/output for the turn.
-        let mut parts = Vec::new();
-        if let Some(end) = end_used
-            && end > 0.0
-        {
-            match ctx_size {
-                Some(size) if size > 0.0 => {
-                    let pct = ((end / size) * 100.0).round().clamp(0.0, 100.0) as u64;
-                    parts.push(format!(
-                        "{}/{} ctx ({pct}%)",
-                        format_compact_num(end),
-                        format_compact_num(size)
-                    ));
-                }
-                _ => parts.push(format!("{} ctx", format_compact_num(end))),
-            }
-        }
-        if has_usage {
-            match cache_pct {
-                Some(pct) => parts.push(format!(
-                    "{} in ({pct}% cached)",
-                    format_compact_num(total_in)
-                )),
-                None if in_tok > 0.0 => parts.push(format!("{} in", format_compact_num(total_in))),
-                None => {}
-            }
-            if out_tok > 0.0 {
-                parts.push(format!("{} out", format_compact_num(out_tok)));
-            }
-        }
+        let mut parts = footer_parts(tokens_cfg.style, &stats);
 
         if parts.is_empty() {
             return None;
