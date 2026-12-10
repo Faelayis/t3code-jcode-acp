@@ -1305,7 +1305,7 @@ fn token_tracker_sideband_usage_and_context_fallback_footer() {
     assert_eq!(sid, "s1");
     assert_eq!(
         footer,
-        "\n\n_12k in (8.0k cached, 65%) · 620 out · +2.5k ctx · 1 tool_"
+        "\n\n_13k/1.0m ctx (1%) · 20k in (39% cached) · 620 out · 1 tool_"
     );
 
     // KV cache miss + real compaction card (separate session so Turn 2/3 baselines stay intact)
@@ -1335,7 +1335,7 @@ fn token_tracker_sideband_usage_and_context_fallback_footer() {
         .expect("should emit footer with cache miss warning");
     assert_eq!(
         miss_footer,
-        "\n\n_4.0k in (1.0k cached, 25%) · 200 out · ⚠ cache miss (prefix_changed)_"
+        "\n\n_42k ctx · 4.0k in (25% cached) · 200 out · ⚠ cache miss (prefix_changed)_"
     );
 
     // Turn 2: neither jcode nor agy-shim returned result.usage, only real usage_update
@@ -1356,7 +1356,7 @@ fn token_tracker_sideband_usage_and_context_fallback_footer() {
         }))
         .expect("should emit context fallback footer from real usage_update");
     assert_eq!(sid2, "s1");
-    assert_eq!(footer2, "\n\n_+2.5k ctx · 15k/1000k ctx_");
+    assert_eq!(footer2, "\n\n_15k/1.0m ctx (2%)_");
 
     // Turn 3 on fresh session with zero usage data returns None
     tracker.record_prompt_start(&json!(3), "s2");
@@ -1742,13 +1742,35 @@ fn context_bloat_guard_clean_ask_question_swarm_strip_and_quota_helpers() {
     }));
     assert_eq!(aq_msg["params"]["update"]["title"], "Run ask_question");
 
-    // High context triggers `/compact or delegate_task` guard in footer
+    // 135k of a 1M window is only 13.5%: no high-context warning
     let _ = tracker.apply_tool_inline_tokens(json!({
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
             "sessionId": "s1",
             "update": { "sessionUpdate": "usage_update", "used": 135_000, "size": 1_000_000 }
+        }
+    }));
+    let (_, low_footer) = tracker
+        .handle_prompt_completion(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "stopReason": "end_turn" }
+        }))
+        .expect("footer emitted");
+    assert!(
+        !low_footer.contains("high ctx"),
+        "unexpected footer: {low_footer}"
+    );
+
+    // >= 50% of the window triggers the `/compact or delegate_task` guard
+    tracker.record_prompt_start(&json!(1), "s1");
+    let _ = tracker.apply_tool_inline_tokens(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "usage_update", "used": 600_000, "size": 1_000_000 }
         }
     }));
     let (_, footer) = tracker
@@ -1818,6 +1840,49 @@ fn context_bloat_guard_clean_ask_question_swarm_strip_and_quota_helpers() {
         })),
         Some("disable:copilot".to_string())
     );
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn antigravity_usage_normalization_and_compaction_context_restore() {
+    use t3code_jcode_acp::acp::tokens::{TokenTracker, normalize_antigravity_prompt_usage};
+
+    // Antigravity reports `inputTokens` without cache reads; normalize to the standard ACP contract.
+    let usage = normalize_antigravity_prompt_usage(
+        &json!({ "inputTokens": 100, "outputTokens": 10, "cachedReadTokens": 900, "totalTokens": 110 }),
+    );
+    assert_eq!(usage["inputTokens"], 1000);
+    assert_eq!(usage["totalTokens"], 1010);
+    let plain = json!({ "inputTokens": 100, "outputTokens": 10 });
+    assert_eq!(normalize_antigravity_prompt_usage(&plain), plain);
+
+    // Heuristic compaction: `compaction_update` precedes the post-compaction `usage_update`.
+    let tmp = make_temp_dir("t3j-compaction-order");
+    let mut tracker = TokenTracker::new(tmp.join("tokens-config.json"));
+    let usage_msg = |used: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "s1", "update": { "sessionUpdate": "usage_update", "used": used, "size": 1_000_000 } }
+        })
+    };
+    let _ = tracker.apply_tool_inline_tokens(usage_msg(200_000));
+    let (first, rest) = tracker.apply_tool_inline_tokens(usage_msg(50_000));
+    assert_eq!(
+        first["params"]["update"]["sessionUpdate"],
+        "compaction_update"
+    );
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["params"]["update"]["sessionUpdate"], "usage_update");
+    assert_eq!(rest[0]["params"]["update"]["used"], 50_000);
+
+    // Real compaction: follow-up `usage_update` restores post-compaction context.
+    let restore = tracker
+        .build_usage_update("s1", 42_000)
+        .expect("usage_update after real compaction");
+    assert_eq!(restore["params"]["update"]["used"], 42_000);
+    assert_eq!(restore["params"]["update"]["size"], 1_000_000);
 
     let _ = fs::remove_dir_all(tmp);
 }

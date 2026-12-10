@@ -903,6 +903,12 @@ impl ProxyState {
                     post_tokens,
                 );
                 self.emit_json(&msg);
+                // T3 Code clears `contextUsage` on `compaction_update`; restore the post-compaction value.
+                if let Some(post) = post_tokens
+                    && let Some(usage_msg) = self.token_tracker.build_usage_update(session_id, post)
+                {
+                    self.emit_json(&usage_msg);
+                }
             }
             Some("kv_cache_miss") => {
                 let reason = event

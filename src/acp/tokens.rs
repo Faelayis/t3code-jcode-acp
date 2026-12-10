@@ -72,7 +72,7 @@ pub fn format_token_count(n: f64) -> String {
     }
 }
 
-/// Formats a token count compactly without a unit suffix (`"0"`, `"420"`, `"1.5k"`, `"12k"`).
+/// Formats a token count compactly without a unit suffix (`"0"`, `"420"`, `"1.5k"`, `"12k"`, `"1.0m"`).
 ///
 /// Unlike `format_token_count`, non-negative values clamp at `0.0` so zero token fields render `"0"`.
 pub fn format_compact_num(n: f64) -> String {
@@ -81,13 +81,51 @@ pub fn format_compact_num(n: f64) -> String {
     } else {
         0.0
     };
-    if num >= 10_000.0 {
+    if num >= 10_000_000.0 {
+        format!("{}m", (num / 1_000_000.0).round() as u64)
+    } else if num >= 1_000_000.0 {
+        format!("{:.1}m", num / 1_000_000.0)
+    } else if num >= 10_000.0 {
         format!("{}k", (num / 1000.0).round() as u64)
     } else if num >= 1000.0 {
         format!("{:.1}k", num / 1000.0)
     } else {
         format!("{}", num as u64)
     }
+}
+
+/// Normalizes Antigravity 1.5+ `session/prompt` `result.usage` to the standard ACP contract where
+/// `inputTokens` includes `cachedReadTokens` (matching T3 Code's `acpPerTurnPromptUsage`).
+///
+/// Antigravity reports `inputTokens` as uncached input only, leaving `cachedReadTokens` separate.
+/// Without this normalization, T3 Code's generic ACP adapter (`geminiPromptUsage = false`) clamps
+/// `cachedInputTokens = min(cachedReadTokens, inputTokens)` and under-reports total input tokens.
+pub fn normalize_antigravity_prompt_usage(usage: &Value) -> Value {
+    let Some(obj) = usage.as_object() else {
+        return usage.clone();
+    };
+    let cached = obj
+        .get("cachedReadTokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if cached == 0 {
+        return usage.clone();
+    }
+    let uncached_in = obj.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let out = obj
+        .get("outputTokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_in = uncached_in.saturating_add(cached);
+    let mut normalized = obj.clone();
+    normalized.insert("inputTokens".to_string(), json!(total_in));
+    if obj.contains_key("totalTokens") {
+        normalized.insert(
+            "totalTokens".to_string(),
+            json!(total_in.saturating_add(out)),
+        );
+    }
+    Value::Object(normalized)
 }
 
 /// Measures character length of an optional JSON payload (`str` length or compact JSON serialization).
@@ -190,12 +228,13 @@ impl TokenTracker {
     }
 
     /// Records real `session/prompt` `result.usage` captured via `agy-shim` sideband for the active
-    /// Antigravity turn so `handle_prompt_completion` can render billable token counts when J-Code
-    /// omits `result.usage`.
+    /// Antigravity turn, normalizing `inputTokens` to include `cachedReadTokens` so both T3 Code's
+    /// `turnTokenUsage` and `handle_prompt_completion` observe standard ACP token semantics.
     pub fn record_sideband_prompt_usage(&mut self, session_id: &str, usage: Value) {
         if !session_id.is_empty() && usage.is_object() {
+            let normalized = normalize_antigravity_prompt_usage(&usage);
             self.sideband_usage_by_session
-                .insert(session_id.to_string(), usage);
+                .insert(session_id.to_string(), normalized);
         }
     }
 
@@ -257,6 +296,33 @@ impl TokenTracker {
                 }
             }
         })
+    }
+
+    /// Builds a follow-up `usage_update` notification for `post_tokens` after a real compaction so
+    /// T3 Code restores the post-compaction `contextUsage` after `compaction_update` clears it.
+    pub fn build_usage_update(&self, session_id: &str, used: u64) -> Option<Value> {
+        if session_id.is_empty() {
+            return None;
+        }
+        let size = self
+            .last_usage_size_by_session
+            .get(session_id)
+            .copied()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.round() as u64)
+            .unwrap_or(0);
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": used,
+                    "size": size,
+                }
+            }
+        }))
     }
 
     /// Snapshots the session's current `usage_update.used` baseline when an outbound `session/prompt` starts.
@@ -333,49 +399,55 @@ impl TokenTracker {
             .copied();
         let tool_count = turn_meta.tool_ids.len();
 
+        let has_usage = in_tok > 0.0 || out_tok > 0.0;
+        let has_ctx = end_used.is_some_and(|e| e > 0.0);
+        if !has_usage && !has_ctx {
+            return None;
+        }
+
+        let total_in = if cached_tok > in_tok {
+            in_tok + cached_tok
+        } else {
+            in_tok
+        };
+        let cache_pct = if cached_tok > 0.0 && total_in > 0.0 {
+            Some(((cached_tok / total_in) * 100.0).round().clamp(1.0, 100.0) as u64)
+        } else {
+            None
+        };
+
+        // Context-first footer: current context occupancy, then billed input/output for the turn.
         let mut parts = Vec::new();
-        if in_tok > 0.0 || out_tok > 0.0 {
-            if cached_tok > 0.0 {
-                let total_in = if cached_tok > in_tok {
-                    in_tok + cached_tok
-                } else {
-                    in_tok
-                };
-                let pct = ((cached_tok / total_in) * 100.0).round().clamp(1.0, 100.0) as u64;
-                parts.push(format!(
-                    "{} in ({} cached, {pct}%)",
-                    format_compact_num(in_tok),
-                    format_compact_num(cached_tok)
-                ));
-            } else {
-                parts.push(format!("{} in", format_compact_num(in_tok)));
-            }
-            parts.push(format!("{} out", format_compact_num(out_tok)));
-            if let (Some(start), Some(end)) = (turn_meta.start_used, end_used)
-                && end > start
-            {
-                parts.push(format!("+{} ctx", format_compact_num(end - start)));
-            }
-        } else if let Some(end) = end_used
+        if let Some(end) = end_used
             && end > 0.0
         {
-            if let Some(start) = turn_meta.start_used
-                && end > start
-            {
-                parts.push(format!("+{} ctx", format_compact_num(end - start)));
+            match ctx_size {
+                Some(size) if size > 0.0 => {
+                    let pct = ((end / size) * 100.0).round().clamp(0.0, 100.0) as u64;
+                    parts.push(format!(
+                        "{}/{} ctx ({pct}%)",
+                        format_compact_num(end),
+                        format_compact_num(size)
+                    ));
+                }
+                _ => parts.push(format!("{} ctx", format_compact_num(end))),
             }
-            if let Some(size) = ctx_size
-                && size > 0.0
-            {
-                parts.push(format!(
-                    "{}/{} ctx",
-                    format_compact_num(end),
-                    format_compact_num(size)
-                ));
-            } else {
-                parts.push(format!("{} ctx", format_compact_num(end)));
+        }
+        if has_usage {
+            match cache_pct {
+                Some(pct) => parts.push(format!(
+                    "{} in ({pct}% cached)",
+                    format_compact_num(total_in)
+                )),
+                None if in_tok > 0.0 => parts.push(format!("{} in", format_compact_num(total_in))),
+                None => {}
             }
-        } else {
+            if out_tok > 0.0 {
+                parts.push(format!("{} out", format_compact_num(out_tok)));
+            }
+        }
+
+        if parts.is_empty() {
             return None;
         }
 
@@ -385,9 +457,11 @@ impl TokenTracker {
                 if tool_count == 1 { "tool" } else { "tools" }
             ));
         }
-        if let Some(end) = end_used
-            && (end >= 120_000.0 || ctx_size.is_some_and(|size| size > 0.0 && end / size >= 0.50))
-        {
+        let is_high_ctx = end_used.is_some_and(|end| match ctx_size {
+            Some(size) if size > 0.0 => end / size >= 0.50,
+            _ => end >= 120_000.0,
+        });
+        if is_high_ctx {
             parts.push("⚠ high ctx · /compact or delegate_task".to_string());
         }
         if let Some(reason) = kv_cache_miss {
@@ -540,7 +614,9 @@ impl TokenTracker {
                         format_token_count(prev_val),
                         format_token_count(used)
                     );
-                    let extra = json!({
+                    // Emit `compaction_update` BEFORE the new `usage_update` so T3 Code clears
+                    // pre-compaction contextUsage first and then records the post-compaction value.
+                    let compaction_msg = json!({
                         "jsonrpc": "2.0",
                         "method": "session/update",
                         "params": {
@@ -553,7 +629,7 @@ impl TokenTracker {
                             }
                         }
                     });
-                    return (msg, vec![extra]);
+                    return (compaction_msg, vec![msg]);
                 }
 
                 // Attribute positive `usage_update` context growth back to recently completed tools.

@@ -427,16 +427,20 @@ fn plan_and_token_trackers_emit_expected_updates() {
             .contains("≈+")
     );
 
-    // Compaction drop >= 35% from >= 30k
-    let (_, compact_extras) = tok.apply_tool_inline_tokens(json!({
+    // Compaction drop >= 35% from >= 30k: `compaction_update` first, then the new `usage_update`
+    let (compact_first, compact_extras) = tok.apply_tool_inline_tokens(json!({
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": { "sessionId": "s1", "update": { "sessionUpdate": "usage_update", "used": 10000 } }
     }));
+    assert_eq!(
+        compact_first["params"]["update"]["sessionUpdate"],
+        "compaction_update"
+    );
     assert_eq!(compact_extras.len(), 1);
     assert_eq!(
         compact_extras[0]["params"]["update"]["sessionUpdate"],
-        "compaction_update"
+        "usage_update"
     );
 
     let footer: Option<(String, String)> = tok.handle_prompt_completion(&json!({
@@ -448,7 +452,7 @@ fn plan_and_token_trackers_emit_expected_updates() {
         }
     }));
     let (_sid, txt): (String, String) = footer.unwrap();
-    assert!(txt.contains("2.0k in (1.2k cached, 60%) · 150 out"));
+    assert!(txt.contains("2.0k in (60% cached) · 150 out"));
 
     let _ = fs::remove_dir_all(tmp);
 }
