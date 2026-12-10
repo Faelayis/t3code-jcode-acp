@@ -1640,6 +1640,83 @@ pub fn patch_model_picker_model_icons(source: &str) -> Result<String, String> {
         }
     }
 
+    // 3. Hide the muted duplicate `subProvider` label on rows inside grouped sub-provider sections
+    //    while keeping `props.subProvider` intact for `__t3jcodeIconDriver` and Search/Favorites.
+    let section_call_re = Regex::new(
+        r"let ([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\.get\([A-Za-z0-9_$]+\);if\(([A-Za-z0-9_$]+)\)\{let [A-Za-z0-9_$]+=[A-Za-z0-9_$]+\.unavailableReason!==void 0;[^\n]{0,1200}?rotate-90[^\n]{0,80}?\}\)\}let ([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.get\([A-Za-z0-9_$]+\);if\(!([A-Za-z0-9_$]+)\)return null;[^\n]{0,160}?subProvider:([A-Za-z0-9_$]+)\.subProvider,",
+    )
+    .map_err(|e| e.to_string())?;
+    let row_sp_label_re = Regex::new(
+        r#"([A-Za-z0-9_$]+)\[(\d+)\]===([A-Za-z0-9_$]+)\.subProvider\?([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\[(\d+)\]:\(([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\.subProvider\?(\(0,[A-Za-z0-9_$]+\.jsx\)\(`span`,\{className:`min-w-0 shrink truncate text-xs text-muted-foreground/70`,children:)([A-Za-z0-9_$]+)\.subProvider(\}\)):null,([A-Za-z0-9_$]+)\[(\d+)\]=([A-Za-z0-9_$]+)\.subProvider,([A-Za-z0-9_$]+)\[(\d+)\]=([A-Za-z0-9_$]+)\)"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let matched_call: Option<(usize, usize, String)> = {
+        let mut found = None;
+        let mut count = 0usize;
+        for caps in section_call_re.captures_iter(&out) {
+            if caps[1] == caps[3] && caps[4] == caps[5] && caps[4] == caps[6] {
+                count += 1;
+                if count == 1 {
+                    let full = caps.get(0).unwrap();
+                    let map_var = &caps[2];
+                    let item_var = &caps[4];
+                    let needle = format!("subProvider:{item_var}.subProvider,");
+                    let replacement = format!(
+                        "subProvider:{item_var}.subProvider,__t3jcodeHideSp:{map_var}.size>0,"
+                    );
+                    found = Some((
+                        full.start(),
+                        full.end(),
+                        full.as_str().replacen(&needle, &replacement, 1),
+                    ));
+                }
+            }
+        }
+        if count == 1 { found } else { None }
+    };
+    if let Some((call_start, call_end, call_repl)) = matched_call {
+        let mut after_call = out.clone();
+        after_call.replace_range(call_start..call_end, &call_repl);
+        let mut found_row = None;
+        let mut row_count = 0usize;
+        for caps in row_sp_label_re.captures_iter(&after_call) {
+            if caps[1] == caps[5]
+                && caps[1] == caps[12]
+                && caps[1] == caps[15]
+                && caps[2] == caps[13]
+                && caps[6] == caps[16]
+                && caps[3] == caps[8]
+                && caps[3] == caps[10]
+                && caps[3] == caps[14]
+                && caps[4] == caps[7]
+                && caps[4] == caps[17]
+            {
+                row_count += 1;
+                if row_count == 1 {
+                    let full = caps.get(0).unwrap();
+                    let cache = &caps[1];
+                    let slot_in = &caps[2];
+                    let props = &caps[3];
+                    let out_var = &caps[4];
+                    let slot_out = &caps[6];
+                    let span_pre = &caps[9];
+                    let span_post = &caps[11];
+                    let expr = format!("({props}.__t3jcodeHideSp?``:{props}.subProvider)");
+                    let repl = format!(
+                        "{cache}[{slot_in}]==={expr}?{out_var}={cache}[{slot_out}]:({out_var}={expr}?{span_pre}{expr}{span_post}:null,{cache}[{slot_in}]={expr},{cache}[{slot_out}]={out_var})"
+                    );
+                    found_row = Some((full.start(), full.end(), repl));
+                }
+            }
+        }
+        if row_count == 1
+            && let Some((row_start, row_end, row_repl)) = found_row
+        {
+            after_call.replace_range(row_start..row_end, &row_repl);
+            out = after_call;
+        }
+    }
+
     Ok(format!("{MODEL_ICON_HELPER_JS}{out}"))
 }
 
@@ -1757,7 +1834,10 @@ pub fn apply_t3_patch(
                 || has_unpatched_accepted_fallback(&current_text));
         let needs_icon_upgrade = desired.sub_providers
             && find_model_picker_chunk(&current_archive).is_some_and(|(_, text)| {
-                !text.contains("__t3jcodeIconDriver") || !text.contains("?`opencode`:")
+                !text.contains("__t3jcodeIconDriver")
+                    || !text.contains("?`opencode`:")
+                    || (text.contains("text-muted-foreground/70")
+                        && !text.contains("__t3jcodeHideSp"))
             });
         let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
             && find_chat_view_chunk(&current_archive)
@@ -1991,7 +2071,10 @@ fn apply_t3_sea_patch(
                 || has_unpatched_accepted_fallback(&current_text));
         let needs_icon_upgrade = desired.sub_providers
             && find_disk_model_picker_chunk(client_assets_dir).is_some_and(|(_, text)| {
-                !text.contains("__t3jcodeIconDriver") || !text.contains("?`opencode`:")
+                !text.contains("__t3jcodeIconDriver")
+                    || !text.contains("?`opencode`:")
+                    || (text.contains("text-muted-foreground/70")
+                        && !text.contains("__t3jcodeHideSp"))
             });
         let needs_account_scope_upgrade = (desired.quota || desired.sub_providers)
             && find_disk_chat_view_chunk(client_assets_dir)

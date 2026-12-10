@@ -75,6 +75,18 @@ fn model_names_3_layers_and_dynamic_casing() {
     fs::create_dir_all(jcode_dir.join("cache")).unwrap();
 
     fs::write(
+        t3_dir.join("caches").join("antigravity.json"),
+        serde_json::to_string(&json!({
+            "models": [
+                { "slug": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                { "slug": "gemini-pro-orchestrator-argon", "name": "Orchestrator (Argon)" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
         t3_dir.join("userdata").join("model-manifest.json"),
         serde_json::to_string(&json!({
             "manifest": {
@@ -113,6 +125,18 @@ fn model_names_3_layers_and_dynamic_casing() {
     assert_eq!(
         format_model_display_name("gpt-5.6-luna", Some(&resolver)),
         "GPT-5.6 Luna"
+    );
+    assert_eq!(
+        format_model_display_name("gemini-4-neon", Some(&resolver)),
+        "Gemini 4 Neon"
+    );
+    assert_eq!(
+        format_model_display_name("gemini-pro-orchestrator-argon", Some(&resolver)),
+        "Gemini Orchestrator (Argon)"
+    );
+    assert_eq!(
+        format_model_display_name("antigravity/gemini-pro-orchestrator-argon", Some(&resolver)),
+        "Gemini Orchestrator (Argon)"
     );
     assert_eq!(format_model_display_name("glm-5", Some(&resolver)), "GLM-5");
     assert_eq!(
@@ -995,9 +1019,9 @@ fn catalog_sorts_across_providers_by_display_name_while_preserving_provider_orde
             "Claude Opus 4.6",
             "Claude Sonnet 4.6",
             "Claude Haiku 4.5",
+            "Gemini Orchestrator (Neon)",
             "GLM 5",
             "GPT-5.6 Luna",
-            "Orchestrator (Neon)",
         ]
     );
 
@@ -1778,10 +1802,11 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     .unwrap();
     assert_eq!(restored_js, synthetic_runtime);
 
-    // Verify model-picker icon patch updates both React Compiler memo slots and trigger icon.
+    // Verify model-picker icon patch updates both React Compiler memo slots, trigger icon,
+    // and hides duplicate muted subProvider labels inside grouped sections only.
     let synthetic_picker = concat!(
-        r#"function Row(e){let n=[];let s;n[29]!==e.acpRegistryAgentId||n[30]!==e.acpRegistryIconUrl||n[31]!==e.driverKind||n[32]!==e.providerAccentColor?(s=(0,Z.jsx)(Ee,{driverKind:e.driverKind,displayName:e.providerDisplayName,className:`size-4`}),n[29]=e.acpRegistryAgentId,n[30]=e.acpRegistryIconUrl,n[31]=e.driverKind,n[32]=e.providerAccentColor,n[35]=s):s=n[35];return s}"#,
-        r#"function Picker(e){let E=e.entry;let k=Vt({driverKind:E?.driverKind,model:e.model,options:t})??null;return (0,Z.jsx)(`span`,{"data-chat-provider-model-picker-icon":!0,className:`contents`,children:(0,Z.jsx)(Ee,{driverKind:E.driverKind,displayName:E.displayName})})}"#,
+        r#"function Row(e){let n=[];let s;n[29]!==e.acpRegistryAgentId||n[30]!==e.acpRegistryIconUrl||n[31]!==e.driverKind||n[32]!==e.providerAccentColor?(s=(0,Z.jsx)(Ee,{driverKind:e.driverKind,displayName:e.providerDisplayName,className:`size-4`}),n[29]=e.acpRegistryAgentId,n[30]=e.acpRegistryIconUrl,n[31]=e.driverKind,n[32]=e.providerAccentColor,n[35]=s):s=n[35];let y;n[45]===e.subProvider?y=n[46]:(y=e.subProvider?(0,Z.jsx)(`span`,{className:`min-w-0 shrink truncate text-xs text-muted-foreground/70`,children:e.subProvider}):null,n[45]=e.subProvider,n[46]=y);return [s,y]}"#,
+        r#"function Picker(e){let E=e.entry;let k=Vt({driverKind:E?.driverKind,model:e.model,options:t})??null;let o=pt.get(t);if(o){let e=o.unavailableReason!==void 0;return(0,Z.jsx)(B,{className:L(`size-4`,o.isExpanded&&`rotate-90`)})}let s=Nt.get(t);if(!s)return null;return(0,Z.jsx)(At,{index:r,slug:s.slug,name:s.name,subProvider:s.subProvider,instanceId:s.instanceId});return (0,Z.jsx)(`span`,{"data-chat-provider-model-picker-icon":!0,className:`contents`,children:(0,Z.jsx)(Ee,{driverKind:E.driverKind,displayName:E.displayName})})}"#,
     );
     let patched_picker = patch_model_picker_model_icons(synthetic_picker).unwrap();
     assert!(patched_picker.contains("const __t3jcodeIconDriver="));
@@ -1790,6 +1815,8 @@ fn asar_round_trip_and_t3_patch_apply_revert() {
     assert!(patched_picker.contains("driverKind:__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
     assert!(patched_picker.contains("n[31]=__t3jcodeIconDriver(e.driverKind,e.subProvider)"));
     assert!(patched_picker.contains("driverKind:__t3jcodeIconDriver(E.driverKind,k?.subProvider)"));
+    assert!(patched_picker.contains("subProvider:s.subProvider,__t3jcodeHideSp:pt.size>0,"));
+    assert!(patched_picker.contains("n[45]===(e.__t3jcodeHideSp?``:e.subProvider)?y=n[46]:"));
     // Idempotent when called twice.
     assert_eq!(
         patch_model_picker_model_icons(&patched_picker).unwrap(),

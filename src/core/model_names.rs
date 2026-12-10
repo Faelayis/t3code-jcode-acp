@@ -874,9 +874,22 @@ pub fn format_model_display_name(raw_name: &str, resolver: Option<&ModelNameReso
     }
 
     // Fallback C: heuristic token-by-token formatting with learned brand/acronym casing.
-    let core = formatted_core.unwrap_or_else(|| {
+    let mut core = formatted_core.unwrap_or_else(|| {
         format_with_dynamic_token_casing(&base_without_tags, &active_resolver.token_casing)
     });
+
+    // Preserve the `Gemini ` family prefix when a provider cache shortens a `gemini-*` slug
+    // (e.g. `gemini-pro-orchestrator-argon` -> `"Orchestrator (Argon)"`), so flat model lists
+    // keep it identifiable and sorted alongside other Google/Gemini models.
+    let bare_slug = base_without_tags
+        .rsplit('/')
+        .next()
+        .unwrap_or(&base_without_tags);
+    if bare_slug.to_ascii_lowercase().starts_with("gemini-")
+        && !core.to_ascii_lowercase().contains("gemini")
+    {
+        core = format!("Gemini {core}");
+    }
 
     if tags.is_empty() {
         core
