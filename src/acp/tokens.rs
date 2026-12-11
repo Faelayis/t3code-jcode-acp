@@ -180,6 +180,153 @@ pub fn preview_footers(active: FooterStyle) -> String {
     lines.join("\n")
 }
 
+/// Builds a self-contained HTML comparison card for `/tokens preview` rendered via T3 Code's
+/// `html_render` MCP tool, using T3's theme CSS variables (`--card`, `--border`, `--primary`, etc.).
+pub fn preview_footers_html(active: FooterStyle) -> String {
+    let turn1 = FooterStats {
+        ctx_used: Some(198_000.0),
+        ctx_size: Some(1_048_576.0),
+        ctx_delta: Some(198_000.0),
+        total_in: 7_015_000.0,
+        cached: 6_777_000.0,
+        out: 52_000.0,
+    };
+    let turn2 = FooterStats {
+        ctx_used: Some(212_000.0),
+        ctx_size: Some(1_048_576.0),
+        ctx_delta: Some(14_000.0),
+        total_in: 820_000.0,
+        cached: 804_000.0,
+        out: 2_700.0,
+    };
+
+    let mut cards = String::new();
+    for style in FooterStyle::ALL {
+        let mut t1_parts = footer_parts(style, &turn1);
+        t1_parts.push("110 tools".to_string());
+        let mut t2_parts = footer_parts(style, &turn2);
+        t2_parts.push("4 tools".to_string());
+
+        let (label, desc) = match style {
+            FooterStyle::Context => (
+                "context",
+                "Context occupancy first, then billed input/output",
+            ),
+            FooterStyle::Delta => ("delta", "Per-turn context growth, output, and cache hit %"),
+            FooterStyle::Minimal => ("minimal", "Compact per-turn context growth and output only"),
+            FooterStyle::Billing => (
+                "billing",
+                "Per-turn context growth + uncached new input tokens",
+            ),
+            FooterStyle::Legacy => ("legacy", "Original cumulative input/cached format"),
+        };
+        let is_active = style == active;
+        let card_class = if is_active { "card active" } else { "card" };
+        let badge = if is_active {
+            r#"<span class="badge active">active</span>"#
+        } else {
+            ""
+        };
+        cards.push_str(&format!(
+            r#"<div class="{card_class}">
+  <div class="head">
+    <span class="title"><code>/tokens {label}</code></span>
+    {badge}
+  </div>
+  <div class="rows">
+    <div class="row"><span class="turn">Turn 1</span><span class="footer">{}</span></div>
+    <div class="row"><span class="turn">Turn 2</span><span class="footer">{}</span></div>
+  </div>
+  <div class="note">{desc}</div>
+</div>"#,
+            t1_parts.join(" · "),
+            t2_parts.join(" · ")
+        ));
+    }
+
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground);
+    font-size: 13px;
+    line-height: 1.45;
+  }}
+  .stack {{ display: flex; flex-direction: column; gap: 10px; }}
+  .card {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 10px);
+    padding: 12px 14px;
+  }}
+  .card.active {{ border-color: var(--primary); }}
+  .head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }}
+  .title {{ font-weight: 600; font-size: 13px; }}
+  code {{
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 12px;
+  }}
+  .badge {{
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--secondary);
+    color: var(--secondary-foreground, var(--foreground));
+  }}
+  .badge.active {{
+    background: var(--primary);
+    color: var(--primary-foreground, #fff);
+  }}
+  .rows {{ display: flex; flex-direction: column; gap: 5px; }}
+  .row {{
+    background: var(--code-background, var(--secondary));
+    border-radius: calc(var(--radius, 10px) - 2px);
+    padding: 6px 10px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }}
+  .turn {{
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-foreground, var(--foreground));
+    opacity: 0.7;
+    white-space: nowrap;
+    min-width: 42px;
+  }}
+  .footer {{
+    font-style: italic;
+    color: var(--muted-foreground, var(--foreground));
+    opacity: 0.9;
+    font-size: 12px;
+  }}
+  .note {{
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--muted-foreground, var(--foreground));
+    opacity: 0.78;
+  }}
+</style>
+</head>
+<body>
+  <div class="stack">{cards}</div>
+</body>
+</html>"#
+    )
+}
+
 /// Persistent settings for per-turn token footers (`~/.jcode/tokens-config.json`), toggled via `/tokens`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokensConfig {

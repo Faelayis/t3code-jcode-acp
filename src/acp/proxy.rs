@@ -62,7 +62,8 @@ use crate::acp::skills::{
     get_skill_search_roots, rewrite_prompt_dollar_skills, usage_command,
 };
 use crate::acp::tokens::{
-    FooterStyle, TokenTracker, preview_footers, read_tokens_config, write_tokens_config,
+    FooterStyle, TokenTracker, preview_footers, preview_footers_html, read_tokens_config,
+    write_tokens_config,
 };
 use crate::acp::types::{
     InFlightPrompt, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR,
@@ -76,6 +77,7 @@ use crate::bridge::elicitation::{
     build_ask_question_elicitation_params, client_supports_form_elicitation,
     read_bounded_line_async,
 };
+use crate::bridge::mcp_bridge::{call_t3_mcp_tool, mcp_result_has_html_render};
 use crate::bridge::mcp_state::{
     ExtraMcpServer, find_header_ignore_case, merge_headers_case_insensitive, parse_acp_mcp_servers,
     read_configured_jcode_mcp_names_for_cwd,
@@ -1075,12 +1077,8 @@ impl ProxyState {
         resolve_active_antigravity_account(inst, &self.paths)
     }
 
-    /// Atomically writes `BridgeState` JSON to `self.bridge_state_path` for `mcp-bridge` and `agy-shim`.
-    ///
-    /// Merges captured T3 headers with `T3_ACP_MCP_ENDPOINT`, `T3_ACP_MCP_AUTHORIZATION`, and
-    /// `T3_ACP_MCP_TOOL_EXPOSURE` environment fallbacks; skips writing when neither an endpoint nor
-    /// any non-empty `session_mcp_servers` entry has been observed.
-    fn sync_t3_mcp_bridge_state(&self) {
+    /// Builds a `BridgeState` snapshot from captured T3 MCP metadata and environment fallbacks.
+    fn build_t3_bridge_state(&self) -> Option<crate::bridge::mcp_state::BridgeState> {
         let endpoint = if !self.captured_mcp.endpoint.is_empty() {
             self.captured_mcp.endpoint.clone()
         } else {
@@ -1126,9 +1124,9 @@ impl ProxyState {
             && self.elicitation_endpoint.is_some()
             && self.elicitation_token.is_some();
         if endpoint.is_empty() && !has_session_servers && !advertise_elicitation {
-            return;
+            return None;
         }
-        let payload = crate::bridge::mcp_state::BridgeState {
+        Some(crate::bridge::mcp_state::BridgeState {
             endpoint,
             authorization: Some(authorization),
             tool_exposure: if tool_exposure.is_empty() {
@@ -1159,8 +1157,18 @@ impl ProxyState {
                 None
             },
             updated_at: Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
-        };
-        let _ = atomic_write_json_pretty(&self.bridge_state_path, &payload);
+        })
+    }
+
+    /// Atomically writes `BridgeState` JSON to `self.bridge_state_path` for `mcp-bridge` and `agy-shim`.
+    ///
+    /// Merges captured T3 headers with `T3_ACP_MCP_ENDPOINT`, `T3_ACP_MCP_AUTHORIZATION`, and
+    /// `T3_ACP_MCP_TOOL_EXPOSURE` environment fallbacks; skips writing when neither an endpoint nor
+    /// any non-empty `session_mcp_servers` entry has been observed.
+    fn sync_t3_mcp_bridge_state(&self) {
+        if let Some(payload) = self.build_t3_bridge_state() {
+            let _ = atomic_write_json_pretty(&self.bridge_state_path, &payload);
+        }
     }
 
     /// Consumes an inbound JSON-RPC response from T3 Code if it matches our internal one-time
@@ -4592,6 +4600,7 @@ impl ProxyState {
 
         let mut output = String::new();
         let mut header = String::new();
+        let mut raw_markdown_output = false;
 
         // Dispatch each slash command locally and format plain/codeblock output for T3 chat.
         if is_status {
@@ -5088,7 +5097,58 @@ impl ProxyState {
                     cfg.style.as_str()
                 );
             } else if arg == "preview" || arg == "styles" {
-                output = preview_footers(cfg.style);
+                let mut rendered_html = false;
+                if let Some(bridge_state) = self.build_t3_bridge_state()
+                    && !bridge_state.endpoint.trim().is_empty()
+                {
+                    let html = preview_footers_html(cfg.style);
+                    let render_args = json!({
+                        "title": "Turn Footer Comparison Preview",
+                        "height": 720,
+                        "html": html
+                    });
+                    if let Ok(result) =
+                        call_t3_mcp_tool(&bridge_state, "html_render", render_args.clone(), 10_000)
+                            .await
+                        && mcp_result_has_html_render(&result)
+                    {
+                        let tool_call_id = format!(
+                            "t3code-jcode-tokens-preview-{}",
+                            Utc::now().timestamp_millis()
+                        );
+                        self.emit_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": tool_call_id,
+                                    "title": "Turn Footer Comparison Preview",
+                                    "kind": "other",
+                                    "status": "completed",
+                                    "_meta": { "is_mcp_tool_call": true },
+                                    "rawInput": {
+                                        "server": "t3-code",
+                                        "tool": "html_render",
+                                        "arguments": render_args
+                                    },
+                                    "rawOutput": result
+                                }
+                            }
+                        }));
+                        rendered_html = true;
+                    }
+                }
+                if rendered_html {
+                    raw_markdown_output = true;
+                    output = format!(
+                        "Active footer style: `{}` — switch with `/tokens <style>` (`context`, `delta`, `minimal`, `billing`, `legacy`).",
+                        cfg.style.as_str()
+                    );
+                } else {
+                    output = preview_footers(cfg.style);
+                }
             } else if let Some(style) = FooterStyle::parse(&arg) {
                 cfg.style = style;
                 cfg.footer = true;
@@ -5365,7 +5425,11 @@ impl ProxyState {
             output = parts.join("\n\n");
         }
 
-        self.emit_chat_chunk(&session_id, &format!("{header}```\n{output}\n```"));
+        if raw_markdown_output {
+            self.emit_chat_chunk(&session_id, &format!("{header}{output}"));
+        } else {
+            self.emit_chat_chunk(&session_id, &format!("{header}```\n{output}\n```"));
+        }
         self.emit_json(&json!({
             "jsonrpc": "2.0",
             "id": msg_id,

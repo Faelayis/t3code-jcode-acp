@@ -2178,6 +2178,207 @@ fn is_initialize_request(line: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Calls a single tool on T3 Code's Streamable HTTP MCP server using a short-lived MCP session.
+///
+/// Performs `initialize` -> `notifications/initialized` -> `tools/call`, automatically retrying via
+/// T3's deferred `tool_call` wrapper when `t3-tool-exposure` hides `tool_name` from direct dispatch,
+/// and sends a best-effort `DELETE` to release the temporary `Mcp-Session-Id`.
+pub async fn call_t3_mcp_tool(
+    state: &BridgeState,
+    tool_name: &str,
+    arguments: Value,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    if state.endpoint.trim().is_empty() {
+        return Err("missing T3 MCP endpoint".to_string());
+    }
+    let http = reqwest::Client::builder()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let timeout = Duration::from_millis(timeout_ms.max(1_000));
+
+    let build_hdrs = |sid: Option<&str>, include_ct: bool| -> HeaderMap {
+        let mut headers = build_t3_headers_map(state);
+        headers.insert(
+            "accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        );
+        if include_ct {
+            headers.insert("content-type".to_string(), "application/json".to_string());
+        }
+        headers.insert("mcp-protocol-version".to_string(), "2025-06-18".to_string());
+        if let Some(s) = sid {
+            headers.insert("mcp-session-id".to_string(), s.to_string());
+        }
+        to_reqwest_headers(&headers)
+    };
+
+    // 1. Initialize short-lived MCP session.
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "t3code-jcode-acp",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    let init_res = http
+        .post(&state.endpoint)
+        .headers(build_hdrs(None, true))
+        .body(init_body.to_string())
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| format!("MCP initialize failed: {e}"))?;
+    if !init_res.status().is_success() {
+        return Err(format!(
+            "MCP initialize HTTP {}",
+            init_res.status().as_u16()
+        ));
+    }
+    let session_id = init_res
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut init_err: Option<String> = None;
+    consume_mcp_http_response(init_res, |payload| {
+        if let Some(err) = payload.get("error") {
+            init_err = Some(err.to_string());
+        }
+    })
+    .await;
+    if let Some(err) = init_err {
+        return Err(format!("MCP initialize error: {err}"));
+    }
+
+    // 2. Best-effort `notifications/initialized`.
+    let notif_body = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let _ = http
+        .post(&state.endpoint)
+        .headers(build_hdrs(session_id.as_deref(), true))
+        .body(notif_body.to_string())
+        .timeout(timeout)
+        .send()
+        .await;
+
+    // 3. Execute `tools/call` (retrying via `tool_call` wrapper when deferred exposure hides it).
+    let invoke = |rpc_id: u64, name: String, args: Value| {
+        let http = http.clone();
+        let endpoint = state.endpoint.clone();
+        let hdrs = build_hdrs(session_id.as_deref(), true);
+        async move {
+            let req_body = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": args
+                }
+            });
+            let res = http
+                .post(&endpoint)
+                .headers(hdrs)
+                .body(req_body.to_string())
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| format!("MCP tools/call failed: {e}"))?;
+            if !res.status().is_success() {
+                return Err(format!("MCP tools/call HTTP {}", res.status().as_u16()));
+            }
+            let mut reply: Option<Value> = None;
+            consume_mcp_http_response(res, |payload| {
+                if payload.get("id").and_then(Value::as_u64) == Some(rpc_id)
+                    || (reply.is_none()
+                        && (payload.get("result").is_some() || payload.get("error").is_some()))
+                {
+                    reply = Some(payload);
+                }
+            })
+            .await;
+            let Some(msg) = reply else {
+                return Err("MCP tools/call returned empty response".to_string());
+            };
+            if let Some(err) = msg.get("error") {
+                return Err(format!("MCP tools/call error: {err}"));
+            }
+            let Some(result) = msg.get("result").cloned() else {
+                return Err("MCP tools/call missing result".to_string());
+            };
+            if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                return Err(format!("MCP tool returned isError: {result}"));
+            }
+            Ok(result)
+        }
+    };
+
+    let call_result = match invoke(2, tool_name.to_string(), arguments.clone()).await {
+        Ok(res) => Ok(res),
+        Err(first_err) if tool_name != "tool_call" => invoke(
+            3,
+            "tool_call".to_string(),
+            json!({ "name": tool_name, "arguments": arguments }),
+        )
+        .await
+        .map_err(|_| first_err),
+        Err(err) => Err(err),
+    };
+
+    // 4. Best-effort session teardown so we never leak MCP sessions on T3's HTTP server.
+    if let Some(ref sid) = session_id {
+        let _ = http
+            .delete(&state.endpoint)
+            .headers(build_hdrs(Some(sid), false))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+    }
+
+    call_result
+}
+
+/// Returns `true` when an MCP `tools/call` result carries a valid `htmlRender` reference payload.
+pub fn mcp_result_has_html_render(result: &Value) -> bool {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if result
+        .get("htmlRender")
+        .or_else(|| {
+            result
+                .get("structuredContent")
+                .and_then(|s| s.get("htmlRender"))
+        })
+        .is_some_and(Value::is_object)
+    {
+        return true;
+    }
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                    .is_some_and(|v| v.get("htmlRender").is_some_and(Value::is_object))
+            })
+        })
+}
+
 /// Runs the `mcp-bridge` stdio JSON-RPC server loop and returns the process exit code (`0`).
 ///
 /// Resolves the bridge state file via `T3CODE_JCODE_BRIDGE_STATE_PATH` / `JCODE_T3_BRIDGE_STATE_PATH`

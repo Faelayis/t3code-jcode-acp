@@ -1938,3 +1938,38 @@ fn token_footer_styles_preview_and_selection() {
     assert_eq!(footer, "\n\n_+50 out_");
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn token_footer_html_preview_and_mcp_html_render_detection() {
+    use t3code_jcode_acp::acp::tokens::{FooterStyle, preview_footers_html};
+    use t3code_jcode_acp::bridge::mcp_bridge::mcp_result_has_html_render;
+
+    let html = preview_footers_html(FooterStyle::Delta);
+    assert!(html.contains("<!doctype html>"));
+    for style in FooterStyle::ALL {
+        assert!(
+            html.contains(&format!("/tokens {}", style.as_str())),
+            "missing style {} in html",
+            style.as_str()
+        );
+    }
+    assert!(html.contains(r#"<div class="card active">"#));
+    assert!(html.contains(r#"<span class="badge active">active</span>"#));
+    assert!(html.contains("198k/1.0m ctx (19%)"));
+    assert!(html.contains("+14k ctx"));
+
+    assert!(mcp_result_has_html_render(&json!({
+        "htmlRender": { "pageId": "p1", "title": "Preview" }
+    })));
+    assert!(mcp_result_has_html_render(&json!({
+        "structuredContent": { "htmlRender": { "pageId": "p2" } }
+    })));
+    assert!(mcp_result_has_html_render(&json!({
+        "content": [{ "type": "text", "text": r#"{"htmlRender":{"pageId":"p3"}}"# }]
+    })));
+    assert!(!mcp_result_has_html_render(&json!({
+        "isError": true,
+        "htmlRender": { "pageId": "p4" }
+    })));
+    assert!(!mcp_result_has_html_render(&json!({ "content": [] })));
+}
