@@ -5092,7 +5092,7 @@ impl ProxyState {
             let usage = "Usage: /tokens on | off | status | preview | context | delta | minimal | billing | legacy";
             if arg.is_empty() || arg == "status" {
                 output = format!(
-                    "Turn token footer: {} (style: {})\n{usage}",
+                    "Turn token footer: {} (style: {}, saved globally for all chats)\n{usage}",
                     if cfg.footer { "ON" } else { "OFF" },
                     cfg.style.as_str()
                 );
@@ -5143,7 +5143,7 @@ impl ProxyState {
                 if rendered_html {
                     raw_markdown_output = true;
                     output = format!(
-                        "Active footer style: `{}` — switch with `/tokens <style>` (`context`, `delta`, `minimal`, `billing`, `legacy`).",
+                        "Active footer style: `{}` (global for all chats) — switch with `/tokens <style>` (`context`, `delta`, `minimal`, `billing`, `legacy`).",
                         cfg.style.as_str()
                     );
                 } else {
@@ -5152,23 +5152,45 @@ impl ProxyState {
             } else if let Some(style) = FooterStyle::parse(&arg) {
                 cfg.style = style;
                 cfg.footer = true;
-                write_tokens_config(&self.tokens_config_path, &cfg);
-                output = format!(
-                    "Turn token footer: ON (style: {})\n{}",
-                    style.as_str(),
-                    preview_footers(style)
-                        .lines()
-                        .find(|l| l.contains(&format!("`{}`", style.as_str())))
-                        .unwrap_or_default()
-                );
+                match write_tokens_config(&self.tokens_config_path, &cfg) {
+                    Ok(()) => {
+                        output = format!(
+                            "Turn token footer: ON (style: {}, saved globally for all chats)\n{}",
+                            style.as_str(),
+                            preview_footers(style)
+                                .lines()
+                                .find(|l| l.contains(&format!("`{}`", style.as_str())))
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(err) => {
+                        output = format!(
+                            "Failed to save `/tokens` preference to {}: {err}",
+                            self.tokens_config_path.display()
+                        );
+                    }
+                }
             } else if arg == "on" || arg == "enable" {
                 cfg.footer = true;
-                write_tokens_config(&self.tokens_config_path, &cfg);
-                output = "Turn token footer: ON".to_string();
+                output = match write_tokens_config(&self.tokens_config_path, &cfg) {
+                    Ok(()) => format!(
+                        "Turn token footer: ON (style: {}, saved globally for all chats)",
+                        cfg.style.as_str()
+                    ),
+                    Err(err) => format!(
+                        "Failed to save `/tokens` preference to {}: {err}",
+                        self.tokens_config_path.display()
+                    ),
+                };
             } else if arg == "off" || arg == "disable" {
                 cfg.footer = false;
-                write_tokens_config(&self.tokens_config_path, &cfg);
-                output = "Turn token footer: OFF".to_string();
+                output = match write_tokens_config(&self.tokens_config_path, &cfg) {
+                    Ok(()) => "Turn token footer: OFF (saved globally for all chats)".to_string(),
+                    Err(err) => format!(
+                        "Failed to save `/tokens` preference to {}: {err}",
+                        self.tokens_config_path.display()
+                    ),
+                };
             } else {
                 output = usage.to_string();
             }

@@ -1921,7 +1921,7 @@ fn token_footer_styles_preview_and_selection() {
     let mut cfg = read_tokens_config(&cfg_path);
     assert_eq!(cfg.style, FooterStyle::Context);
     cfg.style = FooterStyle::Minimal;
-    write_tokens_config(&cfg_path, &cfg);
+    write_tokens_config(&cfg_path, &cfg).expect("write tokens-config.json");
     assert_eq!(read_tokens_config(&cfg_path).style, FooterStyle::Minimal);
 
     let mut tracker = TokenTracker::new(cfg_path);

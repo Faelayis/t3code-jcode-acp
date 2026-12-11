@@ -361,9 +361,9 @@ pub fn read_tokens_config(config_path: &Path) -> TokensConfig {
     serde_json::from_str(&content).unwrap_or_default()
 }
 
-/// Atomically persists `cfg` to `config_path`, ignoring write errors.
-pub fn write_tokens_config(config_path: &Path, cfg: &TokensConfig) {
-    let _ = atomic_write_json_pretty(config_path, cfg);
+/// Atomically persists `cfg` to `config_path` so all chats share the same `/tokens` preference.
+pub fn write_tokens_config(config_path: &Path, cfg: &TokensConfig) -> std::io::Result<()> {
+    atomic_write_json_pretty(config_path, cfg)
 }
 
 /// Formats a token estimate or delta with a `" tok"` suffix (`"420 tok"`, `"1.5k tok"`, `"12k tok"`).
@@ -995,5 +995,82 @@ impl TokenTracker {
         }
 
         (msg, Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_tokens_config_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!(
+                "t3code-jcode-acp-tokens-test-{name}-{}-{nanos}",
+                std::process::id()
+            ))
+            .join("tokens-config.json")
+    }
+
+    #[test]
+    fn tokens_config_persists_style_and_toggle_across_chats() {
+        let cfg_path = temp_tokens_config_path("shared");
+        let cfg = TokensConfig {
+            footer: true,
+            style: FooterStyle::Minimal,
+        };
+        write_tokens_config(&cfg_path, &cfg).expect("write tokens-config.json");
+        assert_eq!(read_tokens_config(&cfg_path).style, FooterStyle::Minimal);
+        assert!(read_tokens_config(&cfg_path).footer);
+
+        // Separate TokenTracker (simulating a different/new chat) picks up the saved global style.
+        let mut other_chat = TokenTracker::new(cfg_path.clone());
+        other_chat.record_prompt_start(&json!(1), "sess-2");
+        let _ = other_chat.apply_tool_inline_tokens(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-2",
+                "update": { "sessionUpdate": "usage_update", "used": 12_000, "size": 1_000_000 }
+            }
+        }));
+        let (_sid, footer) = other_chat
+            .handle_prompt_completion(&json!({
+                "id": 1,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": { "inputTokens": 12_000, "outputTokens": 300, "cachedReadTokens": 0 }
+                }
+            }))
+            .expect("footer should be rendered");
+        assert_eq!(footer, "\n\n_+12k ctx · +300 out_");
+
+        // Turning footer off persists globally and suppresses footers in another chat immediately.
+        write_tokens_config(
+            &cfg_path,
+            &TokensConfig {
+                footer: false,
+                style: FooterStyle::Minimal,
+            },
+        )
+        .expect("persist footer off");
+        other_chat.record_prompt_start(&json!(2), "sess-2");
+        assert!(
+            other_chat
+                .handle_prompt_completion(&json!({
+                    "id": 2,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": { "inputTokens": 12_000, "outputTokens": 300, "cachedReadTokens": 0 }
+                    }
+                }))
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(cfg_path.parent().unwrap());
     }
 }
