@@ -2,6 +2,19 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.5.1] - 2026-12-11
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.15`)
+- **J-Code**: `>= 1.4.0` (tested `v1.5.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.5.25`)*
+
+### Maintenance
+
+- [`680d0ec`](https://github.com/Faelayis/t3code-jcode-acp/commit/680d0ec00f0e344bb756fa394070277418affe60) Heal mismatched provider route on session load (@Faelayis)
+
+**Full Changelog**: [`v0.5.0...v0.5.1`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.5.0...v0.5.1)
 ## [v0.5.0] - 2026-12-11
 
 ### Compatibility
