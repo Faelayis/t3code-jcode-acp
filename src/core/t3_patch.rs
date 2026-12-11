@@ -1306,7 +1306,7 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
 
     // 1. Patch `modelOptionsByInstance` in `ChatComposer` to filter Antigravity models by active account.
     let map_re = Regex::new(
-        r"([A-Za-z0-9_$]+)=new Map;for\(let ([A-Za-z0-9_$]+) of ([A-Za-z0-9_$]+)\)([A-Za-z0-9_$]+)\.set\(([A-Za-z0-9_$]+)\.instanceId,[A-Za-z0-9_$]+\([A-Za-z0-9_$]+,([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\.instanceId===([A-Za-z0-9_$]+)\?([A-Za-z0-9_$]+):null\)\);[^\n]{0,280}?\}else ([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\[\d+\],[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\[\d+\];",
+        r"([A-Za-z0-9_$]+)=new Map;for\(let ([A-Za-z0-9_$]+) of ([A-Za-z0-9_$]+)\)([A-Za-z0-9_$]+)\.set\(([A-Za-z0-9_$]+)\.instanceId,[A-Za-z0-9_$]+\([A-Za-z0-9_$]+,([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\.instanceId===([A-Za-z0-9_$]+)\?([A-Za-z0-9_$]+):null(?:,[^)]{0,80})?\)\);[^\n]{0,280}?\}else ([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\[\d+\],[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\[\d+\];",
     )
     .map_err(|e| e.to_string())?;
     let mut matched_map: Option<(usize, usize, String, String, String, String)> = None;
@@ -2724,6 +2724,27 @@ mod tests {
             .expect("patched ChatView sample must be valid JS");
         let again = patch_chat_view_account_scope(&patched).expect("re-patch should be idempotent");
         assert_eq!(patched, again);
+    }
+
+    #[test]
+    fn chat_view_account_scope_patch_supports_keep_hidden_selection_option() {
+        let sample = concat!(
+            "let Bi=Xr.promptEffort,Vi=Xr.modelOptionsForDispatch,Hi;",
+            "let Ui=Hi,Wi=Yr,Gi,qi;",
+            "if(t[174]!==zr||t[175]!==Gr||t[176]!==Wi||t[177]!==Kr||t[178]!==fe){",
+            "Gi=new Map;for(let e of zr)Gi.set(e.instanceId,mc(fe,e,e.instanceId===Gr?Wi:null,{keepHiddenSelection:!0}));",
+            "qi=(Gi.get(Gr)??[]).some(e=>e.slug===Wi)?Wi:K(Wi,Kr)??Wi,t[174]=zr,t[175]=Gr,t[176]=Wi,t[177]=Kr,t[178]=fe,t[179]=Gi,t[180]=qi}",
+            "else Gi=t[179],qi=t[180];",
+            "let hc=ec?.instanceId??null,_c=[Os?yt:null,Lr?.modelSelection].find(e=>e?.instanceId===hc)?.model??null;",
+            "let p=O7({environmentId:i,threadKey:T,panelKey:$c,providerInstanceId:hc,model:_c,providerDriver:cc?.driver??null,providers:Is,sources:Ns?.usageLimitSources??IF});",
+            "if(t[817]!==Is){x({usage:{providerInstanceId:hc,model:_c,providers:Is,sources:Ns?.usageLimitSources??IF,contextWindow:Sl}});t[817]=Is}"
+        );
+        let patched = patch_chat_view_account_scope(sample)
+            .expect("should patch 0.1.16-nightly ChatView sample");
+        assert!(patched.contains("__t3jcodeFilterModels(Gi,zr,Gr,Vi,null,Wi,null);"));
+        assert!(patched.contains("__t3jcodeUp=__t3jcodeScopeProvidersQuota(Is,hc,"));
+        verify_js_syntax(&patched, "chat_view_account_scope_nightly.js")
+            .expect("patched nightly ChatView sample must be valid JS");
     }
 
     #[test]
