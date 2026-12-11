@@ -2521,3 +2521,132 @@ fn acp_proxy_filters_antigravity_models_per_account_on_switch() {
     );
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn acp_proxy_heals_mismatched_provider_route_on_session_load() {
+    let tmp = make_temp_dir("t3j-acp-heal-route");
+    let home = tmp.join("home");
+    let t3_dir = tmp.join("t3");
+    let jcode_dir = tmp.join("jcode");
+    let ws = tmp.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(t3_dir.join("caches")).unwrap();
+    fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+    fs::create_dir_all(&jcode_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let log_file = tmp.join("jcode-heal-route.log");
+    let mut child = Command::new(bin_exe())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("T3_HOME", &t3_dir)
+        .env("JCODE_HOME", &jcode_dir)
+        .env("JCODE_BIN", mock_cli_exe())
+        .env("MOCK_CLI_MODE", "jcode")
+        .env("MOCK_SESSION_NEW_MODEL", "opencode-go:gemini-4-neon-medium")
+        .env("MOCK_LOG_PATH", &log_file)
+        .env("T3CODE_JCODE_MODELS_DEV_OFFLINE", "1")
+        .env_remove("T3_ACP_MCP_ENDPOINT")
+        .env_remove("T3_ACP_MCP_AUTHORIZATION")
+        .env_remove("T3_ACP_MCP_TOOL_EXPOSURE")
+        .env_remove("JCODE_ANTIGRAVITY_CLI")
+        .env_remove("JCODE_SOCKET")
+        .env_remove("JCODE_SHARED_DAEMON")
+        .env_remove("T3CODE_JCODE_SHARED_DAEMON")
+        .env_remove("JCODE_AG_STATE_PATH")
+        .env_remove("T3CODE_JCODE_AG_STATE_PATH")
+        .env_remove("JCODE_T3_BRIDGE_STATE_PATH")
+        .env_remove("T3CODE_JCODE_BRIDGE_STATE_PATH")
+        .env_remove("JCODE_AG_PROFILE_HASH")
+        .env_remove("T3CODE_JCODE_AG_PROFILE_HASH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let read_until_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Vec<Value> {
+            let mut msgs = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF waiting for id {target_id}");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                let done = v.get("id").and_then(|x| x.as_i64()) == Some(target_id);
+                msgs.push(v);
+                if done {
+                    break;
+                }
+            }
+            msgs
+        };
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientInfo": { "name": "t3code", "version": "0.1.15" },
+                "capabilities": {}
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 1);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/load",
+            "params": {
+                "sessionId": "sess-1",
+                "cwd": ws.to_string_lossy().to_string(),
+                "mcpServers": []
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let load_msgs = read_until_id(&mut reader, 2);
+    let load_res = load_msgs.last().unwrap();
+    let cfg_opts = load_res["result"]["configOptions"].as_array().unwrap();
+    let model_opt = cfg_opts.iter().find(|o| o["id"] == "model").unwrap();
+    let prov_opt = cfg_opts.iter().find(|o| o["id"] == "provider").unwrap();
+    assert_eq!(model_opt["currentValue"], "gemini-4-neon");
+    assert_eq!(prov_opt["currentValue"], "antigravity");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/close",
+            "params": { "sessionId": "sess-1" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let _ = read_until_id(&mut reader, 3);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let log = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("antigravity:gemini-4-neon-medium"),
+        "expected route-healing model sync to jcode in log: {log}"
+    );
+    let _ = fs::remove_dir_all(tmp);
+}

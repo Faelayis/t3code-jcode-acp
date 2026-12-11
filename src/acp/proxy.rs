@@ -737,8 +737,11 @@ struct ProxyState {
     /// Last time `<jcode_dir>/t3-quota.json` was refreshed for T3's sidebar `/usage` panel.
     last_quota_refresh: Option<std::time::Instant>,
     /// Internal `session/set_config_option` (`model`) queued for `jcode acp` when switching
-    /// Antigravity accounts falls back to a model available on the newly selected account.
+    /// Antigravity accounts falls back to a model available on the newly selected account,
+    /// or when `session/load` restores an invalid provider for the active model.
     pending_jcode_model_sync: Option<Value>,
+    /// Deduplicates `(session_id, exposed_model_id)` route-healing syncs per session.
+    last_healed_route_sync: Option<(String, String)>,
     /// Detected T3 Code & J-Code versions and version-gated compatibility profile.
     compat: CompatProfile,
     /// Unbounded channel sender feeding serialized JSON-RPC lines to the stdout writer task.
@@ -2739,13 +2742,56 @@ impl ProxyState {
             .map(|(e, _)| e.clone())
             .or_else(|| self.last_requested_exposed_id.clone())
             .unwrap_or_else(|| self.current_exposed_model_id.clone());
-        let active_provider_for_config = mapped
+        let mut active_provider_for_config = mapped
             .as_ref()
             .map(|(_, p)| p.clone())
             .unwrap_or_else(|| self.current_provider_prefix().to_string());
         if !active_model_for_config.is_empty() {
             self.current_exposed_model_id = active_model_for_config.clone();
         }
+
+        // Heal mismatched provider routes reported by `jcode` (e.g. `session/load` restoring
+        // `opencode-go:gemini-4-hydrogen-medium` due to `JCODE_OPENROUTER_CACHE_NAMESPACE`
+        // leaking into `provider_key` during session creation).
+        if let Some(ent) = self
+            .bundle
+            .catalog
+            .model_by_id
+            .get(&active_model_for_config)
+            .or_else(|| {
+                self.bundle
+                    .catalog
+                    .model_by_id
+                    .get(&active_model_for_config.to_ascii_lowercase())
+            })
+            && !ent.providers.is_empty()
+            && !ent
+                .providers
+                .iter()
+                .any(|p| p.provider_id == active_provider_for_config)
+        {
+            let preferred = self.selected_provider_by_model.get(&ent.id);
+            if let Some(healed_prov) = preferred
+                .and_then(|pm| ent.providers.iter().find(|p| p.provider_id == *pm))
+                .or_else(|| ent.providers.first())
+                .map(|p| p.provider_id.clone())
+            {
+                let ent_id = ent.id.clone();
+                active_provider_for_config = healed_prov.clone();
+                self.selected_provider_by_model
+                    .insert(ent_id.clone(), healed_prov.clone());
+                self.current_provider_prefix = healed_prov;
+                if !self.active_session_id.is_empty() {
+                    let sync_key = (self.active_session_id.clone(), ent_id.clone());
+                    if self.last_healed_route_sync.as_ref() != Some(&sync_key) {
+                        self.last_healed_route_sync = Some(sync_key);
+                        let sid = self.active_session_id.clone();
+                        self.queue_jcode_model_sync(&sid, &ent_id);
+                    }
+                }
+            }
+        }
+
         if !active_provider_for_config.is_empty() {
             self.current_provider_prefix = active_provider_for_config.clone();
         }
@@ -5969,6 +6015,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         held_quota_prompt: None,
         last_quota_refresh: None,
         pending_jcode_model_sync: None,
+        last_healed_route_sync: None,
         compat,
         out_tx,
     };
@@ -6401,6 +6448,11 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             let plan_source = transformed.clone();
                             let (out_msg, extras) = state.token_tracker.apply_tool_inline_tokens(transformed);
                             state.emit_json(&out_msg);
+                            if let Some(sync_msg) = state.pending_jcode_model_sync.take()
+                                && let Ok(s) = serde_json::to_string(&sync_msg)
+                            {
+                                write_to_child(&mut child_stdin, &s).await;
+                            }
                             if let Some(sync_sid) = state.pending_commands_sync_session.take() {
                                 let sync_cwd = state
                                     .session_cwd_by_session_id
