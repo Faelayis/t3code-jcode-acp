@@ -18,10 +18,12 @@ pub enum T3VersionTier {
     LegacyUnsupported,
     /// `0.1.14` (minimum supported baseline).
     V0_1_14,
-    /// `0.1.15` (latest verified stable release).
+    /// `0.1.15` (verified stable release).
     V0_1_15,
-    /// `>= 0.1.16` (nightly / `main`).
-    V0_1_16Plus,
+    /// `0.1.16`–`0.1.17` (verified stable releases; `0.1.17` dropped `V2` adapter suffix).
+    V0_1_16_17,
+    /// `>= 0.1.18` (nightly / `main`; removed `MAX_MODELS = 256` cap, native per-turn prompt usage).
+    V0_1_18Plus,
     /// Unknown version (falls back to safe `0.1.14` baseline + runtime capability checks).
     Unknown,
 }
@@ -44,8 +46,8 @@ pub struct T3CompatSpec {
     pub client_info_version_placeholder: bool,
     /// Whether this version supports ACP form elicitation when advertised in `clientCapabilities`.
     pub supports_form_elicitation: bool,
-    /// Default unpatched `acpRegistry` model count cap.
-    pub max_models_unpatched: usize,
+    /// Default unpatched `acpRegistry` model count cap (`None` = unlimited on T3 `>= 0.1.18`).
+    pub max_models_unpatched: Option<usize>,
 }
 
 /// Unsupported legacy spec (`< 0.1.14`).
@@ -53,7 +55,7 @@ const LEGACY_UNSUPPORTED_SPEC: T3CompatSpec = T3CompatSpec {
     patch_strategy: T3PatchStrategy::Unsupported,
     client_info_version_placeholder: true,
     supports_form_elicitation: false,
-    max_models_unpatched: 256,
+    max_models_unpatched: Some(256),
 };
 
 /// Classifies an optional detected T3 Code version into a coarse [`T3VersionTier`].
@@ -63,7 +65,8 @@ pub fn classify_t3_tier(version: Option<SemVer>) -> T3VersionTier {
         Some(v) if v < T3CODE_MIN_VERSION => T3VersionTier::LegacyUnsupported,
         Some(v) if v == SemVer::new(0, 1, 14) => T3VersionTier::V0_1_14,
         Some(v) if v == SemVer::new(0, 1, 15) => T3VersionTier::V0_1_15,
-        Some(_) => T3VersionTier::V0_1_16Plus,
+        Some(v) if v <= SemVer::new(0, 1, 17) => T3VersionTier::V0_1_16_17,
+        Some(_) => T3VersionTier::V0_1_18Plus,
     }
 }
 
@@ -72,8 +75,8 @@ pub fn spec_for_tier(tier: T3VersionTier) -> &'static T3CompatSpec {
     match tier {
         T3VersionTier::LegacyUnsupported => &LEGACY_UNSUPPORTED_SPEC,
         T3VersionTier::V0_1_14 | T3VersionTier::Unknown => &v0_1_14::SPEC,
-        T3VersionTier::V0_1_15 => &v0_1_15::SPEC,
-        T3VersionTier::V0_1_16Plus => &next::SPEC,
+        T3VersionTier::V0_1_15 | T3VersionTier::V0_1_16_17 => &v0_1_15::SPEC,
+        T3VersionTier::V0_1_18Plus => &next::SPEC,
     }
 }
 

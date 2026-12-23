@@ -1,5 +1,5 @@
 //! Centralized upstream version detection and version-gated compatibility profiles
-//! for T3 Code (`>= 0.1.14`, tested `v0.1.15`) and J-Code (`>= 1.4.0`, tested `v1.5.0`).
+//! for T3 Code (`>= 0.1.14`, tested `v0.1.17`) and J-Code (`>= 1.4.0`, tested `v1.11.8`).
 //!
 //! All version-dependent branching across the proxy, `server.asar` patcher, and `doctor`
 //! diagnostics flows through [`CompatProfile`] so newer upstream behavior never breaks
@@ -22,15 +22,15 @@ use std::path::Path;
 /// Minimum supported T3 Code version (kept in sync with `Cargo.toml` `[package.metadata.compatibility]`).
 pub const T3CODE_MIN_VERSION: SemVer = SemVer::new(0, 1, 14);
 /// Latest verified T3 Code release tag.
-pub const T3CODE_TESTED_VERSION: SemVer = SemVer::new(0, 1, 15);
+pub const T3CODE_TESTED_VERSION: SemVer = SemVer::new(0, 1, 17);
 /// Minimum supported J-Code version (kept in sync with `Cargo.toml` `[package.metadata.compatibility]`).
 pub const JCODE_MIN_VERSION: SemVer = SemVer::new(1, 4, 0);
 /// Latest verified J-Code release tag.
-pub const JCODE_TESTED_VERSION: SemVer = SemVer::new(1, 5, 0);
+pub const JCODE_TESTED_VERSION: SemVer = SemVer::new(1, 11, 8);
 /// Minimum supported optional Antigravity CLI (`agy`) version.
 pub const AGY_MIN_VERSION: SemVer = SemVer::new(1, 5, 22);
 /// Latest verified Antigravity CLI (`agy`) version.
-pub const AGY_TESTED_VERSION: SemVer = SemVer::new(1, 5, 25);
+pub const AGY_TESTED_VERSION: SemVer = SemVer::new(1, 6, 2);
 
 /// Numeric `major.minor.patch` semantic version used for compatibility comparisons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -342,7 +342,12 @@ mod tests {
         assert!(!unknown.jcode_spec().supports_v1_5_catalog_providers);
 
         p.t3_version = Some(SemVer::new(0, 1, 16));
-        assert_eq!(p.t3_tier(), T3VersionTier::V0_1_16Plus);
+        assert_eq!(p.t3_tier(), T3VersionTier::V0_1_16_17);
+        assert_eq!(p.t3_spec().max_models_unpatched, Some(256));
+
+        p.t3_version = Some(SemVer::new(0, 1, 18));
+        assert_eq!(p.t3_tier(), T3VersionTier::V0_1_18Plus);
         assert_eq!(p.t3_spec(), &t3code::next::SPEC);
+        assert_eq!(p.t3_spec().max_models_unpatched, None);
     }
 }

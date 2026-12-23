@@ -67,9 +67,8 @@ use crate::acp::tokens::{
 };
 use crate::acp::types::{
     InFlightPrompt, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR,
-    PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_MODELS,
-    T3_ACP_MAX_OPTION_CHOICES, T3_EXP_MAX_MODELS, T3_EXP_MAX_OPTION_CHOICES, T3ReasoningSpec,
-    UnifiedModelEntry,
+    PendingReasoningReq, ProviderRoute, ReasoningOptionInfo, T3_ACP_MAX_OPTION_CHOICES,
+    T3_EXP_MAX_MODELS, T3_EXP_MAX_OPTION_CHOICES, T3ReasoningSpec, UnifiedModelEntry,
 };
 use crate::bridge::agy_shim::AGY_EVENT_TAP_ENV;
 use crate::bridge::elicitation::{
@@ -756,10 +755,13 @@ impl ProxyState {
 
     /// Returns the effective max model count allowed by the live T3 server process.
     fn effective_max_models(&self) -> usize {
+        let Some(unpatched_cap) = self.compat.t3_spec().max_models_unpatched else {
+            return usize::MAX;
+        };
         if self.experiments.acp_limits && self.live_has_cap("limits") {
             T3_EXP_MAX_MODELS
         } else {
-            T3_ACP_MAX_MODELS
+            unpatched_cap
         }
     }
 

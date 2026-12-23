@@ -9,5 +9,5 @@ pub const SPEC: T3CompatSpec = T3CompatSpec {
     patch_strategy: T3PatchStrategy::StandardV014Plus,
     client_info_version_placeholder: true,
     supports_form_elicitation: true,
-    max_models_unpatched: 256,
+    max_models_unpatched: Some(256),
 };
