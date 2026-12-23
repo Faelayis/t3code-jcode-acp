@@ -5511,6 +5511,21 @@ impl ProxyState {
 // Part 7: Main Tokio `select!` loop & isolated daemon startup
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when proxy startup should run unpatched-T3 experiment actions
+/// (auto-restart, auto-patch, or the one-time Ask UI). Requires explicit CLI `--experiment`
+/// or `T3CODE_JCODE_EXPERIMENTS` / `JCODE_EXPERIMENTS` opt-in so stale `acp-config.json`
+/// flags never silently patch or restart T3 Code after `--experiment` is removed.
+fn should_handle_unpatched_experiments_on_boot(
+    experiments: &EffectiveExperiments,
+    live_patched_caps: &[String],
+    cli_exp_spec: Option<&str>,
+    env_exp_spec: Option<&str>,
+) -> bool {
+    (cli_exp_spec.is_some() || env_exp_spec.is_some())
+        && experiments.needs_asar_patch()
+        && live_patched_caps.is_empty()
+}
+
 /// Launches the bidirectional ACP stdio proxy (spawning an isolated temporary `jcode serve`
 /// daemon by default).
 ///
@@ -5547,12 +5562,18 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         };
 
     let acp_cfg_boot = read_acp_config(&paths.jcode_dir);
+    let env_exp_spec = env_with_fallback("T3CODE_JCODE_EXPERIMENTS", "JCODE_EXPERIMENTS");
     let experiments = resolve_effective_experiments(&acp_cfg_boot, cli_exp_spec.as_deref());
     let live_patched_caps = read_live_patched_caps_from_env().unwrap_or_default();
     let mut pending_restart_notice: Option<String> = None;
     let mut pending_experiment_action_prompt = false;
 
-    if experiments.needs_asar_patch() && live_patched_caps.is_empty() {
+    if should_handle_unpatched_experiments_on_boot(
+        &experiments,
+        &live_patched_caps,
+        cli_exp_spec.as_deref(),
+        env_exp_spec.as_deref(),
+    ) {
         pending_experiment_action_prompt = true;
         if experiments.auto_restart {
             let report = inspect_t3_patch(experiments.t3_resources_dir.as_deref(), &experiments);
@@ -6642,5 +6663,48 @@ mod tests {
             .map(|e| e.id.as_str()),
             Some("gemini-3.1-pro")
         );
+    }
+
+    #[test]
+    fn unpatched_experiment_boot_actions_require_explicit_cli_or_env() {
+        let mut stale = EffectiveExperiments::default();
+        stale.set_all(true);
+        stale.auto_restart = true;
+
+        // Stale acp-config.json without --experiment or env must not auto-patch/restart/prompt.
+        assert!(!should_handle_unpatched_experiments_on_boot(
+            &stale,
+            &[],
+            None,
+            None
+        ));
+        // Explicit CLI --experiment or env enables unpatched boot handling.
+        assert!(should_handle_unpatched_experiments_on_boot(
+            &stale,
+            &[],
+            Some("all"),
+            None
+        ));
+        assert!(should_handle_unpatched_experiments_on_boot(
+            &stale,
+            &[],
+            None,
+            Some("all")
+        ));
+        // Already patched live T3 server skips boot actions.
+        assert!(!should_handle_unpatched_experiments_on_boot(
+            &stale,
+            &["subagents".to_string()],
+            Some("all"),
+            None
+        ));
+        // Explicit `--experiment=off` disables needs_asar_patch, so boot actions stay off.
+        let off = EffectiveExperiments::default();
+        assert!(!should_handle_unpatched_experiments_on_boot(
+            &off,
+            &[],
+            Some("off"),
+            None
+        ));
     }
 }
