@@ -437,6 +437,21 @@ fn find_t3_target(override_dir: Option<&str>) -> Option<T3InstallTarget> {
     find_t3_standalone_binary(None).map(sea_target)
 }
 
+/// Returns `true` when `text` is a monolithic T3 `runtimeLayer-*.mjs` chunk (`0.1.14`–`0.1.16`)
+/// hosting the adapter, probe, and discovery helpers together.
+fn is_monolithic_runtime_chunk(text: &str) -> bool {
+    (text.contains("makeAcpRegistryAdapterV2") || text.contains("makeAcpRegistryAdapter"))
+        && text.contains("normalizeAcpRegistryLiveConfiguration")
+        && text.contains("modelsFromDiscovery")
+}
+
+/// Returns `true` when `text` is a split-chunk T3 `server-*.mjs` primary chunk (`>= 0.1.17`).
+fn is_split_primary_chunk(text: &str) -> bool {
+    text.contains("modelsFromDiscovery")
+        && text.contains("withUsageLimits")
+        && text.contains("AcpRegistryDriver")
+}
+
 /// Finds the `runtimeLayer-*.mjs` asset inside a standalone Node SEA binary.
 fn find_sea_runtime_layer_chunk(
     archive: &SeaArchive,
@@ -457,10 +472,7 @@ fn find_sea_runtime_layer_chunk(
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        if text.contains("makeAcpRegistryAdapterV2")
-            && text.contains("normalizeAcpRegistryLiveConfiguration")
-            && text.contains("modelsFromDiscovery")
-        {
+        if is_monolithic_runtime_chunk(&text) {
             return Ok(Some((key, span, text)));
         }
     }
@@ -541,16 +553,26 @@ fn find_disk_chat_view_chunk(client_assets_dir: &Path) -> Option<(PathBuf, Strin
     None
 }
 
-/// Finds the `apps/server/dist/*.mjs` chunk inside `archive` that hosts `makeAcpRegistryAdapterV2`.
+/// Finds the primary `apps/server/dist/*.mjs` chunk inside `archive` (monolithic `runtimeLayer-*`
+/// on T3 `0.1.14`–`0.1.16`, or split-chunk `server-*` on T3 `>= 0.1.17`).
 fn find_runtime_layer_chunk(archive: &AsarArchive) -> Result<Option<(String, String)>, String> {
     let files = archive.list_dir("apps/server/dist");
-    // Prioritize `runtimeLayer-*.mjs` chunks first so inspection touches only one ~4 MB entry.
     let mut ordered: Vec<String> = files
         .into_iter()
         .filter(|name| name.ends_with(".mjs"))
         .collect();
-    ordered.sort_by_key(|name| (!name.starts_with("runtimeLayer"), name.clone()));
+    ordered.sort_by_key(|name| {
+        let rank = if name.starts_with("runtimeLayer") {
+            0
+        } else if name.starts_with("server-") {
+            1
+        } else {
+            2
+        };
+        (rank, name.clone())
+    });
 
+    let mut split_fallback: Option<(String, String)> = None;
     for name in ordered {
         let rel = format!("apps/server/dist/{name}");
         let Ok(Some(bytes)) = archive.read_file(&rel) else {
@@ -559,14 +581,42 @@ fn find_runtime_layer_chunk(archive: &AsarArchive) -> Result<Option<(String, Str
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        if text.contains("makeAcpRegistryAdapterV2")
-            && text.contains("normalizeAcpRegistryLiveConfiguration")
-            && text.contains("modelsFromDiscovery")
-        {
+        if is_monolithic_runtime_chunk(&text) {
             return Ok(Some((rel, text)));
         }
+        if split_fallback.is_none() && is_split_primary_chunk(&text) {
+            split_fallback = Some((rel, text));
+        }
     }
-    Ok(None)
+    Ok(split_fallback)
+}
+
+/// Finds the first `apps/server/dist/*.mjs` chunk whose name matches `prefix_hint` first and whose
+/// UTF-8 contents satisfy `predicate`.
+fn find_dist_chunk(
+    archive: &AsarArchive,
+    prefix_hint: &str,
+    predicate: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let mut ordered: Vec<String> = archive
+        .list_dir("apps/server/dist")
+        .into_iter()
+        .filter(|name| name.ends_with(".mjs"))
+        .collect();
+    ordered.sort_by_key(|name| (!name.starts_with(prefix_hint), name.clone()));
+    for name in ordered {
+        let rel = format!("apps/server/dist/{name}");
+        let Ok(Some(bytes)) = archive.read_file(&rel) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if predicate(&text) {
+            return Some((rel, text));
+        }
+    }
+    None
 }
 
 /// Extracts the sorted list of capability tags from a `/*t3jcode-patched:...*/` marker, if present.
@@ -763,7 +813,203 @@ pub fn patch_runtime_layer_js(
     patch_runtime_layer_js_with_updates(source, desired, quota, derived_updates.as_ref())
 }
 
-/// Patches one unpatched `runtimeLayer-*.mjs` JS source string with explicit `quota` and
+/// Builds the `__t3jcodeHasExp(commandArgs)` JS gate helper so server-side hooks only affect
+/// experiment-enabled instances.
+fn exp_gate_helper_js(quota: Option<&QuotaPatchContext>) -> String {
+    let global_default = if quota.is_some_and(|q| q.global_enabled) {
+        "!0"
+    } else {
+        "!1"
+    };
+    format!(
+        "const __t3jcodeHasExp=(__a)=>{{const __l=Array.isArray(__a)?__a:[];if(__l.some(__x=>typeof __x===`string`&&__x.trim()===`--no-experiment`))return !1;if(__l.some(__x=>typeof __x===`string`&&(__x.trim()===`--experiment`||__x.trim().startsWith(`--experiment=`))))return !0;return {global_default};}};"
+    )
+}
+
+/// Prepends `preamble` after any leading `#!` shebang so ESM/Node parsers never see a shifted shebang.
+fn prepend_js_preamble(out: &str, preamble: &str) -> String {
+    if out.starts_with("#!")
+        && let Some(nl) = out.find('\n')
+    {
+        let (shebang, rest) = out.split_at(nl + 1);
+        format!("{shebang}{preamble}{rest}")
+    } else {
+        format!("{preamble}{out}")
+    }
+}
+
+/// Injects `T3CODE_JCODE_PATCHED_CAPS` into spawned `t3code-jcode-acp` processes.
+fn patch_spawn_env_js(source: &str, live_caps_csv: &str) -> Result<String, String> {
+    let spawn_re = Regex::new(
+        r"command:([A-Za-z0-9_$]+)\.isAbsolute\(([A-Za-z0-9_$]+)\)\?[A-Za-z0-9_$]+:`[^`]+`,args:([A-Za-z0-9_$]+)\.commandArgs,cwd:([A-Za-z0-9_$]+),env:([A-Za-z0-9_$]+),shell:!1",
+    )
+    .map_err(|e| e.to_string())?;
+    replace_unique(source, "spawn_env", &spawn_re, |caps| {
+        let full = &caps[0];
+        let cmd_var = &caps[2];
+        let env_var = &caps[5];
+        let needle = format!(",env:{env_var},shell:!1");
+        let replacement = format!(
+            ",env:/(?:^|[\\\\/])(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({cmd_var})?{{...{env_var},T3CODE_JCODE_PATCHED_CAPS:\"{live_caps_csv}\"}}:{env_var},shell:!1"
+        );
+        full.replacen(&needle, &replacement, 1)
+    })
+}
+
+/// Patches `makeAcpRegistryAdapter[V2]` flavor for `t3code-jcode-acp` (`subagents` + `mcpExposure`).
+fn patch_adapter_flavor_js(source: &str, desired: &EffectiveExperiments) -> Result<String, String> {
+    let adapter_re = Regex::new(
+        r"return yield\*([A-Za-z0-9_$]+)\(\{instanceId:([A-Za-z0-9_$]+)\.instanceId,flavor:([A-Za-z0-9_$]+),selfInvocation:([A-Za-z0-9_$]+)\.selfInvocation",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut snippet_parts = vec![format!(
+        "{flavor}.reportsPerTurnPromptUsage=!0",
+        flavor = "$3"
+    )];
+    if desired.subagents {
+        snippet_parts.push(format!(
+            "{flavor}.capabilities={{...{flavor}.capabilities,subagents:{{...{flavor}.capabilities.subagents,supportsSubagents:!0,emitsSubagentLifecycle:!0}}}};\
+{flavor}.extractSubagentUpdate=(__t)=>{{const __m=__t?.data?.meta?.[\"t3code.jcode/subagent\"];return __m&&typeof __m===\"object\"&&typeof __m.nativeTaskId===\"string\"?__m:void 0}};\
+{flavor}.wakeOnDetachedRequest=!0;{flavor}.enablePostSettleContinuation=!0;{flavor}.deferFinalizeForBackgroundWork=!0",
+            flavor = "$3"
+        ));
+    }
+    if desired.mcp_exposure {
+        snippet_parts.push(format!("delete {flavor}.deferMcpTools", flavor = "$3"));
+    }
+    let body_template = snippet_parts.join(";");
+    replace_unique(source, "adapter_return", &adapter_re, |caps| {
+        let opt_var = &caps[2];
+        let flavor_var = &caps[3];
+        let body = body_template.replace("$3", flavor_var);
+        format!(
+            "if({opt_var}.settings.source===\"local\"&&/^(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({opt_var}.settings.commandPath.split(/[\\\\/]/).pop()??\"\")&&__t3jcodeHasExp({opt_var}.settings.commandArgs)){{{body}}}{}",
+            &caps[0]
+        )
+    })
+}
+
+/// Patches ACP probe model normalization (`normalizeAcpRegistryLiveConfiguration` + `normalizedModel`)
+/// to preserve `_meta.subProvider`.
+fn patch_probe_subproviders_js(source: &str) -> Result<String, String> {
+    let mut out = source.to_string();
+    let norm_live_re = Regex::new(
+        r"\?\(([A-Za-z0-9_$]+)\?\.availableModels\?\?\[\]\)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.modelId,name:[A-Za-z0-9_$]+\.name,description:[A-Za-z0-9_$]+\.description\?\?null\}\)\):([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\.options\)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.value,name:[A-Za-z0-9_$]+\.name,description:[A-Za-z0-9_$]+\.description\?\?null\}\)\)",
+    )
+    .map_err(|e| e.to_string())?;
+    out = replace_unique(&out, "norm_live_models", &norm_live_re, |caps| {
+        let avail_var = &caps[1];
+        let m1 = &caps[2];
+        let flatten_fn = &caps[3];
+        let opt_var = &caps[4];
+        let m2 = &caps[5];
+        format!(
+            "?({avail_var}?.availableModels??[]).map({m1}=>({{id:{m1}.modelId,name:{m1}.name,description:{m1}.description??null,...typeof {m1}._meta?.subProvider===\"string\"&&{m1}._meta.subProvider.trim()?{{subProvider:{m1}._meta.subProvider.trim()}}:{{}}}})):{flatten_fn}({opt_var}.options).map({m2}=>({{id:{m2}.value,name:{m2}.name,description:{m2}.description??null,...typeof {m2}._meta?.subProvider===\"string\"&&{m2}._meta.subProvider.trim()?{{subProvider:{m2}._meta.subProvider.trim()}}:{{}}}}))"
+        )
+    })?;
+
+    let norm_model_re = Regex::new(
+        r"function normalizedModel\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{return\{id:[A-Za-z0-9_$]+,name:boundedText\([A-Za-z0-9_$]+\.name,160\)\|\|[A-Za-z0-9_$]+,description:[A-Za-z0-9_$]+\.description===null\?null:boundedText\([A-Za-z0-9_$]+\.description,([A-Za-z0-9_$]+)\)\|\|null\}\}",
+    )
+    .map_err(|e| e.to_string())?;
+    replace_unique(&out, "normalized_model", &norm_model_re, |caps| {
+        let id_var = &caps[1];
+        let obj_var = &caps[2];
+        let max_desc = &caps[3];
+        format!(
+            "function normalizedModel({id_var},{obj_var}){{return{{id:{id_var},name:boundedText({obj_var}.name,160)||{id_var},description:{obj_var}.description===null?null:boundedText({obj_var}.description,{max_desc})||null,...typeof {obj_var}.subProvider===\"string\"&&{obj_var}.subProvider.trim()?{{subProvider:{obj_var}.subProvider.trim()}}:{{}}}}}}"
+        )
+    })
+}
+
+/// Patches server-side discovery/snapshot hooks (`modelsFromDiscovery`, `base_snapshot`,
+/// `apply_live_cfg`, `probed_models`, `accepted_fallback`, `probe_result`) for `subProviders`.
+fn patch_server_subproviders_js(source: &str) -> Result<String, String> {
+    let mut out = source.to_string();
+
+    let disc_re = Regex::new(
+        r"([A-Za-z0-9_$]+)\.map\(([A-Za-z0-9_$]+)=>\(\{slug:[A-Za-z0-9_$]+\.id,name:[A-Za-z0-9_$]+\.name,isCustom:!1,\.\.\.[A-Za-z0-9_$]+\.id===([A-Za-z0-9_$]+)\?\.currentModelId\?\{isDefault:!0\}:\{\},capabilities:capabilitiesFor\([A-Za-z0-9_$]+\)\}\)\)",
+    )
+    .map_err(|e| e.to_string())?;
+    out = replace_unique(&out, "models_from_discovery", &disc_re, |caps| {
+        let arr_var = &caps[1];
+        let item_var = &caps[2];
+        let disc_var = &caps[3];
+        format!(
+            "{arr_var}.map({item_var}=>({{slug:{item_var}.id,name:{item_var}.name,isCustom:!1,...{item_var}.subProvider?{{subProvider:{item_var}.subProvider}}:{{}},...{item_var}.id==={disc_var}?.currentModelId?{{isDefault:!0}}:{{}},capabilities:capabilitiesFor({item_var})}}))"
+        )
+    })?;
+
+    let base_snap_re = Regex::new(
+        r"models:(?:withAudioInput\()?modelsFromDiscovery\([A-Za-z0-9_$]+\.probe\?\.probe,[A-Za-z0-9_$]+\.settings\.customModels\)(?:,[A-Za-z0-9_$]+\.probe\?\.supportsAudioInput===!0\))?",
+    )
+    .map_err(|e| e.to_string())?;
+    out = replace_unique(&out, "base_snapshot", &base_snap_re, |caps| {
+        let inner = &caps[0]["models:".len()..];
+        format!("...__t3jcodeAttachSubProviders({inner})")
+    })?;
+
+    let apply_live_re = Regex::new(
+        r"models:(?:withAudioInput\()?![A-Za-z0-9_$]+&&[A-Za-z0-9_$]+\.configOptions\.length===0\?withAcpRegistryDefaultModel\([A-Za-z0-9_$]+\.models,[A-Za-z0-9_$]+\):modelsFromDiscovery\([A-Za-z0-9_$]+,[A-Za-z0-9_$]+,[A-Za-z0-9_$]+\.filter\([A-Za-z0-9_$]+=>![A-Za-z0-9_$]+\.isCustom\)\)(?:,[A-Za-z0-9_$]+\.supportsAudioInput===!0\))?",
+    )
+    .map_err(|e| e.to_string())?;
+    out = replace_unique(&out, "apply_live_cfg", &apply_live_re, |caps| {
+        let inner = &caps[0]["models:".len()..];
+        format!("...__t3jcodeAttachSubProviders({inner})")
+    })?;
+
+    // Preserve `subProvider` when `applyAcpRegistryLiveConfiguration` rebuilds `discovery.models`
+    // from `probedModels` during options-only updates (prevents empty `0 models` subProvider groups).
+    let probed_sp_re = Regex::new(
+        r"models:([A-Za-z0-9_$]+)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.slug,name:[A-Za-z0-9_$]+\.name,description:null\}\)\)",
+    )
+    .map_err(|e| e.to_string())?;
+    if let Ok(updated) = replace_unique(&out, "probed_models_subprovider", &probed_sp_re, |caps| {
+        let arr = &caps[1];
+        let m = &caps[2];
+        format!(
+            "models:{arr}.map({m}=>({{id:{m}.slug,name:{m}.name,description:null,...{m}.subProvider?{{subProvider:{m}.subProvider}}:{{}}}}))"
+        )
+    }) {
+        out = updated;
+    }
+
+    // Preserve `subProviders` when `withAcceptedFallback` restores `lastAcceptedCatalog`
+    // during provider refresh ("Checked just now") before a live session publishes.
+    let accepted_fb_re = Regex::new(
+        r"withAcpRegistryLearnedModelOptions\(\{\.\.\.([A-Za-z0-9_$]+),models:\[\.\.\.([A-Za-z0-9_$]+),\.\.\.([A-Za-z0-9_$]+)\]\},([A-Za-z0-9_$]+)\)",
+    )
+    .map_err(|e| e.to_string())?;
+    if let Ok(updated) = replace_unique(
+        &out,
+        "accepted_fallback_subproviders",
+        &accepted_fb_re,
+        |caps| {
+            let cand = &caps[1];
+            let accepted = &caps[2];
+            let custom = &caps[3];
+            let learned = &caps[4];
+            format!(
+                "withAcpRegistryLearnedModelOptions({{...{cand},...__t3jcodeAttachSubProviders([...{accepted},...{custom}])}},{learned})"
+            )
+        },
+    ) {
+        out = updated;
+    }
+
+    // Preserve `subProvider` across `AcpRegistryProbeResult.make(...)` during Refresh provider
+    // status (`AcpRegistryProbeModel` schema strips unknown keys like `subProvider`).
+    if let Some(updated) = patch_probe_result_subprovider(&out) {
+        out = updated;
+    }
+
+    Ok(out)
+}
+
+const SUBPROVIDER_HELPER_JS: &str = "const __t3jcodeSubProviders=(__m)=>{const __s=[],__seen=new Set();for(const __x of __m||[]){const __sp=typeof __x?.subProvider===\"string\"?__x.subProvider.trim():\"\";if(__sp&&!__seen.has(__sp)){__seen.add(__sp);__s.push({name:__sp});}}return __s.length>0?{subProviders:__s}:{};};\
+const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(__m)});";
+
+/// Patches one unpatched monolithic `runtimeLayer-*.mjs` JS source string with explicit `quota` and
 /// `providerUpdates` contexts.
 pub fn patch_runtime_layer_js_with_updates(
     source: &str,
@@ -789,195 +1035,29 @@ pub fn patch_runtime_layer_js_with_updates(
     };
     out = out_after_pd;
 
-    // 1. Always inject `T3CODE_JCODE_PATCHED_CAPS` into spawned `t3code-jcode-acp` processes
-    //    so the proxy knows with certainty whether the live T3 server loaded this patch.
-    let spawn_re = Regex::new(
-        r"command:([A-Za-z0-9_$]+)\.isAbsolute\(([A-Za-z0-9_$]+)\)\?[A-Za-z0-9_$]+:`[^`]+`,args:([A-Za-z0-9_$]+)\.commandArgs,cwd:([A-Za-z0-9_$]+),env:([A-Za-z0-9_$]+),shell:!1",
-    )
-    .map_err(|e| e.to_string())?;
-    out = replace_unique(&out, "spawn_env", &spawn_re, |caps| {
-        let full = &caps[0];
-        let cmd_var = &caps[2];
-        let env_var = &caps[5];
-        let needle = format!(",env:{env_var},shell:!1");
-        let replacement = format!(
-            ",env:/(?:^|[\\\\/])(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({cmd_var})?{{...{env_var},T3CODE_JCODE_PATCHED_CAPS:\"{live_caps_csv}\"}}:{env_var},shell:!1"
-        );
-        full.replacen(&needle, &replacement, 1)
-    })?;
+    // 1. Always inject `T3CODE_JCODE_PATCHED_CAPS` into spawned `t3code-jcode-acp` processes.
+    out = patch_spawn_env_js(&out, &live_caps_csv)?;
+    let exp_gate_helper = exp_gate_helper_js(quota);
 
-    // Always emit `__t3jcodeHasExp(commandArgs)` so server-side hooks only affect experiment instances.
-    let global_default = if quota.is_some_and(|q| q.global_enabled) {
-        "!0"
-    } else {
-        "!1"
-    };
-    let exp_gate_helper = format!(
-        "const __t3jcodeHasExp=(__a)=>{{const __l=Array.isArray(__a)?__a:[];if(__l.some(__x=>typeof __x===`string`&&__x.trim()===`--no-experiment`))return !1;if(__l.some(__x=>typeof __x===`string`&&(__x.trim()===`--experiment`||__x.trim().startsWith(`--experiment=`))))return !0;return {global_default};}};"
-    );
-
-    // 2. Patch `makeAcpRegistryAdapterV2` flavor for `t3code-jcode-acp` (`subagents` + `mcpExposure`).
-    //    Gated by `__t3jcodeHasExp(commandArgs)` so non-experiment instances remain untouched.
+    // 2. Patch `makeAcpRegistryAdapter[V2]` flavor for `t3code-jcode-acp` (`subagents` + `mcpExposure`).
     if desired.subagents || desired.mcp_exposure {
-        let adapter_re = Regex::new(
-            r"return yield\*([A-Za-z0-9_$]+)\(\{instanceId:([A-Za-z0-9_$]+)\.instanceId,flavor:([A-Za-z0-9_$]+),selfInvocation:([A-Za-z0-9_$]+)\.selfInvocation",
-        )
-        .map_err(|e| e.to_string())?;
-        let mut snippet_parts = vec![format!(
-            "{flavor}.reportsPerTurnPromptUsage=!0",
-            flavor = "$3"
-        )];
-        if desired.subagents {
-            snippet_parts.push(format!(
-                "{flavor}.capabilities={{...{flavor}.capabilities,subagents:{{...{flavor}.capabilities.subagents,supportsSubagents:!0,emitsSubagentLifecycle:!0}}}};\
-{flavor}.extractSubagentUpdate=(__t)=>{{const __m=__t?.data?.meta?.[\"t3code.jcode/subagent\"];return __m&&typeof __m===\"object\"&&typeof __m.nativeTaskId===\"string\"?__m:void 0}};\
-{flavor}.wakeOnDetachedRequest=!0;{flavor}.enablePostSettleContinuation=!0;{flavor}.deferFinalizeForBackgroundWork=!0",
-                flavor = "$3"
-            ));
-        }
-        if desired.mcp_exposure {
-            snippet_parts.push(format!("delete {flavor}.deferMcpTools", flavor = "$3"));
-        }
-        let body_template = snippet_parts.join(";");
-        out = replace_unique(&out, "adapter_return", &adapter_re, |caps| {
-            let opt_var = &caps[2];
-            let flavor_var = &caps[3];
-            let body = body_template.replace("$3", flavor_var);
-            format!(
-                "if({opt_var}.settings.source===\"local\"&&/^(?:t3code-jcode-acp|jcode-t3-acp)(?:\\.exe)?$/i.test({opt_var}.settings.commandPath.split(/[\\\\/]/).pop()??\"\")&&__t3jcodeHasExp({opt_var}.settings.commandArgs)){{{body}}}{}",
-                &caps[0]
-            )
-        })?;
+        out = patch_adapter_flavor_js(&out, desired)?;
     }
 
     // 3. Patch `subProviders` passthrough from ACP `_meta.subProvider`.
     let mut subprovider_helper: Option<&'static str> = None;
     if desired.sub_providers {
-        subprovider_helper = Some(
-            "const __t3jcodeSubProviders=(__m)=>{const __s=[],__seen=new Set();for(const __x of __m||[]){const __sp=typeof __x?.subProvider===\"string\"?__x.subProvider.trim():\"\";if(__sp&&!__seen.has(__sp)){__seen.add(__sp);__s.push({name:__sp});}}return __s.length>0?{subProviders:__s}:{};};\
-const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(__m)});",
-        );
-
-        let norm_live_re = Regex::new(
-            r"\?\(([A-Za-z0-9_$]+)\?\.availableModels\?\?\[\]\)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.modelId,name:[A-Za-z0-9_$]+\.name,description:[A-Za-z0-9_$]+\.description\?\?null\}\)\):flattenSelectChoices\(([A-Za-z0-9_$]+)\.options\)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.value,name:[A-Za-z0-9_$]+\.name,description:[A-Za-z0-9_$]+\.description\?\?null\}\)\)",
-        )
-        .map_err(|e| e.to_string())?;
-        out = replace_unique(&out, "norm_live_models", &norm_live_re, |caps| {
-            let avail_var = &caps[1];
-            let m1 = &caps[2];
-            let opt_var = &caps[3];
-            let m2 = &caps[4];
-            format!(
-                "?({avail_var}?.availableModels??[]).map({m1}=>({{id:{m1}.modelId,name:{m1}.name,description:{m1}.description??null,...typeof {m1}._meta?.subProvider===\"string\"&&{m1}._meta.subProvider.trim()?{{subProvider:{m1}._meta.subProvider.trim()}}:{{}}}})):flattenSelectChoices({opt_var}.options).map({m2}=>({{id:{m2}.value,name:{m2}.name,description:{m2}.description??null,...typeof {m2}._meta?.subProvider===\"string\"&&{m2}._meta.subProvider.trim()?{{subProvider:{m2}._meta.subProvider.trim()}}:{{}}}}))"
-            )
-        })?;
-
-        let norm_model_re = Regex::new(
-            r"function normalizedModel\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{return\{id:[A-Za-z0-9_$]+,name:boundedText\([A-Za-z0-9_$]+\.name,160\)\|\|[A-Za-z0-9_$]+,description:[A-Za-z0-9_$]+\.description===null\?null:boundedText\([A-Za-z0-9_$]+\.description,([A-Za-z0-9_$]+)\)\|\|null\}\}",
-        )
-        .map_err(|e| e.to_string())?;
-        out = replace_unique(&out, "normalized_model", &norm_model_re, |caps| {
-            let id_var = &caps[1];
-            let obj_var = &caps[2];
-            let max_desc = &caps[3];
-            format!(
-                "function normalizedModel({id_var},{obj_var}){{return{{id:{id_var},name:boundedText({obj_var}.name,160)||{id_var},description:{obj_var}.description===null?null:boundedText({obj_var}.description,{max_desc})||null,...typeof {obj_var}.subProvider===\"string\"&&{obj_var}.subProvider.trim()?{{subProvider:{obj_var}.subProvider.trim()}}:{{}}}}}}"
-            )
-        })?;
-
-        let disc_re = Regex::new(
-            r"([A-Za-z0-9_$]+)\.map\(([A-Za-z0-9_$]+)=>\(\{slug:[A-Za-z0-9_$]+\.id,name:[A-Za-z0-9_$]+\.name,isCustom:!1,\.\.\.[A-Za-z0-9_$]+\.id===([A-Za-z0-9_$]+)\?\.currentModelId\?\{isDefault:!0\}:\{\},capabilities:capabilitiesFor\([A-Za-z0-9_$]+\)\}\)\)",
-        )
-        .map_err(|e| e.to_string())?;
-        out = replace_unique(&out, "models_from_discovery", &disc_re, |caps| {
-            let arr_var = &caps[1];
-            let item_var = &caps[2];
-            let disc_var = &caps[3];
-            format!(
-                "{arr_var}.map({item_var}=>({{slug:{item_var}.id,name:{item_var}.name,isCustom:!1,...{item_var}.subProvider?{{subProvider:{item_var}.subProvider}}:{{}},...{item_var}.id==={disc_var}?.currentModelId?{{isDefault:!0}}:{{}},capabilities:capabilitiesFor({item_var})}}))"
-            )
-        })?;
-
-        let base_snap_re = Regex::new(
-            r"models:modelsFromDiscovery\(([A-Za-z0-9_$]+)\.probe\?\.probe,([A-Za-z0-9_$]+)\.settings\.customModels\)",
-        )
-        .map_err(|e| e.to_string())?;
-        out = replace_unique(&out, "base_snapshot", &base_snap_re, |caps| {
-            format!(
-                "...__t3jcodeAttachSubProviders(modelsFromDiscovery({}.probe?.probe,{}.settings.customModels))",
-                &caps[1], &caps[2]
-            )
-        })?;
-
-        let apply_live_re = Regex::new(
-            r"models:!([A-Za-z0-9_$]+)&&([A-Za-z0-9_$]+)\.configOptions\.length===0\?withAcpRegistryDefaultModel\(([A-Za-z0-9_$]+)\.models,([A-Za-z0-9_$]+)\):modelsFromDiscovery\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\.filter\(([A-Za-z0-9_$]+)=>![A-Za-z0-9_$]+\.isCustom\)\)",
-        )
-        .map_err(|e| e.to_string())?;
-        out = replace_unique(&out, "apply_live_cfg", &apply_live_re, |caps| {
-            let inner = &caps[0]["models:".len()..];
-            format!("...__t3jcodeAttachSubProviders({inner})")
-        })?;
-
-        // Preserve `subProvider` when `applyAcpRegistryLiveConfiguration` rebuilds `discovery.models`
-        // from `probedModels` during options-only updates (prevents empty `0 models` subProvider groups).
-        let probed_sp_re = Regex::new(
-            r"models:([A-Za-z0-9_$]+)\.map\(([A-Za-z0-9_$]+)=>\(\{id:[A-Za-z0-9_$]+\.slug,name:[A-Za-z0-9_$]+\.name,description:null\}\)\)",
-        )
-        .map_err(|e| e.to_string())?;
-        if let Ok(updated) = replace_unique(
-            &out,
-            "probed_models_subprovider",
-            &probed_sp_re,
-            |caps| {
-                let arr = &caps[1];
-                let m = &caps[2];
-                format!(
-                    "models:{arr}.map({m}=>({{id:{m}.slug,name:{m}.name,description:null,...{m}.subProvider?{{subProvider:{m}.subProvider}}:{{}}}}))"
-                )
-            },
-        ) {
-            out = updated;
-        }
-
-        // Preserve `subProviders` when `withAcceptedFallback` restores `lastAcceptedCatalog`
-        // during provider refresh ("Checked just now") before a live session publishes.
-        let accepted_fb_re = Regex::new(
-            r"withAcpRegistryLearnedModelOptions\(\{\.\.\.([A-Za-z0-9_$]+),models:\[\.\.\.([A-Za-z0-9_$]+),\.\.\.([A-Za-z0-9_$]+)\]\},([A-Za-z0-9_$]+)\)",
-        )
-        .map_err(|e| e.to_string())?;
-        if let Ok(updated) = replace_unique(
-            &out,
-            "accepted_fallback_subproviders",
-            &accepted_fb_re,
-            |caps| {
-                let cand = &caps[1];
-                let accepted = &caps[2];
-                let custom = &caps[3];
-                let learned = &caps[4];
-                format!(
-                    "withAcpRegistryLearnedModelOptions({{...{cand},...__t3jcodeAttachSubProviders([...{accepted},...{custom}])}},{learned})"
-                )
-            },
-        ) {
-            out = updated;
-        }
-
-        // Preserve `subProvider` across `AcpRegistryProbeResult.make(...)` during Refresh provider
-        // status (`AcpRegistryProbeModel` schema strips unknown keys like `subProvider`).
-        if let Some(updated) = patch_probe_result_subprovider(&out) {
-            out = updated;
-        }
+        subprovider_helper = Some(SUBPROVIDER_HELPER_JS);
+        out = patch_probe_subproviders_js(&out)?;
+        out = patch_server_subproviders_js(&out)?;
     }
 
-    // 4. Patch `acpLimits` (MAX_MODELS 256 -> 1024, MAX_OPTION_CHOICES 64 -> 256, MAX_OPTION_DESCRIPTORS 16 -> 32).
+    // 4. Patch `acpLimits` (MAX_MODELS 256 -> 1024 when capped, MAX_OPTION_CHOICES 64 -> 256, MAX_OPTION_DESCRIPTORS 16 -> 32).
     if desired.acp_limits {
         out = patch_scoped_limits(&out)?;
     }
 
     // 5. Patch `quota` and/or `providerUpdates` at T3's snapshot & maintenance entry points:
-    //    - `quota`: attach `ServerProvider.usageLimits` from `<jcode_dir>/t3-quota.json`.
-    //    - `providerUpdates`: attach `ServerProvider.versionAdvisory` from `<jcode_dir>/t3-update.json`
-    //      (honoring T3's `enableProviderUpdateChecks`) and wire `resolveMaintenance` for Update now.
     let updates_helper = if desired.provider_updates {
         let ctx = updates.ok_or_else(|| {
             "Provider updates experiment needs a ProviderUpdatesPatchContext".to_string()
@@ -1000,8 +1080,7 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         None
     };
 
-    // 6. Patch `AcpRegistryDriver` with `snapshotForCwd` (best-effort) so experiment instances
-    //    scope project skills to each workspace `cwd` without leaking across projects or needing `/reload`.
+    // 6. Patch `AcpRegistryDriver` with `snapshotForCwd` (best-effort).
     let workspace_skills_helper = match patch_workspace_skills_snapshot(&out) {
         Some(updated) => {
             out = updated;
@@ -1010,7 +1089,6 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         None => None,
     };
 
-    // Preserve any leading `#!` shebang on line 1 so ESM/Node parsers never choke on a shifted shebang.
     let mut preamble = format!("{PATCH_MARKER_PREFIX}{caps_csv}{PATCH_MARKER_SUFFIX}\n");
     preamble.push_str(&exp_gate_helper);
     preamble.push('\n');
@@ -1030,14 +1108,7 @@ const __t3jcodeAttachSubProviders=(__m)=>({models:__m,...__t3jcodeSubProviders(_
         preamble.push_str(&helper);
         preamble.push('\n');
     }
-    if out.starts_with("#!")
-        && let Some(nl) = out.find('\n')
-    {
-        let (shebang, rest) = out.split_at(nl + 1);
-        Ok(format!("{shebang}{preamble}{rest}"))
-    } else {
-        Ok(format!("{preamble}{out}"))
-    }
+    Ok(prepend_js_preamble(&out, &preamble))
 }
 
 /// Builds the JS preamble helper that reads the quota cache and matches provider snapshots.
@@ -1178,35 +1249,49 @@ fn patch_snapshot_and_maintenance_hooks(
     }
 }
 
-/// Applies expanded ACP bounds (`1024` models, `256` choices, `32` descriptors) within the exact
-/// helper function slices inside `runtimeLayer-*.mjs`.
-fn patch_scoped_limits(source: &str) -> Result<String, String> {
+/// Patches `normalizeModels` (`256 -> 1024`) when a 256 cap is present (T3 `<= 0.1.17`;
+/// T3 `>= 0.1.18` removed `MAX_MODELS = 256` and the second `currentModelId` parameter natively).
+fn patch_normalize_models_limit(source: &str) -> Result<String, String> {
     let mut out = source.to_string();
-
-    // `normalizeModels`: 256 -> 1024 and 255 -> 1023
-    let norm_start = out
-        .find("function normalizeModels(")
-        .ok_or_else(|| "Could not find normalizeModels in server.asar".to_string())?;
+    let Some(norm_start) = out.find("function normalizeModels(") else {
+        return Err("Could not find normalizeModels in server.asar".to_string());
+    };
     let norm_end = (norm_start + 500).min(out.len());
     let norm_slice = &out[norm_start..norm_end];
-    if !norm_slice.contains("===256") || !norm_slice.contains("[255]=") {
-        return Err("Unexpected normalizeModels bounds in server.asar".to_string());
+    if norm_slice.contains("===256") && norm_slice.contains("[255]=") {
+        let norm_patched = norm_slice
+            .replace("===256", "===1024")
+            .replace("[255]=", "[1023]=");
+        out.replace_range(norm_start..norm_end, &norm_patched);
+        return Ok(out);
     }
-    let norm_patched = norm_slice
-        .replace("===256", "===1024")
-        .replace("[255]=", "[1023]=");
-    out.replace_range(norm_start..norm_end, &norm_patched);
+    // T3 >= 0.1.18 (#60243) removed MAX_MODELS and dropped the 2nd parameter (`currentModelId`).
+    let single_param = norm_slice
+        .find(')')
+        .is_some_and(|rp| !norm_slice[..rp].contains(','));
+    if single_param && !norm_slice.contains("[255]=") {
+        return Ok(out);
+    }
+    Err("Unexpected normalizeModels bounds in server.asar".to_string())
+}
 
-    // `selectChoices`: 64 -> 256
+/// Patches `selectChoices` (`64 -> 256`) and `acpProviderOptionDescriptors` (`16 -> 32`).
+fn patch_session_config_limits(source: &str) -> Result<String, String> {
+    let mut out = source.to_string();
+
+    // `selectChoices`: 64 -> 256 (T3 `0.1.14`–`0.1.16` uses `===64)`, T3 `>= 0.1.17` uses `>=64&&`)
     let sel_start = out
         .find("function selectChoices(")
         .ok_or_else(|| "Could not find selectChoices in server.asar".to_string())?;
     let sel_end = (sel_start + 500).min(out.len());
     let sel_slice = &out[sel_start..sel_end];
-    if !sel_slice.contains("===64)") {
+    let sel_patched = if sel_slice.contains("===64)") {
+        sel_slice.replacen("===64)", "===256)", 1)
+    } else if sel_slice.contains(">=64&&") {
+        sel_slice.replacen(">=64&&", ">=256&&", 1)
+    } else {
         return Err("Unexpected selectChoices bounds in server.asar".to_string());
-    }
-    let sel_patched = sel_slice.replacen("===64)", "===256)", 1);
+    };
     out.replace_range(sel_start..sel_end, &sel_patched);
 
     // `acpProviderOptionDescriptors`: 16 -> 32
@@ -1229,6 +1314,165 @@ fn patch_scoped_limits(source: &str) -> Result<String, String> {
     out.replace_range(desc_start..desc_end, &desc_patched);
 
     Ok(out)
+}
+
+/// Applies expanded ACP bounds (`1024` models when capped, `256` choices, `32` descriptors)
+/// within the exact helper function slices inside monolithic `runtimeLayer-*.mjs`.
+fn patch_scoped_limits(source: &str) -> Result<String, String> {
+    let out = patch_normalize_models_limit(source)?;
+    patch_session_config_limits(&out)
+}
+
+/// Patches split-chunk T3 `>= 0.1.17` `server.asar` (`server-*.mjs`, `PtyAdapter-*.mjs`,
+/// `adapter-*.mjs`, `probe-*.mjs`, `sessionConfig-*.mjs`, `PortScanner-*.mjs`, `runtimeLayer-*.mjs`).
+fn patch_split_asar_chunks(
+    archive: &AsarArchive,
+    primary_path: &str,
+    primary_source: &str,
+    desired: &EffectiveExperiments,
+    quota: &QuotaPatchContext,
+    updates: &ProviderUpdatesPatchContext,
+) -> Result<Vec<(String, String)>, String> {
+    if parse_patch_marker(primary_source).is_some() {
+        return Err("Source already contains a t3jcode patch marker".to_string());
+    }
+    let tags = desired.active_feature_tags();
+    if tags.is_empty() {
+        return Err("No T3 server.asar experiment flags are enabled".to_string());
+    }
+    let caps_csv = tags.join(",");
+    let exp_gate_helper = exp_gate_helper_js(Some(quota));
+    let mut chunks: Vec<(String, String)> = Vec::new();
+
+    // Best-effort `PortDiscovery` chunk (`PortScanner-*.mjs`).
+    let live_caps_csv = if let Some((pd_path, pd_src)) =
+        find_dist_chunk(archive, "PortScanner-", |t| {
+            t.contains(PORT_DISCOVERY_EXCLUDE_NEEDLE)
+        }) {
+        if let Some(patched) = patch_port_discovery_agy_acp(&pd_src) {
+            verify_js_syntax(&patched, &pd_path)?;
+            chunks.push((pd_path, patched));
+            format!("{caps_csv},portdiscovery")
+        } else {
+            caps_csv.clone()
+        }
+    } else {
+        caps_csv.clone()
+    };
+
+    // 1. Spawn chunk (`PtyAdapter-*.mjs`) for `T3CODE_JCODE_PATCHED_CAPS`.
+    let (spawn_path, spawn_src) = find_dist_chunk(archive, "PtyAdapter-", |t| {
+        t.contains("commandArgs") && t.contains("shell:!1") && t.contains(".isAbsolute(")
+    })
+    .ok_or_else(|| "Could not locate spawn_env chunk in split T3 server.asar".to_string())?;
+    let spawn_patched = patch_spawn_env_js(&spawn_src, &live_caps_csv)?;
+    verify_js_syntax(&spawn_patched, &spawn_path)?;
+    chunks.push((spawn_path, spawn_patched));
+
+    // 2. Adapter chunk (`adapter-*.mjs`) for `subagents` + `mcpExposure`.
+    if desired.subagents || desired.mcp_exposure {
+        let (adapter_path, adapter_src) = find_dist_chunk(archive, "adapter-", |t| {
+            (t.contains("makeAcpRegistryAdapter") || t.contains("makeAcpRegistryAdapterV2"))
+                && t.contains("selfInvocation")
+        })
+        .ok_or_else(|| {
+            "Could not locate makeAcpRegistryAdapter chunk in split T3 server.asar".to_string()
+        })?;
+        let adapter_patched = patch_adapter_flavor_js(&adapter_src, desired)?;
+        let adapter_out = prepend_js_preamble(&adapter_patched, &format!("{exp_gate_helper}\n"));
+        verify_js_syntax(&adapter_out, &adapter_path)?;
+        chunks.push((adapter_path, adapter_out));
+    }
+
+    // 3. Probe chunk (`probe-*.mjs`) for `subProviders` and optional `normalizeModels` limit.
+    if desired.sub_providers || desired.acp_limits {
+        let (probe_path, probe_src) = find_dist_chunk(archive, "probe-", |t| {
+            t.contains("normalizeAcpRegistryLiveConfiguration")
+                && t.contains("function normalizedModel(")
+        })
+        .ok_or_else(|| "Could not locate probe chunk in split T3 server.asar".to_string())?;
+        let mut probe_patched = probe_src;
+        if desired.sub_providers {
+            probe_patched = patch_probe_subproviders_js(&probe_patched)?;
+        }
+        if desired.acp_limits {
+            probe_patched = patch_normalize_models_limit(&probe_patched)?;
+        }
+        verify_js_syntax(&probe_patched, &probe_path)?;
+        chunks.push((probe_path, probe_patched));
+    }
+
+    // 4. SessionConfig chunk (`sessionConfig-*.mjs`) for `selectChoices` & `acpProviderOptionDescriptors`.
+    if desired.acp_limits {
+        let (sc_path, sc_src) = find_dist_chunk(archive, "sessionConfig-", |t| {
+            t.contains("function selectChoices(")
+        })
+        .ok_or_else(|| {
+            "Could not locate sessionConfig chunk in split T3 server.asar".to_string()
+        })?;
+        let sc_patched = patch_session_config_limits(&sc_src)?;
+        verify_js_syntax(&sc_patched, &sc_path)?;
+        chunks.push((sc_path, sc_patched));
+    }
+
+    // 5. Primary server chunk (`server-*.mjs`): `subProviders`, `quota`/`providerUpdates`, `workspace_skills`, marker.
+    let mut primary_out = primary_source.to_string();
+    let subprovider_helper = if desired.sub_providers {
+        primary_out = patch_server_subproviders_js(&primary_out)?;
+        Some(SUBPROVIDER_HELPER_JS)
+    } else {
+        None
+    };
+    let updates_helper = if desired.provider_updates {
+        Some(provider_updates_helper_js(updates))
+    } else {
+        None
+    };
+    if desired.quota || desired.provider_updates {
+        primary_out = patch_snapshot_and_maintenance_hooks(
+            &primary_out,
+            desired.quota,
+            desired.provider_updates,
+        )?;
+    }
+    let quota_helper = if desired.quota {
+        let include_usage_sources = primary_out.contains("__t3jcodeAttachUsageSources(");
+        Some(quota_helper_js(quota, include_usage_sources))
+    } else {
+        None
+    };
+    let workspace_skills_helper = match patch_workspace_skills_snapshot(&primary_out) {
+        Some(updated) => {
+            primary_out = updated;
+            Some(WORKSPACE_SKILLS_HELPER_JS)
+        }
+        None => None,
+    };
+
+    let mut preamble = format!("{PATCH_MARKER_PREFIX}{caps_csv}{PATCH_MARKER_SUFFIX}\n");
+    preamble.push_str(&exp_gate_helper);
+    preamble.push('\n');
+    if let Some(helper) = workspace_skills_helper {
+        preamble.push_str(helper);
+        preamble.push('\n');
+    }
+    if let Some(helper) = subprovider_helper {
+        preamble.push_str(helper);
+        preamble.push('\n');
+    }
+    if let Some(helper) = quota_helper {
+        preamble.push_str(&helper);
+        preamble.push('\n');
+    }
+    if let Some(helper) = updates_helper {
+        preamble.push_str(&helper);
+        preamble.push('\n');
+    }
+    let final_primary = prepend_js_preamble(&primary_out, &preamble);
+    verify_js_syntax(&final_primary, primary_path)?;
+    chunks.push((primary_path.to_string(), final_primary));
+
+    Ok(chunks)
 }
 
 /// Locates the web-client `ProviderModelPicker-*.js` chunk inside `server.asar` by content.
@@ -1395,17 +1639,18 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
         return Err("Could not locate activeUsageModel block in ChatView chunk".to_string());
     };
 
-    let usage_prop_pattern = format!(
-        r"usage:\{{providerInstanceId:{},model:{},providers:([A-Za-z0-9_$]+),sources:",
+    // 2a. Locate `providers` var from `useUsageLimitsPanel` (`providerInstanceId:ac,model:lc,providerDriver:...,providers:Ds,sources:`).
+    let panel_capture_pattern = format!(
+        r"(providerInstanceId:{},model:{},providerDriver:[^,]+,providers:)([A-Za-z0-9_$]+)(,sources:)",
         regex::escape(&ac_var),
         regex::escape(&lc_var),
     );
-    let usage_prop_re = Regex::new(&usage_prop_pattern).map_err(|e| e.to_string())?;
-    let providers_var = usage_prop_re
+    let panel_capture_re = Regex::new(&panel_capture_pattern).map_err(|e| e.to_string())?;
+    let providers_var = panel_capture_re
         .captures(&out)
-        .map(|c| c[1].to_string())
+        .map(|c| c[2].to_string())
         .ok_or_else(|| {
-            "Could not locate ThreadDetailsPanel usage prop in ChatView chunk".to_string()
+            "Could not locate useUsageLimitsPanel providers prop in ChatView chunk".to_string()
         })?;
 
     let scope_decl = format!(
@@ -1413,63 +1658,66 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
     );
     out.insert_str(sel_end, &scope_decl);
 
-    // 2a. Route `useUsageLimitsPanel` (`panelKey:...,providerInstanceId:ac,model:lc,...,providers:Ds`) to `__t3jcodeUp`.
-    let panel_pattern = format!(
-        r"(providerInstanceId:{},model:{},providerDriver:[^,]+,providers:){}(,sources:)",
+    // Route `useUsageLimitsPanel` (`panelKey:...,providerInstanceId:ac,model:lc,...,providers:Ds`) to `__t3jcodeUp`.
+    out = replace_unique(
+        &out,
+        "chat_view_usage_limits_panel",
+        &panel_capture_re,
+        |caps| format!("{}__t3jcodeUp{}", &caps[1], &caps[3]),
+    )?;
+
+    // 2b. Route `ThreadDetailsPanel` `usage:{...,providers:Ds}` and its React Compiler memo slot
+    // when present (T3 `0.1.14`–`0.1.17`; T3 `>= 0.1.18` removed `providers` from `usage` prop).
+    let usage_prop_pattern = format!(
+        r"usage:\{{providerInstanceId:{},model:{},providers:{},sources:",
         regex::escape(&ac_var),
         regex::escape(&lc_var),
         regex::escape(&providers_var),
     );
-    let panel_re = Regex::new(&panel_pattern).map_err(|e| e.to_string())?;
-    out = replace_unique(&out, "chat_view_usage_limits_panel", &panel_re, |caps| {
-        format!("{}__t3jcodeUp{}", &caps[1], &caps[2])
-    })?;
-
-    // 2b. Route `ThreadDetailsPanel` `usage:{...,providers:Ds}` and its React Compiler memo slot to `__t3jcodeUp`.
-    let usage_match = usage_prop_re
-        .find(&out)
-        .ok_or_else(|| "Could not re-locate ThreadDetailsPanel usage prop".to_string())?;
-    let usage_start = usage_match.start();
-    let usage_end = usage_match.end();
-    let before_win_start = usage_start.saturating_sub(3500);
-    let check_re = Regex::new(&format!(
-        r"([A-Za-z0-9_$]+\[\d+\])!=={}",
-        regex::escape(&providers_var)
-    ))
-    .map_err(|e| e.to_string())?;
-    let memo_slot = check_re
-        .captures_iter(&out[before_win_start..usage_start])
-        .last()
-        .map(|c| {
-            let m = c.get(0).unwrap();
-            (
-                before_win_start + m.start(),
-                before_win_start + m.end(),
-                c[1].to_string(),
-            )
+    let usage_prop_re = Regex::new(&usage_prop_pattern).map_err(|e| e.to_string())?;
+    if let Some(usage_match) = usage_prop_re.find(&out) {
+        let usage_start = usage_match.start();
+        let usage_end = usage_match.end();
+        let before_win_start = usage_start.saturating_sub(3500);
+        let check_re = Regex::new(&format!(
+            r"([A-Za-z0-9_$]+\[\d+\])!=={}",
+            regex::escape(&providers_var)
+        ))
+        .map_err(|e| e.to_string())?;
+        let memo_slot = check_re
+            .captures_iter(&out[before_win_start..usage_start])
+            .last()
+            .map(|c| {
+                let m = c.get(0).unwrap();
+                (
+                    before_win_start + m.start(),
+                    before_win_start + m.end(),
+                    c[1].to_string(),
+                )
+            });
+        let after_win_end = (usage_end + 2500).min(out.len());
+        let store_span = memo_slot.as_ref().and_then(|(_, _, slot)| {
+            let needle = format!("{slot}={providers_var}");
+            out[usage_end..after_win_end].find(&needle).map(|rel| {
+                (
+                    usage_end + rel,
+                    usage_end + rel + needle.len(),
+                    slot.clone(),
+                )
+            })
         });
-    let after_win_end = (usage_end + 2500).min(out.len());
-    let store_span = memo_slot.as_ref().and_then(|(_, _, slot)| {
-        let needle = format!("{slot}={providers_var}");
-        out[usage_end..after_win_end].find(&needle).map(|rel| {
-            (
-                usage_end + rel,
-                usage_end + rel + needle.len(),
-                slot.clone(),
-            )
-        })
-    });
 
-    // Apply edits from highest offset to lowest so earlier offsets stay valid.
-    if let Some((s_start, s_end, slot)) = store_span {
-        out.replace_range(s_start..s_end, &format!("{slot}=__t3jcodeUp"));
-    }
-    let usage_repl = format!(
-        "usage:{{providerInstanceId:{ac_var},model:{lc_var},providers:__t3jcodeUp,sources:"
-    );
-    out.replace_range(usage_start..usage_end, &usage_repl);
-    if let Some((c_start, c_end, slot)) = memo_slot {
-        out.replace_range(c_start..c_end, &format!("{slot}!==__t3jcodeUp"));
+        // Apply edits from highest offset to lowest so earlier offsets stay valid.
+        if let Some((s_start, s_end, slot)) = store_span {
+            out.replace_range(s_start..s_end, &format!("{slot}=__t3jcodeUp"));
+        }
+        let usage_repl = format!(
+            "usage:{{providerInstanceId:{ac_var},model:{lc_var},providers:__t3jcodeUp,sources:"
+        );
+        out.replace_range(usage_start..usage_end, &usage_repl);
+        if let Some((c_start, c_end, slot)) = memo_slot {
+            out.replace_range(c_start..c_end, &format!("{slot}!==__t3jcodeUp"));
+        }
     }
 
     Ok(format!("{CHAT_VIEW_ACCOUNT_SCOPE_HELPER_JS}{out}"))
@@ -1935,13 +2183,26 @@ pub fn apply_t3_patch(
     let app_paths = AppPaths::from_env();
     let quota_ctx = QuotaPatchContext::from_paths(&app_paths);
     let updates_ctx = ProviderUpdatesPatchContext::from_paths(&app_paths);
-    let patched_text = patch_runtime_layer_js_with_updates(
-        &source_text,
-        desired,
-        Some(&quota_ctx),
-        Some(&updates_ctx),
-    )?;
-    verify_js_syntax(&patched_text, &chunk_path)?;
+    let patched_server_chunks: Vec<(String, String)> = if is_monolithic_runtime_chunk(&source_text)
+    {
+        let patched_text = patch_runtime_layer_js_with_updates(
+            &source_text,
+            desired,
+            Some(&quota_ctx),
+            Some(&updates_ctx),
+        )?;
+        verify_js_syntax(&patched_text, &chunk_path)?;
+        vec![(chunk_path.clone(), patched_text)]
+    } else {
+        patch_split_asar_chunks(
+            &source_archive,
+            &chunk_path,
+            &source_text,
+            desired,
+            &quota_ctx,
+            &updates_ctx,
+        )?
+    };
     let desired_caps: Vec<String> = desired
         .active_feature_tags()
         .into_iter()
@@ -2020,7 +2281,9 @@ pub fn apply_t3_patch(
     }
 
     let mut replacements = HashMap::new();
-    replacements.insert(chunk_path.clone(), patched_text.into_bytes());
+    for (rel_path, text) in patched_server_chunks {
+        replacements.insert(rel_path, text.into_bytes());
+    }
     if let Some((client_path, client_text)) = client_icon_patch {
         replacements.insert(client_path, client_text.into_bytes());
     }
