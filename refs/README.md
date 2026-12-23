@@ -5,10 +5,14 @@ Optional read-only upstream checkouts organized by release tag and default branc
 | Submodule | Upstream | Pin / Track | Role | `update` |
 | --- | --- | --- | --- | --- |
 | `refs/t3code/v0.1.14` | <https://github.com/pingdotgg/t3code.git> | tag `v0.1.14` | Min supported | `none` |
-| `refs/t3code/v0.1.15` | <https://github.com/pingdotgg/t3code.git> | tag `v0.1.15` | Latest stable | `none` |
+| `refs/t3code/v0.1.15` | <https://github.com/pingdotgg/t3code.git> | tag `v0.1.15` | Stable milestone | `none` |
+| `refs/t3code/v0.1.16` | <https://github.com/pingdotgg/t3code.git> | tag `v0.1.16` | Stable milestone | `none` |
+| `refs/t3code/v0.1.17` | <https://github.com/pingdotgg/t3code.git> | tag `v0.1.17` | Latest stable | `none` |
 | `refs/t3code/main` | <https://github.com/pingdotgg/t3code.git> | branch `main` | Upstream HEAD | `none` |
 | `refs/jcode/v1.4.0` | <https://github.com/1jehuang/jcode.git> | tag `v1.4.0` | Min supported | `none` |
-| `refs/jcode/v1.5.0` | <https://github.com/1jehuang/jcode.git> | tag `v1.5.0` | Latest stable | `none` |
+| `refs/jcode/v1.5.0` | <https://github.com/1jehuang/jcode.git> | tag `v1.5.0` | Stable milestone | `none` |
+| `refs/jcode/v1.6.1` | <https://github.com/1jehuang/jcode.git> | tag `v1.6.1` | Stable milestone | `none` |
+| `refs/jcode/v1.11.8` | <https://github.com/1jehuang/jcode.git> | tag `v1.11.8` | Latest stable | `none` |
 | `refs/jcode/master` | <https://github.com/1jehuang/jcode.git> | branch `master` | Upstream HEAD | `none` |
 
 All entries in [`.gitmodules`](../.gitmodules) set `update = none`, so fresh clones and CI (`actions/checkout`, including `submodules: recursive`) skip them (0 bytes).
@@ -24,8 +28,8 @@ All entries in [`.gitmodules`](../.gitmodules) set `update = none`, so fresh clo
 git submodule update --init --checkout --depth=1
 
 # Specific ref only
-git submodule update --init --checkout --depth=1 refs/t3code/v0.1.15 refs/t3code/main
-git submodule update --init --checkout --depth=1 refs/jcode/v1.5.0 refs/jcode/master
+git submodule update --init --checkout --depth=1 refs/t3code/v0.1.17 refs/t3code/main
+git submodule update --init --checkout --depth=1 refs/jcode/v1.11.8 refs/jcode/master
 ```
 
 ### Check status
@@ -65,7 +69,7 @@ Without `T3CODE_JCODE_REQUIRE_REFS=1`, `cargo test` runs all behavioral assertio
 ### Deinitialize to reclaim disk space
 
 ```sh
-git submodule deinit -f refs/t3code/v0.1.14 refs/t3code/v0.1.15 refs/t3code/main refs/jcode/v1.4.0 refs/jcode/v1.5.0 refs/jcode/master
+git submodule deinit -f refs/t3code/v0.1.14 refs/t3code/v0.1.15 refs/t3code/v0.1.16 refs/t3code/v0.1.17 refs/t3code/main refs/jcode/v1.4.0 refs/jcode/v1.5.0 refs/jcode/v1.6.1 refs/jcode/v1.11.8 refs/jcode/master
 ```
 
 ## Rules

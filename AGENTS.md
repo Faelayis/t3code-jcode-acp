@@ -36,8 +36,8 @@ Guidance for AI coding agents and contributors working in this Rust repository.
 ## Reference Submodules
 
 - Read-only upstream reference submodules live under versioned paths in `refs/` with `update = none` in `.gitmodules` so CI (`actions/checkout` `submodules: recursive`) and routine clones skip them (0 bytes):
-  - **T3 Code** (`pingdotgg/t3code`): `refs/t3code/v0.1.14` (min), `refs/t3code/v0.1.15` (latest tag), `refs/t3code/main` (head).
-  - **J-Code** (`1jehuang/jcode`): `refs/jcode/v1.4.0` (min), `refs/jcode/v1.5.0` (latest tag), `refs/jcode/master` (head).
+  - **T3 Code** (`pingdotgg/t3code`): `refs/t3code/v0.1.14` (min), `refs/t3code/v0.1.15`, `refs/t3code/v0.1.16`, `refs/t3code/v0.1.17` (latest tag), `refs/t3code/main` (head).
+  - **J-Code** (`1jehuang/jcode`): `refs/jcode/v1.4.0` (min), `refs/jcode/v1.5.0`, `refs/jcode/v1.6.1`, `refs/jcode/v1.11.8` (latest tag), `refs/jcode/master` (head).
 - To populate them locally on a dev machine: `git submodule update --init --checkout --depth=1` (see [refs/README.md](refs/README.md) for selective init, update, and deinit commands).
 - Never edit files inside `refs/` or add compile/CI dependencies on them.
 - Source compatibility contracts carry inline `// Ref: refs/t3code/<ref>/...` or `// Ref: refs/jcode/<ref>/...` comments validated by `tests/refs_compatibility.rs` (unconditional behavioral assertions + `Cargo.toml` compatibility sync on PRs without `refs/`; strict multi-version drift and path verification when `T3CODE_JCODE_REQUIRE_REFS=1`).
