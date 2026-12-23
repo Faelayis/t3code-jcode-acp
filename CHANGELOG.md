@@ -2,6 +2,33 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.6.0] - 2026-12-23
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.17`)
+- **J-Code**: `>= 1.4.0` (tested `v1.11.8`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.6.2`)*
+
+### Features
+
+- [`dea5323`](https://github.com/Faelayis/t3code-jcode-acp/commit/dea53238f5a6cdee170ca40786af4e962c777694) Add MCP 2026-07-28 routing headers and Antigravity eager MCP (@Faelayis)
+- [`02e1834`](https://github.com/Faelayis/t3code-jcode-acp/commit/02e18340d634edc0698010498524933c0bc7ab23) Support T3 0.1.17+ split-chunk server.asar patching (@Faelayis)
+
+### Changed
+
+- [`181ad5c`](https://github.com/Faelayis/t3code-jcode-acp/commit/181ad5c54243aa80df93e33712c59a70e678eebd) Update upstream refs and add milestone release submodules (@Faelayis)
+- [`1ad236b`](https://github.com/Faelayis/t3code-jcode-acp/commit/1ad236bb701301b8841e7c9920df38b196618c59) Update upstream compatibility bounds and uncap models on T3 0.1.18+ (@Faelayis)
+
+### Documentation
+
+- [`5f9dfbb`](https://github.com/Faelayis/t3code-jcode-acp/commit/5f9dfbb567cbf765135805badbea4a478ba8730b) Update README and docs for T3 0.1.17+/0.1.18 and J-Code 1.11.8 (@Faelayis)
+
+### Maintenance
+
+- [`8d67aa3`](https://github.com/Faelayis/t3code-jcode-acp/commit/8d67aa3821ee7a572baca25e7fb028af314659c4) Gate unpatched experiment boot actions on explicit flag or env (@Faelayis)
+
+**Full Changelog**: [`v0.5.1...v0.6.0`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.5.1...v0.6.0)
 ## [v0.5.1] - 2026-12-11
 
 ### Compatibility
