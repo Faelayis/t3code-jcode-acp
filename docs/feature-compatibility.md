@@ -50,7 +50,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 [`src/bridge/mcp_bridge.rs`](../src/bridge/mcp_bridge.rs) and [`src/bridge/mcp_state.rs`](../src/bridge/mcp_state.rs) translate T3 Code's session MCP servers into stdio JSON-RPC for J-Code:
 
-- **Streamable HTTP**: Negotiates `MCP-Protocol-Version: 2025-06-18`, tracks `Mcp-Session-Id`, handles HTTP `202`/`204` responses, and parses incremental SSE frames across `\r\n\r\n`, `\r\n\r`, `\r\r`, and `\n\n`.
+- **Streamable HTTP**: Negotiates `MCP-Protocol-Version: 2025-06-18` plus `2026-07-28` routing headers (`mcp-method`, `mcp-name`, `_meta["io.modelcontextprotocol/protocolVersion"]`), tracks `Mcp-Session-Id` (resetting cached sessions on re-initialize), handles HTTP `202`/`204` responses, and parses incremental SSE frames across `\r\n\r\n`, `\r\n\r`, `\r\r`, and `\n\n`.
 - **T3 MCP Gateway routing**: Detects `/mcp/up/<name>` gateway servers as `ExtraMcpServer::Http` entries without overwriting the primary `t3-code` endpoint (`t3_endpoint`).
 - **Clean session teardown**: Sends HTTP `DELETE` to the upstream MCP session on stdin EOF, `Ctrl+C`, or when the upstream endpoint changes.
 
@@ -65,7 +65,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 [`src/bridge/agy_shim.rs`](../src/bridge/agy_shim.rs) wraps `agy` via `JCODE_ANTIGRAVITY_CLI` (`~/.jcode/bin/agy-shim`):
 
-- Injects `t3-code` and non-duplicate extra MCP servers into `session/new`, `session/load`, `session/resume`, and `session/fork` in **both** T3 profile mode and native `jcode` account mode.
+- Injects `t3-code` and non-duplicate extra MCP servers into `session/new`, `session/load`, `session/resume`, and `session/fork` in **both** T3 profile mode and native `jcode` account mode, plus `_meta.antigravity.eagerMcpServers: ["t3-code"]` on `session/new` for `agy >= 1.5.26`.
 - In T3 profile mode, also isolates `--gemini-dir`, `--app-data-dir antigravity-acp`, `GEMINI_HOME`, and `AGY_ACP_FORCE_FILE_STORAGE=1`, scrubs `REMOVED_ANTIGRAVITY_ENV_KEYS`, and passes `--login` without `--dangerously-skip-permissions`.
 
 ---
@@ -77,7 +77,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 - Registers a dedicated **J-Code** provider tab in T3 Code (`providerInstances.jcode`).
 - Exposes live `configOptions` selectors for **Model**, **Provider**, **Account**, and **Reasoning Effort** (`session/update` `config_option_update`).
 - Enforces T3 Code's ACP protocol limits ([`src/acp/types.rs`](../src/acp/types.rs)) while always retaining the active model:
-  - `T3_ACP_MAX_MODELS = 256` (`1024` with `--experiment` `limits` in patched `server.asar`)
+  - `T3_ACP_MAX_MODELS = 256` on T3 `<= 0.1.17` (`1024` with `--experiment` `limits` in patched `server.asar`; **unlimited natively on T3 `>= 0.1.18`**)
   - `T3_ACP_MAX_OPTION_CHOICES = 64` (`256` with `--experiment` `limits`)
   - `T3_ACP_MAX_OPTION_DESCRIPTORS = 16` (`32` with `--experiment` `limits`)
   - `T3_ACP_MAX_ID_LENGTH = 128`, `T3_ACP_MAX_NAME_LENGTH = 160`, `T3_ACP_MAX_OPTION_ID_LENGTH = 256`, `T3_ACP_MAX_DESCRIPTION_LENGTH = 1024`

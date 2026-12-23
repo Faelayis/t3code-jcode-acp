@@ -31,7 +31,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | **T3 Built-in Drivers** | ✅ | Managed directly by T3 Code's MCP gateway. |
 | **Standalone J-Code** | ⚠️ | Requires manual server entries in `~/.jcode/mcp.json`. |
 | **T3 + `t3code-jcode-acp` (J-Code Providers)** | ✅ | Automatically multiplexes `t3-code`, T3 MCP Gateway `/mcp/up/<name>`, and extra Streamable HTTP/SSE/stdio servers via `mcp-bridge`. With `--experiment` (`mcp`), patched `server.asar` also clears `deferMcpTools` filtering so all tools stay immediately available. |
-| **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | `agy-shim` injects `t3-code` and non-duplicate extra MCP servers into `session/new`, `load`, `resume`, and `fork` in both T3 profile and native `jcode` account modes. |
+| **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | `agy-shim` injects `t3-code` and non-duplicate extra MCP servers into `session/new`, `load`, `resume`, and `fork` in both T3 profile and native `jcode` account modes, and sets `_meta.antigravity.eagerMcpServers: ["t3-code"]` on `session/new` for `agy >= 1.5.26`. |
 
 - See [MCP details](feature-compatibility.md#mcp).
 
@@ -46,7 +46,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 
 | **T3 + `t3code-jcode-acp` (`--experiment`)** | ✅ | Expands `acpRegistry` bounds to `1024` models / `256` choices / `32` descriptors (`limits`), groups models via structured `_meta.subProvider` -> `subProviders` (`subproviders`), and sets `reportsPerTurnPromptUsage` in patched `server.asar`. |
 
-- **ACP protocol bounds**: `256` models, `64` choices per option, `16` descriptors by default (expanded to `1024` / `256` / `32` when `--experiment` `limits` is active in patched `server.asar`; active model always retained). See [UI details](feature-compatibility.md#ui).
+- **ACP protocol bounds**: unlimited models natively on T3 `>= 0.1.18`; `256` models on T3 `<= 0.1.17`, `64` choices per option, `16` descriptors by default (expanded to `1024` / `256` / `32` when `--experiment` `limits` is active in patched `server.asar`; active model always retained). See [UI details](feature-compatibility.md#ui).
 
 ## 5. Providers, Pools, and ToS-Safe Antigravity
 

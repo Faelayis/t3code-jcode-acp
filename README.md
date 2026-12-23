@@ -168,7 +168,7 @@ All experimental flags default to **off**. Adding `--experiment` (or `--experime
 | --- | --- | --- |
 | `subagents` | Native T3 `subagent_update` worker cards, `emitsSubagentLifecycle`, `wakeOnDetachedRequest`, `enablePostSettleContinuation`, and `deferFinalizeForBackgroundWork` | Maps J-Code & Antigravity `/swarm` into isolated `plan_update` Tasks checklists |
 | `subproviders` | Structured `subProvider` / `subProviders` grouping and brand icons (row + trigger) in T3 Code's model picker (passed via `_meta.subProvider`) | Flat model list with default ACP icon |
-| `limits` | Expands T3 `acpRegistry` bounds (`256 → 1024` models, `64 → 256` option choices, `16 → 32` descriptors) | Caps cleanly to `256 / 64 / 16` while keeping the active model |
+| `limits` | Expands T3 `acpRegistry` bounds (`256 → 1024` models on T3 `<= 0.1.17`, `64 → 256` option choices, `16 → 32` descriptors) | Unlimited models natively on T3 `>= 0.1.18`; caps cleanly to `256 / 64 / 16` on T3 `<= 0.1.17` while keeping the active model |
 | `mcp` | Removes `deferMcpTools` filtering (`mcpExposure`) and sets `reportsPerTurnPromptUsage` in patched `server.asar` | Standard T3 MCP exposure (`t3-tool-exposure`) |
 | `quota` | Attaches `ServerProvider.usageLimits` from `~/.jcode/t3-quota.json` to matching `acpRegistry` snapshots so the sidebar `Usage limits` panel renders J-Code + Antigravity bars, with 0ms client-side Antigravity account scoping (`ChatView`) | `/usage` and `/ag --live` commands inside a thread |
 | `autopatch` | Auto-patches `server.asar` on `--experiment` launch if missing or stale (restart T3 Code once to activate) | Falls back safely until T3 restarts or `experiments apply` runs |
@@ -199,7 +199,7 @@ t3code-jcode-acp experiments revert          # Restore clean server.asar from se
 
 ## Documentation
 
-Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` (tested `v0.1.15` & `0.1.16-nightly`) and [**J-Code**](https://jcode.sh) `>= 1.4.0` (tested `v1.5.0`) — see the [Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility) for optional CLIs.
+Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` (tested `v0.1.17` & `0.1.18-nightly`) and [**J-Code**](https://jcode.sh) `>= 1.4.0` (tested `v1.11.8`) — see the [Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility) for optional CLIs.
 
 - [Documentation Index](docs/README.md) — Guide overview
 - [Feature Compatibility](docs/feature-compatibility.md) — T3 Code × J-Code matrix
