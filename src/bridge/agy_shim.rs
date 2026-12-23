@@ -818,6 +818,7 @@ pub fn maybe_rewrite_session_mcp_line(
     ) {
         return line.to_string();
     }
+    let is_session_new = method == "session/new";
     let Some(params) = msg.get("params").and_then(|v| v.as_object()) else {
         return line.to_string();
     };
@@ -833,8 +834,42 @@ pub fn maybe_rewrite_session_mcp_line(
     // Preserve caller-supplied entries first, then append T3/J-Code injected servers.
     let mut combined = original_servers;
     combined.extend(injected);
+    let has_t3_code = combined
+        .iter()
+        .any(|srv| srv.get("name").and_then(Value::as_str) == Some("t3-code"));
     if let Some(params_mut) = msg.get_mut("params").and_then(|v| v.as_object_mut()) {
         params_mut.insert("mcpServers".to_string(), Value::Array(combined));
+        // Ref: refs/t3code/main/apps/server/src/provider/acp/AntigravityAcpSupport.ts (eagerMcpServers)
+        // `agy >= 1.5.26` lazy-loads client MCP servers via `call_mcp_tool` unless `_meta.antigravity.eagerMcpServers` lists them.
+        if is_session_new && has_t3_code {
+            let meta = params_mut
+                .entry("_meta".to_string())
+                .or_insert_with(|| json!({}));
+            if !meta.is_object() {
+                *meta = json!({});
+            }
+            if let Some(meta_obj) = meta.as_object_mut() {
+                let ag = meta_obj
+                    .entry("antigravity".to_string())
+                    .or_insert_with(|| json!({}));
+                if !ag.is_object() {
+                    *ag = json!({});
+                }
+                if let Some(ag_obj) = ag.as_object_mut() {
+                    let eager = ag_obj
+                        .entry("eagerMcpServers".to_string())
+                        .or_insert_with(|| json!([]));
+                    if !eager.is_array() {
+                        *eager = json!([]);
+                    }
+                    if let Some(arr) = eager.as_array_mut()
+                        && !arr.iter().any(|v| v.as_str() == Some("t3-code"))
+                    {
+                        arr.push(Value::String("t3-code".to_string()));
+                    }
+                }
+            }
+        }
     }
     serde_json::to_string(&msg).unwrap_or_else(|_| line.to_string())
 }
@@ -1241,4 +1276,52 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn session_new_injects_eager_mcp_servers_for_t3_code() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp =
+            std::env::temp_dir().join(format!("t3j-agy-eager-{}-{nanos}", std::process::id()));
+        let jcode_dir = tmp.join(".jcode");
+        fs::create_dir_all(&jcode_dir).expect("create jcode dir");
+        fs::write(
+            jcode_dir.join("t3-mcp-bridge.json"),
+            serde_json::to_string(&json!({
+                "endpoint": "http://127.0.0.1:43111/mcp",
+                "authorization": "Bearer tok"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut paths = AppPaths::from_env();
+        paths.home_dir = tmp.clone();
+        paths.jcode_dir = jcode_dir;
+        paths.t3_dir = tmp.join(".t3");
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": ".", "mcpServers": [] }
+        })
+        .to_string();
+        let rewritten = maybe_rewrite_session_mcp_line(&line, None, &paths);
+        let parsed: Value = serde_json::from_str(&rewritten).expect("parse rewritten");
+        assert_eq!(
+            parsed.pointer("/params/_meta/antigravity/eagerMcpServers"),
+            Some(&json!(["t3-code"]))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -423,6 +423,82 @@ struct BridgeRuntime {
     tool_route_map: Mutex<HashMap<String, (Arc<UpstreamClient>, String)>>,
 }
 
+const BASE64_HEADER_PREFIX: &str = "=?base64?";
+const BASE64_HEADER_SUFFIX: &str = "?=";
+
+/// Encodes `input` as standard RFC 4648 base64 (avoids adding a dependency for one header helper).
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Encodes an MCP 2026-07-28 `Mcp-Name` header value using `=?base64?...?=` when non-ASCII,
+/// untrimmed, or colliding with the base64 wrapper prefix/suffix.
+// Ref: refs/t3code/main/apps/server/src/mcp/AcpMcpStdioBridge.ts (routingHeaderValue)
+fn mcp_routing_header_value(value: &str) -> String {
+    let is_plain_ascii = value.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    let collides_b64 =
+        value.starts_with(BASE64_HEADER_PREFIX) && value.ends_with(BASE64_HEADER_SUFFIX);
+    if is_plain_ascii && value.trim() == value && !collides_b64 {
+        value.to_string()
+    } else {
+        format!(
+            "{BASE64_HEADER_PREFIX}{}{BASE64_HEADER_SUFFIX}",
+            encode_base64(value.as_bytes())
+        )
+    }
+}
+
+/// Extracts MCP 2026-07-28 `mcp-method`, optional `mcp-name`, and `_meta` protocolVersion claim
+/// from an outbound JSON-RPC envelope.
+// Ref: refs/t3code/main/apps/server/src/mcp/AcpMcpStdioBridge.ts (routingHeadersOf, protocolVersionClaimOf)
+fn apply_mcp_2026_envelope_headers(msg: &Value, headers: &mut BTreeMap<String, String>) {
+    if let Some(pv) = msg
+        .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        headers.insert("mcp-protocol-version".to_string(), pv.to_string());
+    }
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return;
+    };
+    headers.insert("mcp-method".to_string(), method.to_string());
+    let target_key = match method {
+        "tools/call" | "prompts/get" => Some("name"),
+        "resources/read" => Some("uri"),
+        _ => None,
+    };
+    if let Some(key) = target_key
+        && let Some(target) = msg
+            .get("params")
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_str)
+    {
+        headers.insert("mcp-name".to_string(), mcp_routing_header_value(target));
+    }
+}
+
 impl BridgeRuntime {
     /// Creates a `BridgeRuntime` with a shared `reqwest::Client` and configured meta/call timeouts.
     fn new(writer: OutputWriter, meta_timeout_ms: u64, call_timeout_ms: u64) -> Self {
@@ -451,19 +527,22 @@ impl BridgeRuntime {
 
     /// Sends one JSON-RPC payload via HTTP `POST` to the primary T3 Code MCP endpoint.
     ///
-    /// Attaches MCP `2025-06-18` Streamable HTTP headers (`Accept: application/json, text/event-stream`,
-    /// `Content-Type: application/json`, `Mcp-Session-Id`, and `MCP-Protocol-Version`) and records any
-    /// newly assigned `Mcp-Session-Id` returned in the HTTP response headers.
+    /// Attaches MCP Streamable HTTP headers (`Accept`, `Content-Type`, `Mcp-Session-Id`,
+    /// `MCP-Protocol-Version`, and MCP 2026-07-28 `mcp-method`/`mcp-name`) and records any newly
+    /// assigned `Mcp-Session-Id` returned in the HTTP response headers.
     async fn post_to_primary(
         &self,
         state: &BridgeState,
         body_str: &str,
         timeout_ms: u64,
     ) -> Result<reqwest::Response, String> {
-        let hdrs = {
+        let mut hdrs = {
             let guard = self.primary.lock().await;
             guard.build_headers(state, "application/json, text/event-stream", true)
         };
+        if let Ok(parsed) = serde_json::from_str::<Value>(body_str) {
+            apply_mcp_2026_envelope_headers(&parsed, &mut hdrs);
+        }
         let res = self
             .http
             .post(&state.endpoint)
@@ -1035,7 +1114,11 @@ impl BridgeRuntime {
                 .unwrap_or(MCP_PROTOCOL_VERSION_DEFAULT)
                 .to_string();
             {
-                self.primary.lock().await.protocol_version = Some(requested_version.clone());
+                let mut guard = self.primary.lock().await;
+                guard.protocol_version = Some(requested_version.clone());
+                // Clear cached primary session on re-initialize so stale `mcp-session-id` is never reused.
+                // Ref: refs/t3code/main/apps/server/src/mcp/AcpMcpStdioBridge.ts
+                guard.init_negotiated_key = None;
             }
             if let Some(state) = read_bridge_state_from_path(state_path)
                 && !state.endpoint.is_empty()
@@ -2475,4 +2558,54 @@ pub async fn run_cli() -> i32 {
     drop(runtime);
     let _ = tokio::time::timeout(Duration::from_millis(200), writer_task).await;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_2026_routing_headers_and_protocol_version_claim() {
+        let mut headers = BTreeMap::new();
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "t3_thread_list",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        apply_mcp_2026_envelope_headers(&msg, &mut headers);
+        assert_eq!(
+            headers.get("mcp-protocol-version").map(String::as_str),
+            Some("2026-07-28")
+        );
+        assert_eq!(
+            headers.get("mcp-method").map(String::as_str),
+            Some("tools/call")
+        );
+        assert_eq!(
+            headers.get("mcp-name").map(String::as_str),
+            Some("t3_thread_list")
+        );
+
+        // Non-ASCII tool/URI names must be base64-wrapped per MCP 2026-07-28.
+        let mut uri_headers = BTreeMap::new();
+        let read_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "file:///ข้อมูล.txt" }
+        });
+        apply_mcp_2026_envelope_headers(&read_msg, &mut uri_headers);
+        assert_eq!(
+            uri_headers.get("mcp-method").map(String::as_str),
+            Some("resources/read")
+        );
+        let name = uri_headers.get("mcp-name").expect("mcp-name");
+        assert!(name.starts_with("=?base64?") && name.ends_with("?="));
+    }
 }
