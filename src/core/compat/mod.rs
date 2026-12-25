@@ -30,7 +30,7 @@ pub const JCODE_TESTED_VERSION: SemVer = SemVer::new(1, 11, 8);
 /// Minimum supported optional Antigravity CLI (`agy`) version.
 pub const AGY_MIN_VERSION: SemVer = SemVer::new(1, 5, 22);
 /// Latest verified Antigravity CLI (`agy`) version.
-pub const AGY_TESTED_VERSION: SemVer = SemVer::new(1, 6, 2);
+pub const AGY_TESTED_VERSION: SemVer = SemVer::new(1, 6, 4);
 
 /// Numeric `major.minor.patch` semantic version used for compatibility comparisons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
