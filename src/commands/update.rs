@@ -558,6 +558,9 @@ pub fn extract_binary_from_zip(archive_bytes: &[u8], exe_name: &str) -> Result<V
     let mut zip = zip::ZipArchive::new(cursor).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut file = zip.by_index(i).map_err(|e| e.to_string())?;
+        if !file.is_file() {
+            continue;
+        }
         let name_cow = file.name().map_err(|e| e.to_string())?;
         let fname = Path::new(name_cow.as_ref())
             .file_name()
@@ -583,6 +586,9 @@ pub fn extract_binary_from_tar_gz(archive_bytes: &[u8], exe_name: &str) -> Resul
     let entries = archive.entries().map_err(|e| e.to_string())?;
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| e.to_string())?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
         let path = entry.path().map_err(|e| e.to_string())?;
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if fname == exe_name {
@@ -1011,22 +1017,42 @@ pub async fn run_update(args: &[String]) -> i32 {
         }
     };
 
-    // Verify SHA-256 against `<asset>.sha256` whenever the sidecar artifact is published.
+    // Verify SHA-256 against `<asset>.sha256` whenever the sidecar artifact is published (fail-closed).
     let sha_asset_name = format!("{}.sha256", asset.name);
     if let Some(sha_asset) = release.assets.iter().find(|a| a.name == sha_asset_name) {
-        if let Ok(r) = client.get(&sha_asset.browser_download_url).send().await
-            && r.status().is_success()
-            && let Ok(text) = r.text().await
-            && let Some(expected) = parse_sha256_file(&text)
-        {
-            let actual = sha256_hex(&archive_bytes);
-            if actual != expected {
+        let sha_res = match client.get(&sha_asset.browser_download_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
                 eprintln!(
-                    "SHA-256 mismatch for {}: expected {expected}, got {actual}",
-                    asset.name
+                    "Failed downloading {}: HTTP {}",
+                    sha_asset.name,
+                    r.status().as_u16()
                 );
                 return 1;
             }
+            Err(err) => {
+                eprintln!("Failed downloading {}: {err}", sha_asset.name);
+                return 1;
+            }
+        };
+        let sha_text = match sha_res.text().await {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("Failed reading {}: {err}", sha_asset.name);
+                return 1;
+            }
+        };
+        let Some(expected) = parse_sha256_file(&sha_text) else {
+            eprintln!("Invalid SHA-256 sidecar format in {}", sha_asset.name);
+            return 1;
+        };
+        let actual = sha256_hex(&archive_bytes);
+        if actual != expected {
+            eprintln!(
+                "SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                asset.name
+            );
+            return 1;
         }
     }
 

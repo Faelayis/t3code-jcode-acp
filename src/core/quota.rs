@@ -764,7 +764,8 @@ async fn run_jcode_usage_no_update(paths: &AppPaths) -> Option<String> {
     cmd.args(["usage", "--no-update"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

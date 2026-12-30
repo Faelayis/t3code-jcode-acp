@@ -470,10 +470,12 @@ async fn probe_live_account_limits(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .env("HOME", &usage_home)
         .env("USERPROFILE", &usage_home)
         .env("SSH_CONNECTION", ssh_conn)
         .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
     let out = tokio::time::timeout(
@@ -511,13 +513,18 @@ async fn load_limits_map(
         .map(|acc| probe_live_account_limits(acc, paths.clone()));
     let results = futures_util::future::join_all(futs).await;
     let mut live_count = 0usize;
+    let mut live_updates = HashMap::new();
     for (acc, res) in accounts.iter().zip(results) {
         if let Some(lim) = res
             && !acc.hash.is_empty()
         {
+            live_updates.insert(acc.hash.clone(), lim.clone());
             by_hash.insert(acc.hash.clone(), lim);
             live_count += 1;
         }
+    }
+    if !live_updates.is_empty() {
+        let _ = crate::core::quota::save_ag_usage_cache(&paths.jcode_dir, &live_updates);
     }
     (by_hash, live_count)
 }
