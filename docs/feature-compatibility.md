@@ -65,8 +65,8 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 
 [`src/bridge/agy_shim.rs`](../src/bridge/agy_shim.rs) wraps `agy` via `JCODE_ANTIGRAVITY_CLI` (`~/.jcode/bin/agy-shim`):
 
-- Injects `t3-code` and non-duplicate extra MCP servers into `session/new`, `session/load`, `session/resume`, and `session/fork` in **both** T3 profile mode and native `jcode` account mode, plus `_meta.antigravity.eagerMcpServers: ["t3-code"]` on `session/new` for `agy >= 1.5.26`.
-- In T3 profile mode, also isolates `--gemini-dir`, `--app-data-dir antigravity-acp`, `GEMINI_HOME`, and `AGY_ACP_FORCE_FILE_STORAGE=1`, scrubs `REMOVED_ANTIGRAVITY_ENV_KEYS`, and passes `--login` without `--dangerously-skip-permissions`.
+- Injects `t3-code`, `_meta.antigravity.eagerMcpServers: ["t3-code"]` (`agy >= 1.5.26`), and non-duplicate extra MCP servers into `session/new`, `session/load`, `session/resume`, and `session/fork` in **both** T3 profile mode and native `jcode` account mode.
+- In T3 profile mode, also isolates `--gemini-dir`, `--app-data-dir antigravity-acp`, `GEMINI_HOME`, `AGY_ACP_FORCE_FILE_STORAGE=1`, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, scrubs `REMOVED_ANTIGRAVITY_ENV_KEYS`, and passes `--login` without `--dangerously-skip-permissions`.
 
 ---
 
@@ -158,7 +158,7 @@ All T3 Code built-in tools are exposed to J-Code through the `servers["t3-code"]
 ### Per-Thread Daemon Isolation — ✅ Full
 
 - Spawns a dedicated `jcode serve --temporary-server --owner-pid <pid>` daemon (`JCODE_TEMP_SERVER=1`, `JCODE_SERVER_OWNER_PID`) with unique per-thread temp paths (`t3code-jcode-acp-*.sock`, `t3code-jcode-bridge-*.json`, `t3code-jcode-ag-*.json`).
-- Automatically cleans up child process trees, sockets, lock/debug/metadata siblings, and state JSONs on `session/close`, stdin EOF, child exit, or `Ctrl+C`.
+- Automatically cleans up child process trees, sockets, lock/debug/metadata siblings, and state JSONs on `session/close`, stdin EOF, child exit, `Ctrl+C`, or Unix `SIGTERM`.
 - **Opt-out**: Set `T3CODE_JCODE_SHARED_DAEMON=1` (or `JCODE_SOCKET` / `--socket`) to reuse one shared daemon across threads.
 
 ### Harness Optimizations — ✅ Full

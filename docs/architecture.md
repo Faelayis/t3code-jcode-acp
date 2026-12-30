@@ -29,7 +29,7 @@ By default, each ACP proxy invocation isolates its runtime state per T3 thread:
 
 - Allocates unique temporary paths under the OS temp directory (`t3code-jcode-acp-<pid>-<rand>.sock`, `t3code-jcode-bridge-<pid>-<rand>.json`, `t3code-jcode-ag-<pid>-<rand>.json`).
 - Spawns a private `jcode serve --temporary-server --owner-pid <pid>` daemon (`JCODE_TEMP_SERVER=1`, `JCODE_SERVER_OWNER_PID`) and connects `jcode acp` to that socket.
-- Cleans up the child process tree, temporary sockets, sibling lock/debug/metadata files, and state JSONs on `session/close`, stdin EOF, child exit, or `Ctrl+C`.
+- Cleans up the child process tree, temporary sockets, sibling lock/debug/metadata files, and state JSONs on `session/close`, stdin EOF, child exit, `Ctrl+C`, or Unix `SIGTERM`.
 
 Setting `T3CODE_JCODE_SHARED_DAEMON=1` (or `JCODE_SOCKET` / `--socket`) opts out and reuses a shared global daemon and `~/.jcode/` state files.
 
@@ -47,8 +47,8 @@ Setting `T3CODE_JCODE_SHARED_DAEMON=1` (or `JCODE_SOCKET` / `--socket`) opts out
 
 | Mode | Profile Flags & Env | MCP Stdio Proxying |
 | --- | --- | --- |
-| **T3 profile mode** | Passes `--gemini-dir <profile>` and `--app-data-dir antigravity-acp`, exports `GEMINI_HOME`, sets `AGY_ACP_FORCE_FILE_STORAGE=1`, scrubs conflicting `REMOVED_ANTIGRAVITY_ENV_KEYS` (e.g. `GEMINI_API_KEY`, `GOOGLE_API_KEY`), passes `--login` without `--dangerously-skip-permissions` | Injects `t3-code` and extra non-duplicate MCPs into `session/new`, `session/load`, `session/resume`, and `session/fork`, plus `_meta.antigravity.eagerMcpServers: ["t3-code"]` on `session/new` (`agy >= 1.5.26`) |
-| **Native `jcode` mode** | Skips `--gemini-dir`, `--app-data-dir`, `GEMINI_HOME`, and env scrubbing so `agy` uses native auth directly | **Still active** — injects `t3-code`, `eagerMcpServers` on `session/new`, and extra MCPs into `session/new`, `session/load`, `session/resume`, and `session/fork` |
+| **T3 profile mode** | Passes `--gemini-dir <profile>` and `--app-data-dir antigravity-acp`, exports `GEMINI_HOME`, sets `AGY_ACP_FORCE_FILE_STORAGE=1` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, scrubs conflicting `REMOVED_ANTIGRAVITY_ENV_KEYS` (e.g. `GEMINI_API_KEY`, `GOOGLE_API_KEY`), passes `--login` without `--dangerously-skip-permissions` | Injects `t3-code`, `_meta.antigravity.eagerMcpServers: ["t3-code"]` (`agy >= 1.5.26`), and extra non-duplicate MCPs into `session/new`, `session/load`, `session/resume`, and `session/fork` |
+| **Native `jcode` mode** | Skips `--gemini-dir`, `--app-data-dir`, `GEMINI_HOME`, and env scrubbing so `agy` uses native auth directly | **Still active** — injects `t3-code`, `eagerMcpServers`, and extra MCPs into `session/new`, `session/load`, `session/resume`, and `session/fork` |
 | **`--help` / `--version`** | Sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` with inherited stdio; no profile flags or proxying | Off |
 
 ## Catalog, Plan Tracking & Token Telemetry

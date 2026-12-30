@@ -199,7 +199,7 @@ t3code-jcode-acp experiments revert          # Restore clean server.asar from se
 
 ## Documentation
 
-Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` (tested `v0.1.17` & `0.1.18-nightly`) and [**J-Code**](https://jcode.sh) `>= 1.4.0` (tested `v1.11.8`) — see the [Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility) for optional CLIs.
+Requires [**T3 Code**](https://t3.codes) `>= 0.1.14` (tested `v0.1.18`) and [**J-Code**](https://jcode.sh) `>= 1.4.0` (tested `v1.12.0`) — see the [Compatibility Matrix](docs/accounts-and-compatibility.md#compatibility) for optional CLIs.
 
 - [Documentation Index](docs/README.md) — Guide overview
 - [Feature Compatibility](docs/feature-compatibility.md) — T3 Code × J-Code matrix

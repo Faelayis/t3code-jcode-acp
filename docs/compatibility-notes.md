@@ -31,7 +31,7 @@ For the full RPC, MCP tool, and architecture breakdown, see [Feature Compatibili
 | **T3 Built-in Drivers** | ✅ | Managed directly by T3 Code's MCP gateway. |
 | **Standalone J-Code** | ⚠️ | Requires manual server entries in `~/.jcode/mcp.json`. |
 | **T3 + `t3code-jcode-acp` (J-Code Providers)** | ✅ | Automatically multiplexes `t3-code`, T3 MCP Gateway `/mcp/up/<name>`, and extra Streamable HTTP/SSE/stdio servers via `mcp-bridge`. With `--experiment` (`mcp`), patched `server.asar` also clears `deferMcpTools` filtering so all tools stay immediately available. |
-| **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | `agy-shim` injects `t3-code` and non-duplicate extra MCP servers into `session/new`, `load`, `resume`, and `fork` in both T3 profile and native `jcode` account modes, and sets `_meta.antigravity.eagerMcpServers: ["t3-code"]` on `session/new` for `agy >= 1.5.26`. |
+| **T3 + `t3code-jcode-acp` (Antigravity)** | ✅ | `agy-shim` injects `t3-code`, `_meta.antigravity.eagerMcpServers: ["t3-code"]` (`agy >= 1.5.26`), and non-duplicate extra MCP servers into `session/new`, `load`, `resume`, and `fork` in both T3 profile and native `jcode` account modes. |
 
 - See [MCP details](feature-compatibility.md#mcp).
 
