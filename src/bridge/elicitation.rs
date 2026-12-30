@@ -552,6 +552,21 @@ pub async fn read_bounded_line_async<R: tokio::io::AsyncRead + Unpin>(
     Ok(line)
 }
 
+/// Parses a TCP elicitation relay endpoint and requires a loopback IP address so a tampered
+/// `BridgeState.elicitation_endpoint` can never exfiltrate tokens or user prompts off-host.
+pub fn parse_loopback_tcp_endpoint(endpoint: &str) -> Result<std::net::SocketAddr, String> {
+    let addr: std::net::SocketAddr = endpoint
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid elicitation relay endpoint: {endpoint}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing non-loopback elicitation relay endpoint: {endpoint}"
+        ));
+    }
+    Ok(addr)
+}
+
 /// Sends an `elicitation/create` relay request asynchronously (used by `mcp-bridge`).
 pub async fn send_elicitation_request_async(
     endpoint: &str,
@@ -585,7 +600,8 @@ pub async fn send_elicitation_request_async(
             let line = read_bounded_line_async(stream, MAX_ELICITATION_LINE_BYTES).await?;
             return parse_relay_response_line(&line);
         }
-        let mut stream = TokioTcpStream::connect(endpoint)
+        let addr = parse_loopback_tcp_endpoint(endpoint)?;
+        let mut stream = TokioTcpStream::connect(addr)
             .await
             .map_err(|e| format!("connect elicitation relay {endpoint}: {e}"))?;
         stream
@@ -630,7 +646,8 @@ pub fn send_elicitation_request_sync(
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         return exchange_elicitation_sync(&mut stream, serialized.as_bytes());
     }
-    let mut stream = StdTcpStream::connect(endpoint)
+    let addr = parse_loopback_tcp_endpoint(endpoint)?;
+    let mut stream = StdTcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|e| format!("connect elicitation relay {endpoint}: {e}"))?;
     let _ = stream.set_read_timeout(Some(dur));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -678,4 +695,18 @@ fn parse_relay_response_line(line: &str) -> Result<Value, String> {
     reply
         .result
         .ok_or_else(|| "elicitation relay reply omitted `result`".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_tcp_endpoint_validation_blocks_off_host_targets() {
+        assert!(parse_loopback_tcp_endpoint("127.0.0.1:43123").is_ok());
+        assert!(parse_loopback_tcp_endpoint("[::1]:43123").is_ok());
+        assert!(parse_loopback_tcp_endpoint("8.8.8.8:43123").is_err());
+        assert!(parse_loopback_tcp_endpoint("0.0.0.0:43123").is_err());
+        assert!(parse_loopback_tcp_endpoint("example.com:443").is_err());
+    }
 }

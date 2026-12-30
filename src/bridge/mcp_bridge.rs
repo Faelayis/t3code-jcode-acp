@@ -178,19 +178,30 @@ where
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| e.to_string())?;
         buf.extend_from_slice(&chunk);
-        // Decode only the longest valid UTF-8 prefix so multi-byte code points spanning chunks stay buffered.
-        match std::str::from_utf8(&buf) {
-            Ok(valid) => {
-                text_buf.push_str(valid);
-                buf.clear();
-            }
-            Err(e) => {
-                let valid_up_to = e.valid_up_to();
-                if valid_up_to > 0 {
-                    if let Ok(valid) = std::str::from_utf8(&buf[..valid_up_to]) {
-                        text_buf.push_str(valid);
+        // Decode valid UTF-8 prefixes incrementally; replace invalid bytes (error_len == Some)
+        // with U+FFFD so malformed bytes never wedge the stream, while keeping incomplete trailing
+        // multi-byte sequences (error_len == None) buffered for the next chunk.
+        loop {
+            match std::str::from_utf8(&buf) {
+                Ok(valid) => {
+                    text_buf.push_str(valid);
+                    buf.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&buf[..valid_up_to]) {
+                            text_buf.push_str(valid);
+                        }
+                        buf.drain(..valid_up_to);
                     }
-                    buf.drain(..valid_up_to);
+                    if let Some(bad_len) = e.error_len() {
+                        text_buf.push('\u{FFFD}');
+                        buf.drain(..bad_len);
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -441,6 +452,9 @@ struct BridgeRuntime {
     call_timeout_ms: u64,
     /// Serializes session initialization, headers, and teardown for the primary T3 Code HTTP endpoint.
     primary: AsyncMutex<PrimaryState>,
+    /// Serializes concurrent `ensure_primary_initialized` handshakes so cold starts and retries
+    /// never spawn duplicate T3 MCP sessions.
+    primary_init_lock: AsyncMutex<()>,
     /// Active upstream clients for `BridgeState::jcode_extra_mcp_servers`, keyed by lowercase server name.
     extra_clients: AsyncMutex<HashMap<String, Arc<UpstreamClient>>>,
     /// Routing table mapping exposed `<prefix>__<name>` (or `<prefix>__<name>_<n>`) tool names to `(UpstreamClient, original_name)`.
@@ -535,6 +549,7 @@ impl BridgeRuntime {
             meta_timeout_ms,
             call_timeout_ms,
             primary: AsyncMutex::new(PrimaryState::default()),
+            primary_init_lock: AsyncMutex::new(()),
             extra_clients: AsyncMutex::new(HashMap::new()),
             tool_route_map: Mutex::new(HashMap::new()),
         }
@@ -716,6 +731,10 @@ impl BridgeRuntime {
             return Ok(());
         }
         let key = endpoint_session_key(state);
+        if self.primary.lock().await.init_negotiated_key.as_deref() == Some(&key) {
+            return Ok(());
+        }
+        let _init_guard = self.primary_init_lock.lock().await;
         let (already_ready, needs_terminate) = {
             let guard = self.primary.lock().await;
             (
@@ -787,8 +806,8 @@ impl BridgeRuntime {
                 if let Some(caps) = new_caps {
                     guard.upstream_capabilities = Some(caps);
                 }
+                guard.init_negotiated_key = Some(key);
             }
-            guard.init_negotiated_key = Some(key);
         }
 
         // Complete the MCP handshake; T3 Code typically acknowledges with HTTP 202/204 empty body.
@@ -1373,6 +1392,8 @@ struct UpstreamClient {
     call_timeout_ms: u64,
     /// Active transport backend (`Http`, `Sse`, or `Stdio`) and its mutable connection state.
     kind: UpstreamKind,
+    /// Serializes concurrent `*_ensure_initialized` handshakes for this upstream client.
+    init_lock: AsyncMutex<()>,
     /// Monotonic counter generating unique string JSON-RPC IDs (`<prefix>_<seq>`) per request.
     req_seq: AtomicU64,
 }
@@ -1540,6 +1561,7 @@ impl UpstreamClient {
             meta_timeout_ms,
             call_timeout_ms,
             kind,
+            init_lock: AsyncMutex::new(()),
             req_seq: AtomicU64::new(0),
         }
     }
@@ -1657,10 +1679,30 @@ impl UpstreamClient {
     /// and rejecting any pending `PendingMap` waiters.
     async fn close(&self) {
         match &self.kind {
-            UpstreamKind::Http { state, .. } => {
-                let mut g = state.lock().await;
-                g.initialized = false;
-                g.session_id = None;
+            UpstreamKind::Http {
+                url,
+                headers,
+                state,
+            } => {
+                let (sid, pv) = {
+                    let mut g = state.lock().await;
+                    g.initialized = false;
+                    (g.session_id.take(), g.protocol_version.clone())
+                };
+                if let Some(session_id) = sid {
+                    let mut hdrs = headers.clone();
+                    hdrs.insert("mcp-session-id".to_string(), session_id);
+                    if !pv.is_empty() {
+                        hdrs.insert("mcp-protocol-version".to_string(), pv);
+                    }
+                    let _ = self
+                        .http
+                        .delete(url)
+                        .headers(to_reqwest_headers(&hdrs))
+                        .timeout(Duration::from_millis(1500))
+                        .send()
+                        .await;
+                }
             }
             UpstreamKind::Sse { state, .. } => {
                 let mut g = state.lock().await;
@@ -1754,6 +1796,10 @@ impl UpstreamClient {
         headers: &BTreeMap<String, String>,
         state: &AsyncMutex<UpstreamHttpState>,
     ) -> Result<(), String> {
+        if state.lock().await.initialized {
+            return Ok(());
+        }
+        let _init_guard = self.init_lock.lock().await;
         let pv = {
             let mut g = state.lock().await;
             if g.initialized {
@@ -1885,6 +1931,16 @@ impl UpstreamClient {
         headers: &BTreeMap<String, String>,
         state: &AsyncMutex<UpstreamSseState>,
     ) -> Result<(String, PendingMap), String> {
+        {
+            let guard = state.lock().await;
+            if guard.initialized
+                && let Some(ref ep) = guard.post_endpoint
+                && guard.task.as_ref().is_some_and(|t| !t.is_finished())
+            {
+                return Ok((ep.clone(), Arc::clone(&guard.pending)));
+            }
+        }
+        let _init_guard = self.init_lock.lock().await;
         let mut guard = state.lock().await;
         if guard.initialized
             && let Some(ref ep) = guard.post_endpoint
@@ -1909,6 +1965,7 @@ impl UpstreamClient {
             .http
             .get(url)
             .headers(to_reqwest_headers(&req_hdrs))
+            .timeout(Self::timeout_dur(self.meta_timeout_ms))
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -1966,15 +2023,30 @@ impl UpstreamClient {
         });
         guard.task = Some(task);
 
-        let ep = tokio::time::timeout(Self::timeout_dur(self.meta_timeout_ms), ep_rx)
-            .await
-            .map_err(|_| {
-                format!(
+        let ep = match tokio::time::timeout(Self::timeout_dur(self.meta_timeout_ms), ep_rx).await {
+            Ok(Ok(Ok(ep))) => ep,
+            Ok(Ok(Err(err))) => {
+                if let Some(t) = guard.task.take() {
+                    t.abort();
+                }
+                return Err(err);
+            }
+            Ok(Err(_)) => {
+                if let Some(t) = guard.task.take() {
+                    t.abort();
+                }
+                return Err("SSE endpoint channel closed".to_string());
+            }
+            Err(_) => {
+                if let Some(t) = guard.task.take() {
+                    t.abort();
+                }
+                return Err(format!(
                     "Timed out waiting for SSE endpoint from \"{}\"",
                     self.server_name
-                )
-            })?
-            .map_err(|_| "SSE endpoint channel closed".to_string())??;
+                ));
+            }
+        };
         guard.post_endpoint = Some(ep.clone());
         let pending_clone = Arc::clone(&guard.pending);
         drop(guard);
@@ -2121,8 +2193,25 @@ impl UpstreamClient {
     /// `stderr`, spawns a background line reader that routes replies through `pending` and forwards
     /// child notifications to J-Code stdout, and performs `initialize` + `notifications/initialized`.
     async fn stdio_ensure_initialized(&self, cfg: &StdioUpstreamConfig) -> Result<(), String> {
+        {
+            let mut guard = cfg.state.lock().await;
+            let reader_alive = guard.reader_task.as_ref().is_some_and(|t| !t.is_finished());
+            let child_alive = guard
+                .child
+                .as_mut()
+                .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+            if guard.initialized && guard.stdin.is_some() && reader_alive && child_alive {
+                return Ok(());
+            }
+        }
+        let _init_guard = self.init_lock.lock().await;
         let mut guard = cfg.state.lock().await;
-        if guard.initialized && guard.stdin.is_some() {
+        let reader_alive = guard.reader_task.as_ref().is_some_and(|t| !t.is_finished());
+        let child_alive = guard
+            .child
+            .as_mut()
+            .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        if guard.initialized && guard.stdin.is_some() && reader_alive && child_alive {
             return Ok(());
         }
         if let Some(t) = guard.reader_task.take() {
@@ -2142,7 +2231,8 @@ impl UpstreamClient {
         cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
@@ -2178,7 +2268,7 @@ impl UpstreamClient {
         guard.reader_task = Some(reader_task);
         drop(guard);
 
-        let init_resp = self
+        let init_res = self
             .stdio_raw_request(
                 &cfg.state,
                 "initialize",
@@ -2192,8 +2282,32 @@ impl UpstreamClient {
                 }),
                 self.meta_timeout_ms,
             )
-            .await?;
+            .await;
+        let init_resp = match init_res {
+            Ok(resp) => resp,
+            Err(err) => {
+                let mut guard = cfg.state.lock().await;
+                guard.initialized = false;
+                guard.stdin = None;
+                if let Some(t) = guard.reader_task.take() {
+                    t.abort();
+                }
+                if let Some(mut ch) = guard.child.take() {
+                    let _ = ch.kill().await;
+                }
+                return Err(err);
+            }
+        };
         if let Some(err) = init_resp.get("error") {
+            let mut guard = cfg.state.lock().await;
+            guard.initialized = false;
+            guard.stdin = None;
+            if let Some(t) = guard.reader_task.take() {
+                t.abort();
+            }
+            if let Some(mut ch) = guard.child.take() {
+                let _ = ch.kill().await;
+            }
             let msg = err
                 .get("message")
                 .and_then(|v| v.as_str())
@@ -2243,6 +2357,14 @@ impl UpstreamClient {
                 if let Err(err) = stdin.write_all(line.as_bytes()).await {
                     if let Ok(mut pg) = pending.lock() {
                         pg.remove(&id);
+                    }
+                    guard.initialized = false;
+                    guard.stdin = None;
+                    if let Some(t) = guard.reader_task.take() {
+                        t.abort();
+                    }
+                    if let Some(mut ch) = guard.child.take() {
+                        let _ = ch.kill().await;
                     }
                     return Err(err.to_string());
                 }
@@ -2310,21 +2432,25 @@ pub async fn call_t3_mcp_tool(
         .unwrap_or_else(|_| reqwest::Client::new());
     let timeout = Duration::from_millis(timeout_ms.max(1_000));
 
-    let build_hdrs = |sid: Option<&str>, include_ct: bool| -> HeaderMap {
-        let mut headers = build_t3_headers_map(state);
-        headers.insert(
-            "accept".to_string(),
-            "application/json, text/event-stream".to_string(),
-        );
-        if include_ct {
-            headers.insert("content-type".to_string(), "application/json".to_string());
-        }
-        headers.insert("mcp-protocol-version".to_string(), "2025-06-18".to_string());
-        if let Some(s) = sid {
-            headers.insert("mcp-session-id".to_string(), s.to_string());
-        }
-        to_reqwest_headers(&headers)
-    };
+    let build_hdrs =
+        |sid: Option<&str>, pv: &str, include_ct: bool, envelope: Option<&Value>| -> HeaderMap {
+            let mut headers = build_t3_headers_map(state);
+            headers.insert(
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            );
+            if include_ct {
+                headers.insert("content-type".to_string(), "application/json".to_string());
+            }
+            headers.insert("mcp-protocol-version".to_string(), pv.to_string());
+            if let Some(s) = sid {
+                headers.insert("mcp-session-id".to_string(), s.to_string());
+            }
+            if let Some(msg) = envelope {
+                apply_mcp_2026_envelope_headers(msg, &mut headers);
+            }
+            to_reqwest_headers(&headers)
+        };
 
     // 1. Initialize short-lived MCP session.
     let init_body = json!({
@@ -2332,7 +2458,7 @@ pub async fn call_t3_mcp_tool(
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": "2025-06-18",
+            "protocolVersion": MCP_PROTOCOL_VERSION_DEFAULT,
             "capabilities": {},
             "clientInfo": {
                 "name": "t3code-jcode-acp",
@@ -2342,7 +2468,12 @@ pub async fn call_t3_mcp_tool(
     });
     let init_res = http
         .post(&state.endpoint)
-        .headers(build_hdrs(None, true))
+        .headers(build_hdrs(
+            None,
+            MCP_PROTOCOL_VERSION_DEFAULT,
+            true,
+            Some(&init_body),
+        ))
         .body(init_body.to_string())
         .timeout(timeout)
         .send()
@@ -2362,9 +2493,18 @@ pub async fn call_t3_mcp_tool(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let mut init_err: Option<String> = None;
+    let mut negotiated_pv = MCP_PROTOCOL_VERSION_DEFAULT.to_string();
     consume_mcp_http_response(init_res, |payload| {
         if let Some(err) = payload.get("error") {
             init_err = Some(err.to_string());
+        }
+        if let Some(pv) = payload
+            .pointer("/result/protocolVersion")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            negotiated_pv = pv.to_string();
         }
     })
     .await;
@@ -2380,7 +2520,12 @@ pub async fn call_t3_mcp_tool(
     });
     let _ = http
         .post(&state.endpoint)
-        .headers(build_hdrs(session_id.as_deref(), true))
+        .headers(build_hdrs(
+            session_id.as_deref(),
+            &negotiated_pv,
+            true,
+            Some(&notif_body),
+        ))
         .body(notif_body.to_string())
         .timeout(timeout)
         .send()
@@ -2390,17 +2535,17 @@ pub async fn call_t3_mcp_tool(
     let invoke = |rpc_id: u64, name: String, args: Value| {
         let http = http.clone();
         let endpoint = state.endpoint.clone();
-        let hdrs = build_hdrs(session_id.as_deref(), true);
+        let req_body = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": args
+            }
+        });
+        let hdrs = build_hdrs(session_id.as_deref(), &negotiated_pv, true, Some(&req_body));
         async move {
-            let req_body = json!({
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "method": "tools/call",
-                "params": {
-                    "name": name,
-                    "arguments": args
-                }
-            });
             let res = http
                 .post(&endpoint)
                 .headers(hdrs)
@@ -2454,7 +2599,7 @@ pub async fn call_t3_mcp_tool(
     if let Some(ref sid) = session_id {
         let _ = http
             .delete(&state.endpoint)
-            .headers(build_hdrs(Some(sid), false))
+            .headers(build_hdrs(Some(sid), &negotiated_pv, false, None))
             .timeout(Duration::from_secs(2))
             .send()
             .await;

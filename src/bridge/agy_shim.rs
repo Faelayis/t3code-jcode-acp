@@ -587,22 +587,20 @@ fn read_profile_mcp_names(profile_dir: Option<&Path>) -> HashSet<String> {
     let Ok(parsed) = serde_json::from_str::<Value>(&content) else {
         return names;
     };
-    let record = parsed
-        .get("mcpServers")
-        .or_else(|| parsed.get("servers"))
-        .and_then(|v| v.as_object());
-    let Some(obj) = record else {
-        return names;
-    };
-    for (name, val) in obj {
-        if let Some(entry) = val.as_object()
-            && !is_mcp_server_enabled(entry)
-        {
+    for key in ["mcpServers", "servers"] {
+        let Some(obj) = parsed.get(key).and_then(|v| v.as_object()) else {
             continue;
-        }
-        let trimmed = name.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() {
-            names.insert(trimmed);
+        };
+        for (name, val) in obj {
+            if let Some(entry) = val.as_object()
+                && !is_mcp_server_enabled(entry)
+            {
+                continue;
+            }
+            let trimmed = name.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                names.insert(trimmed);
+            }
         }
     }
     names
@@ -611,11 +609,12 @@ fn read_profile_mcp_names(profile_dir: Option<&Path>) -> HashSet<String> {
 /// Reads enabled local stdio MCP server entries from `<jcode_dir>/mcp.json` formatted for ACP
 /// `params.mcpServers` injection.
 ///
-/// Inspects `"servers"` (falling back to `"mcpServers"`), excludes `"t3-code"` (which is injected
-/// directly as an HTTP server from `BridgeState`) as well as disabled or remote (`http`/`sse`/
-/// `streamable*` or `url`-bearing) entries, and expands `${VAR}` / `${VAR:-default}` expressions
-/// in `command`, `args`, and `env` via `expand_mcp_env_string`. Each returned JSON object carries
-/// `"name"`, `"command"`, `"args"`, and `"env"` as ACP `[{ "name", "value" }]` `HeaderEntry` items.
+/// Inspects both `"servers"` and `"mcpServers"` (deduplicated case-insensitively), excludes
+/// `"t3-code"` (which is injected directly as an HTTP server from `BridgeState`) as well as
+/// disabled or remote (`http`/`sse`/`streamable*` or `url`-bearing) entries, and expands `${VAR}`
+/// / `${VAR:-default}` expressions in `command`, `args`, and `env` via `expand_mcp_env_string`.
+/// Each returned JSON object carries `"name"`, `"command"`, `"args"`, and `"env"` as ACP
+/// `[{ "name", "value" }]` `HeaderEntry` items.
 fn read_jcode_stdio_servers(jcode_dir: &Path) -> Vec<Value> {
     let mut result = Vec::new();
     let mcp_path = jcode_dir.join("mcp.json");
@@ -625,64 +624,65 @@ fn read_jcode_stdio_servers(jcode_dir: &Path) -> Vec<Value> {
     let Ok(parsed) = serde_json::from_str::<Value>(&content) else {
         return result;
     };
-    let Some(servers) = parsed
-        .get("servers")
-        .or_else(|| parsed.get("mcpServers"))
-        .and_then(|v| v.as_object())
-    else {
-        return result;
-    };
-
-    for (raw_name, raw_cfg) in servers {
-        let name = raw_name.trim();
-        // Skip `"t3-code"` here because the shim injects T3's live HTTP endpoint from BridgeState.
-        if name.is_empty() || name.eq_ignore_ascii_case("t3-code") {
-            continue;
-        }
-        let Some(cfg) = raw_cfg.as_object() else {
+    let mut seen = HashSet::new();
+    for key in ["servers", "mcpServers"] {
+        let Some(servers) = parsed.get(key).and_then(|v| v.as_object()) else {
             continue;
         };
-        if !is_mcp_server_enabled(cfg) {
-            continue;
+        for (raw_name, raw_cfg) in servers {
+            let name = raw_name.trim();
+            // Skip `"t3-code"` here because the shim injects T3's live HTTP endpoint from BridgeState.
+            if name.is_empty()
+                || name.eq_ignore_ascii_case("t3-code")
+                || !seen.insert(name.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let Some(cfg) = raw_cfg.as_object() else {
+                continue;
+            };
+            if !is_mcp_server_enabled(cfg) {
+                continue;
+            }
+            let srv_type = cfg
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            // Only local stdio servers are converted here; remote servers without T3 proxy metadata are skipped.
+            if is_remote_mcp_type(&srv_type) || cfg.get("url").is_some_and(|v| v.is_string()) {
+                continue;
+            }
+            let command_raw = cfg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let command = expand_mcp_env_string(command_raw);
+            if command.trim().is_empty() {
+                continue;
+            }
+            let args: Vec<String> = cfg
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(expand_mcp_env_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env_map = normalize_key_value_list(cfg.get("env"))
+                .into_iter()
+                .map(|(k, v)| (k, expand_mcp_env_string(&v)))
+                .collect();
+            let env: Vec<HeaderEntry> = to_header_entries(&env_map);
+            result.push(json!({
+                "name": name,
+                "command": command,
+                "args": args,
+                "env": env,
+            }));
         }
-        let srv_type = cfg
-            .get("type")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        // Only local stdio servers are converted here; remote servers without T3 proxy metadata are skipped.
-        if is_remote_mcp_type(&srv_type) || cfg.get("url").is_some_and(|v| v.is_string()) {
-            continue;
-        }
-        let command_raw = cfg
-            .get("command")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let command = expand_mcp_env_string(command_raw);
-        if command.trim().is_empty() {
-            continue;
-        }
-        let args: Vec<String> = cfg
-            .get("args")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(expand_mcp_env_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let env_map = normalize_key_value_list(cfg.get("env"))
-            .into_iter()
-            .map(|(k, v)| (k, expand_mcp_env_string(&v)))
-            .collect();
-        let env: Vec<HeaderEntry> = to_header_entries(&env_map);
-        result.push(json!({
-            "name": name,
-            "command": command,
-            "args": args,
-            "env": env,
-        }));
     }
     result
 }
@@ -818,7 +818,6 @@ pub fn maybe_rewrite_session_mcp_line(
     ) {
         return line.to_string();
     }
-    let is_session_new = method == "session/new";
     let Some(params) = msg.get("params").and_then(|v| v.as_object()) else {
         return line.to_string();
     };
@@ -828,20 +827,29 @@ pub fn maybe_rewrite_session_mcp_line(
         .cloned()
         .unwrap_or_default();
     let injected = collect_injected_mcp_servers(&original_servers, profile_dir, paths);
-    if injected.is_empty() {
-        return line.to_string();
-    }
     // Preserve caller-supplied entries first, then append T3/J-Code injected servers.
     let mut combined = original_servers;
+    let added_servers = !injected.is_empty();
     combined.extend(injected);
     let has_t3_code = combined
         .iter()
         .any(|srv| srv.get("name").and_then(Value::as_str) == Some("t3-code"));
+    let already_eager = msg
+        .pointer("/params/_meta/antigravity/eagerMcpServers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("t3-code")));
+    let needs_eager_meta = has_t3_code && !already_eager;
+    if !added_servers && !needs_eager_meta {
+        return line.to_string();
+    }
     if let Some(params_mut) = msg.get_mut("params").and_then(|v| v.as_object_mut()) {
-        params_mut.insert("mcpServers".to_string(), Value::Array(combined));
+        if added_servers {
+            params_mut.insert("mcpServers".to_string(), Value::Array(combined));
+        }
         // Ref: refs/t3code/main/apps/server/src/provider/acp/AntigravityAcpSupport.ts (eagerMcpServers)
+        // Ref: refs/t3code/main/packages/provider-acp/src/server/AcpSessionRuntime.ts (session/new|load|resume|fork)
         // `agy >= 1.5.26` lazy-loads client MCP servers via `call_mcp_tool` unless `_meta.antigravity.eagerMcpServers` lists them.
-        if is_session_new && has_t3_code {
+        if needs_eager_meta {
             let meta = params_mut
                 .entry("_meta".to_string())
                 .or_insert_with(|| json!({}));
@@ -1040,6 +1048,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             scrub_env = true;
             extra_env.push(("GEMINI_HOME", dir_str));
             extra_env.push(("AGY_ACP_FORCE_FILE_STORAGE", "1".to_string()));
+            extra_env.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1".to_string()));
             let ssh_conn = non_empty_env("SSH_CONNECTION")
                 .unwrap_or_else(|| ANTIGRAVITY_SSH_CONNECTION_FALLBACK.into());
             extra_env.push(("SSH_CONNECTION", ssh_conn));
@@ -1097,6 +1106,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             None => (None, None),
         };
+        let has_tap = tap_tx.is_some();
         let pending_prompt_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let pending_ids_for_stdout = Arc::clone(&pending_prompt_ids);
         let child_stdin_for_stdout = Arc::clone(&child_stdin_shared);
@@ -1176,35 +1186,42 @@ pub fn run_cli(args: &[String]) -> i32 {
                     // trailing `session/update` frames lead J-Code's `session/prompt` reply.
                     if let Some(ref tx) = tap_tx
                         && let Ok(line) = std::str::from_utf8(&buf)
-                        && let Ok(mut pending) = pending_ids_for_stdout.lock()
-                        && let Some(tap_line) = extract_agy_tap_event(line, &mut pending)
                     {
-                        let is_swarm_update = line.contains("\"swarm\"")
-                            || line.contains("post_message")
-                            || line.contains("read_board")
-                            || line.contains("swarm_wait");
-                        if is_swarm_update
-                            && let Ok(parsed) = serde_json::from_str::<Value>(line)
-                            && let Some(agy_sid) = parsed
-                                .get("params")
-                                .and_then(|p| p.get("sessionId"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                        {
-                            active_agy_swarm_sid = Some(agy_sid.to_string());
-                            if let Some(roster_line) =
-                                read_agy_swarm_roster_tap_event(&profile_root_for_stdout, agy_sid)
+                        let tap_line_opt = pending_ids_for_stdout
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| extract_agy_tap_event(line, &mut pending));
+                        if let Some(tap_line) = tap_line_opt {
+                            let is_swarm_update = line.contains("\"swarm\"")
+                                || line.contains("post_message")
+                                || line.contains("read_board")
+                                || line.contains("swarm_wait");
+                            if is_swarm_update
+                                && let Ok(parsed) = serde_json::from_str::<Value>(line)
+                                && let Some(agy_sid) = parsed
+                                    .get("params")
+                                    .and_then(|p| p.get("sessionId"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                active_agy_swarm_sid = Some(agy_sid.to_string());
+                                if let Some(roster_line) = read_agy_swarm_roster_tap_event(
+                                    &profile_root_for_stdout,
+                                    agy_sid,
+                                ) {
+                                    let _ = tx.try_send(roster_line);
+                                }
+                            } else if tap_line.contains("\"prompt_usage\"")
+                                && let Some(ref agy_sid) = active_agy_swarm_sid
+                                && let Some(roster_line) = read_agy_swarm_roster_tap_event(
+                                    &profile_root_for_stdout,
+                                    agy_sid,
+                                )
                             {
                                 let _ = tx.try_send(roster_line);
                             }
-                        } else if tap_line.contains("\"prompt_usage\"")
-                            && let Some(ref agy_sid) = active_agy_swarm_sid
-                            && let Some(roster_line) =
-                                read_agy_swarm_roster_tap_event(&profile_root_for_stdout, agy_sid)
-                        {
-                            let _ = tx.try_send(roster_line);
+                            let _ = tx.try_send(tap_line);
                         }
-                        let _ = tx.try_send(tap_line);
                     }
                     if stdout.write_all(&buf).is_err() || stdout.flush().is_err() {
                         break;
@@ -1231,7 +1248,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if !trimmed.trim().is_empty() {
-                    if let Ok(mut pending) = pending_ids_for_stdin.lock() {
+                    if has_tap
+                        && trimmed.contains("\"session/prompt\"")
+                        && let Ok(mut pending) = pending_ids_for_stdin.lock()
+                    {
                         track_inbound_prompt_request(trimmed, &mut pending);
                     }
                     let with_caps =
@@ -1320,6 +1340,46 @@ mod tests {
         assert_eq!(
             parsed.pointer("/params/_meta/antigravity/eagerMcpServers"),
             Some(&json!(["t3-code"]))
+        );
+
+        // `session/load`, `session/resume`, and `session/fork` must also inject eagerMcpServers
+        // even when `t3-code` was already present in `params.mcpServers`.
+        for method in ["session/load", "session/resume", "session/fork"] {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": method,
+                "params": {
+                    "cwd": ".",
+                    "mcpServers": [{ "name": "t3-code", "type": "http", "url": "http://127.0.0.1:43111/mcp" }]
+                }
+            })
+            .to_string();
+            let rewritten = maybe_rewrite_session_mcp_line(&line, None, &paths);
+            let parsed: Value = serde_json::from_str(&rewritten).expect("parse rewritten");
+            assert_eq!(
+                parsed.pointer("/params/_meta/antigravity/eagerMcpServers"),
+                Some(&json!(["t3-code"])),
+                "{method} must include eagerMcpServers for t3-code"
+            );
+        }
+
+        // `read_jcode_stdio_servers` must read both `"servers"` and `"mcpServers"` when both exist.
+        fs::write(
+            paths.jcode_dir.join("mcp.json"),
+            serde_json::to_string(&json!({
+                "servers": { "t3-code": { "command": "t3code-jcode-acp", "args": ["mcp-bridge"] } },
+                "mcpServers": { "extra-tool": { "command": "node", "args": ["server.js"] } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let stdio_srvs = read_jcode_stdio_servers(&paths.jcode_dir);
+        assert!(
+            stdio_srvs
+                .iter()
+                .any(|s| s.get("name").and_then(Value::as_str) == Some("extra-tool")),
+            "mcpServers entries must not be shadowed when servers object exists"
         );
 
         let _ = fs::remove_dir_all(&tmp);
