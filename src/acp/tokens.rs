@@ -443,19 +443,36 @@ pub fn normalize_antigravity_prompt_usage(usage: &Value) -> Value {
 /// Measures character length of an optional JSON payload (`str` length or compact JSON serialization).
 ///
 /// Used as a lightweight byte/char proxy for ~4-chars-per-token tool estimates and weighted splits.
-pub fn measure_chars(val: Option<&Value>) -> usize {
-    let Some(v) = val else {
-        return 0;
-    };
-    if v.is_null() {
-        return 0;
+pub fn measure_value_chars(v: &Value) -> usize {
+    match v {
+        Value::Null => 0,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => s.chars().count(),
+        Value::Array(arr) => arr.iter().map(measure_value_chars).sum(),
+        Value::Object(map) => {
+            let is_image_block = map.get("type").and_then(Value::as_str) == Some("image");
+            map.iter()
+                .map(|(k, val)| {
+                    // Skip base64 image payloads so image tool outputs don't inflate text token badges.
+                    if is_image_block && k == "data" {
+                        return 0;
+                    }
+                    k.chars().count() + measure_value_chars(val)
+                })
+                .sum()
+        }
     }
-    if let Some(s) = v.as_str() {
-        return s.chars().count();
-    }
-    serde_json::to_string(v)
-        .map(|s| s.chars().count())
-        .unwrap_or(0)
+}
+
+fn measure_chars(val: Option<&Value>) -> usize {
+    val.map(measure_value_chars).unwrap_or(0)
 }
 
 /// Matches an existing inline token suffix (` · ~1.2k tok` or ` · +450 tok`) at the end of a tool title.
@@ -469,6 +486,8 @@ pub fn strip_token_suffix(title: &str) -> String {
 
 /// Accumulated character-size and lifecycle metadata for a single `toolCallId`.
 struct ToolMetaEntry {
+    /// Owning ACP session ID so `clear_session` evicts completed/stale tool metadata.
+    session_id: String,
     /// Clean tool call title with any prior ` · ~N tok` / ` · +N tok` suffix stripped.
     base_title: String,
     /// Peak character count observed across `rawInput` payloads for this tool call.
@@ -528,8 +547,10 @@ impl TokenTracker {
         }
     }
 
-    /// Drops per-session usage history, pending tool queues, and active prompt turn metadata on `session/close`.
+    /// Drops per-session usage history, pending tool queues, tool metadata, and active prompt turn metadata on `session/close`.
     pub fn clear_session(&mut self, session_id: &str) {
+        self.tool_meta_by_id
+            .retain(|_, meta| meta.session_id != session_id);
         self.last_usage_used_by_session.remove(session_id);
         self.last_usage_size_by_session.remove(session_id);
         self.sideband_usage_by_session.remove(session_id);
@@ -537,6 +558,11 @@ impl TokenTracker {
         self.pending_tools_by_session.remove(session_id);
         self.prompt_turn_meta
             .retain(|_, meta| meta.session_id != session_id);
+    }
+
+    /// Removes a cancelled/aborted prompt from `prompt_turn_meta` so it does not leak.
+    pub fn discard_prompt(&mut self, prompt_id_key: &str) {
+        self.prompt_turn_meta.remove(prompt_id_key);
     }
 
     /// Records real `session/prompt` `result.usage` captured via `agy-shim` sideband for the active
@@ -806,6 +832,7 @@ impl TokenTracker {
                 .tool_meta_by_id
                 .entry(tid.to_string())
                 .or_insert_with(|| ToolMetaEntry {
+                    session_id: session_id.clone(),
                     base_title: String::new(),
                     input_chars: 0,
                     output_chars: 0,
@@ -1072,5 +1099,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(cfg_path.parent().unwrap());
+    }
+
+    #[test]
+    fn measure_chars_skips_base64_image_data_and_clear_session_evicts_tool_meta() {
+        let img_payload = json!([
+            { "type": "image", "mimeType": "image/png", "data": "A".repeat(100_000) },
+            { "type": "text", "text": "ok" }
+        ]);
+        let measured = measure_chars(Some(&img_payload));
+        assert!(
+            measured < 200,
+            "base64 image payload must not inflate char estimate, got {measured}"
+        );
+
+        let mut tracker = TokenTracker::new(std::env::temp_dir().join("t3j-tokens-img-test.json"));
+        let _ = tracker.apply_tool_inline_tokens(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-evict",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-1",
+                    "title": "Read image",
+                    "status": "completed",
+                    "content": img_payload
+                }
+            }
+        }));
+        assert!(tracker.tool_meta_by_id.contains_key("tc-1"));
+        tracker.clear_session("sess-evict");
+        assert!(!tracker.tool_meta_by_id.contains_key("tc-1"));
     }
 }

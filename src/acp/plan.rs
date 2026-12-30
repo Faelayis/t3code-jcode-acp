@@ -181,14 +181,18 @@ pub fn to_plan_entries(items: &[Value]) -> Option<Vec<PlanEntry>> {
 /// J-Code `/swarm` updates never clobber a session's `todo` checklist in T3 Code's `plans` map.
 #[derive(Default)]
 pub struct PlanTracker {
-    /// Set of `toolCallId`s identified as plan/todo tools so follow-up updates without titles stay tracked.
-    plan_tool_call_ids: HashSet<String>,
+    /// Set of `(session_id, toolCallId)` pairs identified as plan/todo tools so follow-up updates
+    /// without titles stay tracked and are evicted on `clear_session`.
+    plan_tool_call_ids: HashSet<(String, String)>,
     /// Last serialized `{ planId, entries }` signature emitted per `(session, slot)` for deduplication.
     last_emitted_plan: HashMap<(String, &'static str), String>,
     /// Latest extracted `todo` plan title (`planId`) per session, defaulting to `"jcode-plan"` when absent.
     plan_title_by_session: HashMap<String, String>,
     /// Currently active `planId` per `(session, slot)`, used to emit `plan_removed` on clear or ID switch.
     active_plan_id: HashMap<(String, &'static str), String>,
+    /// Last emitted swarm subagent signature per `(session_id, call_id)` to prevent multi-worker
+    /// oscillation and ensure clean eviction on `clear_session`.
+    swarm_subagents: HashMap<(String, String), String>,
 }
 
 /// Result of parsing a single `tool_call` or `tool_call_update` payload for plan state.
@@ -205,12 +209,14 @@ impl PlanTracker {
         Self::default()
     }
 
-    /// Removes all cached plan state (`last_emitted`, title, active IDs) when a session closes.
+    /// Removes all cached plan state (`last_emitted`, title, active IDs, swarm subagents) when a session closes.
     pub fn clear_session(&mut self, session_id: &str) {
+        self.plan_tool_call_ids.retain(|(sid, _)| sid != session_id);
         self.last_emitted_plan
             .retain(|(sid, _), _| sid != session_id);
         self.plan_title_by_session.remove(session_id);
         self.active_plan_id.retain(|(sid, _), _| sid != session_id);
+        self.swarm_subagents.retain(|(sid, _), _| sid != session_id);
     }
 
     /// Extracts plan entries or a clear signal from a `tool_call` / `tool_call_update` object.
@@ -219,6 +225,7 @@ impl PlanTracker {
     /// `rawInput.phases[].lanes[].items[]` and `rawInput.todos` / `rawInput.items`.
     fn extract_plan_entries_from_update(
         &mut self,
+        session_id: &str,
         update: &serde_json::Map<String, Value>,
     ) -> Option<ExtractedPlan> {
         let su = update.get("sessionUpdate").and_then(|v| v.as_str())?;
@@ -237,11 +244,15 @@ impl PlanTracker {
         let is_plan_title =
             title == "updating plan" || title.contains("todo") || title.contains("plan");
         if is_plan_title && !tool_call_id.is_empty() {
-            self.plan_tool_call_ids.insert(tool_call_id.to_string());
+            self.plan_tool_call_ids
+                .insert((session_id.to_string(), tool_call_id.to_string()));
         }
-        // Keep matching follow-up updates by `toolCallId` because they often omit `title`.
+        // Keep matching follow-up updates by `(session_id, toolCallId)` because they often omit `title`.
         let tracked = is_plan_title
-            || (!tool_call_id.is_empty() && self.plan_tool_call_ids.contains(tool_call_id));
+            || (!tool_call_id.is_empty()
+                && self
+                    .plan_tool_call_ids
+                    .contains(&(session_id.to_string(), tool_call_id.to_string())));
         if !tracked {
             return None;
         }
@@ -330,7 +341,7 @@ impl PlanTracker {
             self.plan_title_by_session
                 .insert(session_id.to_string(), title);
         }
-        let entries = match self.extract_plan_entries_from_update(update) {
+        let entries = match self.extract_plan_entries_from_update(session_id, update) {
             Some(ExtractedPlan::Entries(entries)) => Some(entries),
             Some(ExtractedPlan::Cleared) => None,
             None => return Vec::new(),
@@ -749,20 +760,13 @@ impl PlanTracker {
 
             let call_id = format!("jcode-swarm:{member_sid}");
             let sig = format!("{sub_status}|{name}|{detail}|{}", model.unwrap_or(""));
-            let cache_key = (session_id.to_string(), "swarm_subagent");
-            let entry_key = format!("{call_id}:{sig}");
-            if self
-                .last_emitted_plan
-                .get(&cache_key)
-                .is_some_and(|prev| prev.split('\n').any(|line| line == entry_key))
-            {
+            let worker_key = (session_id.to_string(), call_id.clone());
+            let prev = self.swarm_subagents.get(&worker_key);
+            if prev.is_some_and(|p| p == &sig) {
                 continue;
             }
-            let is_new = !self
-                .active_plan_id
-                .contains_key(&(call_id.clone(), "swarm_seen"));
-            self.active_plan_id
-                .insert((call_id.clone(), "swarm_seen"), sig.clone());
+            let is_new = prev.is_none();
+            self.swarm_subagents.insert(worker_key, sig);
             let update_kind = if is_new {
                 "tool_call"
             } else {
@@ -798,44 +802,6 @@ impl PlanTracker {
                     }
                 }
             }));
-        }
-        if !emitted.is_empty() {
-            let sigs: Vec<String> = emitted
-                .iter()
-                .filter_map(|m| {
-                    let u = m.get("params")?.get("update")?;
-                    let id = u.get("toolCallId")?.as_str()?;
-                    let st = u
-                        .get("_meta")?
-                        .get("t3code.jcode/subagent")?
-                        .get("status")?
-                        .as_str()?;
-                    let title = u
-                        .get("_meta")?
-                        .get("t3code.jcode/subagent")?
-                        .get("title")?
-                        .as_str()
-                        .unwrap_or("");
-                    let prompt = u
-                        .get("_meta")?
-                        .get("t3code.jcode/subagent")?
-                        .get("prompt")?
-                        .as_str()
-                        .unwrap_or("");
-                    let model = u
-                        .get("_meta")?
-                        .get("t3code.jcode/subagent")?
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    Some(format!(
-                        "{id}:{st}|{}|{prompt}|{model}",
-                        title.trim_start_matches('@')
-                    ))
-                })
-                .collect();
-            self.last_emitted_plan
-                .insert((session_id.to_string(), "swarm_subagent"), sigs.join("\n"));
         }
         emitted
     }
@@ -958,5 +924,47 @@ pub fn annotate_subagent_tool_call(msg: &mut Value) {
                 "result": Value::Null
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swarm_subagent_updates_do_not_oscillate_with_multiple_workers_and_clear_on_close() {
+        let mut tracker = PlanTracker::new();
+        let tick1 = json!({
+            "members": [
+                { "session_id": "s-a", "friendly_name": "alpha", "status": "running", "detail": "task a" },
+                { "session_id": "s-b", "friendly_name": "beta", "status": "running", "detail": "task b" }
+            ]
+        });
+        let e1 = tracker.emit_swarm_subagent_updates("sess-1", tick1.as_object().unwrap());
+        assert_eq!(e1.len(), 2);
+
+        // Worker B completes while worker A is unchanged -> only B should emit.
+        let tick2 = json!({
+            "members": [
+                { "session_id": "s-a", "friendly_name": "alpha", "status": "running", "detail": "task a" },
+                { "session_id": "s-b", "friendly_name": "beta", "status": "completed", "detail": "task b" }
+            ]
+        });
+        let e2 = tracker.emit_swarm_subagent_updates("sess-1", tick2.as_object().unwrap());
+        assert_eq!(e2.len(), 1);
+        assert_eq!(
+            e2[0]
+                .pointer("/params/update/toolCallId")
+                .and_then(Value::as_str),
+            Some("jcode-swarm:s-b")
+        );
+
+        // Repeating tick2 must emit 0 updates (previously oscillated back to A forever).
+        let e3 = tracker.emit_swarm_subagent_updates("sess-1", tick2.as_object().unwrap());
+        assert!(e3.is_empty(), "unchanged workers must not oscillate");
+
+        // Closing the session must evict swarm_subagents cleanly.
+        tracker.clear_session("sess-1");
+        assert!(tracker.swarm_subagents.is_empty());
     }
 }

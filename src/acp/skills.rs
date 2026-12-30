@@ -549,16 +549,22 @@ pub fn build_normalized_available_commands(
     let existing = raw_commands.unwrap_or(&[]);
     let mut normalized: Vec<Value> = Vec::with_capacity(existing.len());
 
+    let discovery_cwd = if include_project_skills {
+        session_cwd
+    } else {
+        ""
+    };
+    let discovered_skills = discover_skills_in_roots(&get_skill_search_roots(discovery_cwd, paths));
+    let skill_path_by_lower: HashMap<String, &str> = discovered_skills
+        .iter()
+        .map(|s| (s.name.trim().to_ascii_lowercase(), s.path.as_str()))
+        .collect();
+
     // When T3 handles per-workspace skills via `snapshotForCwd` (experiments mode), keep
     // project-only skills out of the global `available_commands_update` list so they cannot
     // leak across projects, while still recording them in `known_commands` for prompt rewrites.
     let project_only_names: HashSet<String> = if !include_project_skills && !session_cwd.is_empty()
     {
-        let global_names: HashSet<String> =
-            discover_skills_in_roots(&get_skill_search_roots("", paths))
-                .into_iter()
-                .map(|s| s.name.trim().to_ascii_lowercase())
-                .collect();
         let mut proj_only = HashSet::new();
         for s in discover_skills_in_roots(&get_project_skill_roots(session_cwd)) {
             let trimmed = s.name.trim();
@@ -568,7 +574,7 @@ pub fn build_normalized_available_commands(
             known_commands.insert(trimmed.to_string());
             let lower = trimmed.to_ascii_lowercase();
             known_commands.insert(lower.clone());
-            if !global_names.contains(&lower) {
+            if !skill_path_by_lower.contains_key(&lower) {
                 proj_only.insert(lower);
             }
         }
@@ -616,9 +622,9 @@ pub fn build_normalized_available_commands(
             .map(str::trim)
             .unwrap_or("");
         let desc = if !is_builtin_slash_command(bare) {
-            match find_skill_file_path(bare, session_cwd, paths) {
+            match skill_path_by_lower.get(&bare.to_ascii_lowercase()).copied() {
                 Some(sp) if !base_desc.is_empty() => format!("{base_desc} ({sp})"),
-                Some(sp) => sp,
+                Some(sp) => sp.to_string(),
                 None => base_desc.to_string(),
             }
         } else {
@@ -659,12 +665,7 @@ pub fn build_normalized_available_commands(
         .collect();
 
     // Record all discovered skills not already advertised by the J-Code subprocess.
-    let discovery_cwd = if include_project_skills {
-        session_cwd
-    } else {
-        ""
-    };
-    for discovered in discover_skills_in_roots(&get_skill_search_roots(discovery_cwd, paths)) {
+    for discovered in discovered_skills {
         let dollar_name = format!("${}", discovered.name.trim());
         if dollar_name.len() > T3_ACP_MAX_ID_LENGTH
             || existing_names.contains(&dollar_name.to_ascii_lowercase())

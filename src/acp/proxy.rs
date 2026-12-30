@@ -814,21 +814,22 @@ impl ProxyState {
     }
 
     /// Synchronously updates Antigravity windows in `<jcode_dir>/t3-quota.json` when the `quota`
-    /// experiment is enabled, avoiding any race with T3's `publishLiveConfiguration` snapshot.
+    /// experiment is enabled and live in T3, avoiding any race with T3's `publishLiveConfiguration` snapshot.
     fn sync_antigravity_quota_cache_now(&self) {
-        if !self.experiments.quota {
+        if !self.experiments.quota || !self.live_has_cap("quota") {
             return;
         }
         let filter = self.build_quota_account_filter();
         crate::core::quota::sync_antigravity_quota_cache_in_place(&self.paths, &filter);
     }
 
-    /// Refreshes `<jcode_dir>/t3-quota.json` for T3's sidebar `/usage` when the `quota` experiment is on.
+    /// Refreshes `<jcode_dir>/t3-quota.json` for T3's sidebar `/usage` when the `quota` experiment is on
+    /// and live in T3.
     ///
     /// Debounced to at most once per [`QUOTA_REFRESH_MIN_INTERVAL_SECS`] unless `force` is set, and
     /// never spawns `agy` (Antigravity bars come only from explicit `--live` caches).
     fn schedule_quota_refresh(&mut self, force: bool) {
-        if !self.experiments.quota {
+        if !self.experiments.quota || !self.live_has_cap("quota") {
             return;
         }
         let now = std::time::Instant::now();
@@ -879,7 +880,16 @@ impl ProxyState {
         }
         match event.get("type").and_then(Value::as_str) {
             Some("reasoning_delta") => {
-                if let Some(text) = event.get("text").and_then(Value::as_str)
+                // J-Code >= 1.6.1 emits native `session/update` `agent_thought_chunk` alongside
+                // `_jcode/server_event` `reasoning_delta`; skip the extended duplicate to avoid
+                // doubling every thinking token in T3 Code.
+                // Ref: refs/jcode/v1.6.1/src/cli/acp/event_mapper.rs
+                let native_reasoning = self
+                    .compat
+                    .jcode_version
+                    .is_some_and(|v| v >= crate::core::compat::SemVer::new(1, 6, 1));
+                if !native_reasoning
+                    && let Some(text) = event.get("text").and_then(Value::as_str)
                     && !text.is_empty()
                 {
                     self.emit_json(&json!({
@@ -1485,11 +1495,17 @@ impl ProxyState {
         self.quota_elicit_id = None;
         let mut held = self.held_quota_prompt.take()?;
         let Some(choice) = parse_quota_recovery_action(msg) else {
+            self.active_prompt_sessions
+                .retain(|(k, _)| k != &held.prompt_id_key);
+            self.token_tracker.discard_prompt(&held.prompt_id_key);
             let out = self.transform_outbound(held.original_err);
             self.emit_json(&out);
             return Some(Vec::new());
         };
         if choice == "stop" {
+            self.active_prompt_sessions
+                .retain(|(k, _)| k != &held.prompt_id_key);
+            self.token_tracker.discard_prompt(&held.prompt_id_key);
             let out = self.transform_outbound(held.original_err);
             self.emit_json(&out);
             return Some(Vec::new());
@@ -1513,6 +1529,9 @@ impl ProxyState {
                     &held.entry.session_id,
                     &format!("> ⚠️ Account switch failed: {err_text}\n\n"),
                 );
+                self.active_prompt_sessions
+                    .retain(|(k, _)| k != &held.prompt_id_key);
+                self.token_tracker.discard_prompt(&held.prompt_id_key);
                 let out = self.transform_outbound(held.original_err);
                 self.emit_json(&out);
                 return Some(Vec::new());
@@ -1533,9 +1552,29 @@ impl ProxyState {
             if let Some(entry) = self.bundle.catalog.model_by_id.get(exposed_id).cloned()
                 && let Some(route) = entry.providers.first()
             {
-                let target = route.jcode_target.clone();
-                self.current_exposed_model_id = entry.id.clone();
-                self.last_requested_exposed_id = Some(entry.id.clone());
+                let eff = self.current_effort.clone();
+                let (resolved_model, resolved_prov, target, _) =
+                    self.resolve_model_and_provider(&entry.id, Some(&route.provider_id), &eff);
+                let final_target = if target.is_empty() {
+                    route.jcode_target.clone()
+                } else {
+                    target
+                };
+                self.current_exposed_model_id = if resolved_model.is_empty() {
+                    entry.id.clone()
+                } else {
+                    resolved_model
+                };
+                self.current_provider_prefix = if resolved_prov.is_empty() {
+                    route.provider_id.clone()
+                } else {
+                    resolved_prov
+                };
+                self.selected_provider_by_model.insert(
+                    self.current_exposed_model_id.clone(),
+                    self.current_provider_prefix.clone(),
+                );
+                self.last_requested_exposed_id = Some(self.current_exposed_model_id.clone());
                 self.next_elicitation_seq = self.next_elicitation_seq.wrapping_add(1);
                 to_child.push(json!({
                     "jsonrpc": "2.0",
@@ -1543,7 +1582,7 @@ impl ProxyState {
                     "method": "session/set_model",
                     "params": {
                         "sessionId": held.entry.session_id,
-                        "modelId": target,
+                        "modelId": final_target,
                     }
                 }));
                 let cfg_opts = self.build_fallback_config_options();
@@ -1562,10 +1601,13 @@ impl ProxyState {
                     &held.entry.session_id,
                     &format!(
                         "> 🔄 Switched model to **{}** (`{}`) · retrying turn\n\n",
-                        entry.name, route.provider_id
+                        entry.name, self.current_provider_prefix
                     ),
                 );
             } else {
+                self.active_prompt_sessions
+                    .retain(|(k, _)| k != &held.prompt_id_key);
+                self.token_tracker.discard_prompt(&held.prompt_id_key);
                 let out = self.transform_outbound(held.original_err);
                 self.emit_json(&out);
                 return Some(Vec::new());
@@ -1929,8 +1971,8 @@ impl ProxyState {
     /// switching accounts in the UI filters models instantly (0ms) in both directions without
     /// waiting for a backend round-trip. Otherwise falls back to [`Self::visible_exposed_entries`].
     fn catalog_exposed_entries(&self) -> Vec<UnifiedModelEntry> {
-        let client_account_scope_live = (self.experiments.quota || self.experiments.sub_providers)
-            && (self.live_has_cap("quota") || self.live_has_cap("subproviders"));
+        let client_account_scope_live = (self.experiments.quota && self.live_has_cap("quota"))
+            || (self.experiments.sub_providers && self.live_has_cap("subproviders"));
         if client_account_scope_live {
             self.bundle.catalog.exposed_list.clone()
         } else {
@@ -6292,6 +6334,18 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             if ProxyState::is_jcode_extended_noise_chunk(&parsed) {
                                 continue;
                             }
+                            // Drop J-Code >= 1.6.1 native `sessionUpdate: "plan"` when extended
+                            // profile is active so `PlanTracker` (`_jcode/server_event` `todos`)
+                            // stays the single titled/removable plan source (avoiding duplicate
+                            // `"jcode-plan"` + `"legacy"` cards in T3 Code).
+                            if state.compat.jcode_supports_extended_acp_profile()
+                                && parsed.get("method").and_then(Value::as_str)
+                                    == Some("session/update")
+                                && parsed.pointer("/params/update/sessionUpdate").and_then(Value::as_str)
+                                    == Some("plan")
+                            {
+                                continue;
+                            }
 
                             if parsed.get("method").and_then(Value::as_str) == Some("session/update")
                                 && let Some(params) = parsed.get("params")
@@ -6468,7 +6522,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             if state.live_subagents_enabled() {
                                 annotate_subagent_tool_call(&mut transformed);
                             }
-                            let plan_source = transformed.clone();
+                            let plan_msgs = state.plan_tracker.maybe_emit_plan_update(&transformed);
                             let (out_msg, extras) = state.token_tracker.apply_tool_inline_tokens(transformed);
                             state.emit_json(&out_msg);
                             if let Some(sync_msg) = state.pending_jcode_model_sync.take()
@@ -6490,7 +6544,7 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                             for extra in extras {
                                 state.emit_json(&extra);
                             }
-                            for plan_msg in state.plan_tracker.maybe_emit_plan_update(&plan_source) {
+                            for plan_msg in plan_msgs {
                                 state.emit_json(&plan_msg);
                             }
                         } else {
@@ -6518,8 +6572,8 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
                 state.handle_agy_tap_event(tap_msg);
             }
 
-            // Interrupt signal: terminate `jcode acp` before running guard cleanup below.
-            _ = tokio::signal::ctrl_c() => {
+            // Interrupt / terminate signal: kill `jcode acp` before running guard cleanup below.
+            _ = shutdown_signal() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 break;
@@ -6548,6 +6602,29 @@ pub async fn run_cli(raw_extra_args: &[String]) -> i32 {
         g.cleanup();
     }
     exit_code
+}
+
+/// Resolves on `SIGINT` (`Ctrl+C`) or Unix `SIGTERM` so the proxy always terminates its isolated
+/// `jcode` daemon and cleans up temporary sockets/state files on graceful supervisor shutdown.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Picks the best fallback entry when `prev_model` is unavailable on the active account.
