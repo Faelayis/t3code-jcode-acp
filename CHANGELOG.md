@@ -2,6 +2,38 @@
 
 All notable changes to `t3code-jcode-acp` are documented in this file.
 
+## [v0.7.0] - 2026-12-30
+
+### Compatibility
+
+- **T3 Code**: `>= 0.1.14` (tested `v0.1.18`)
+- **J-Code**: `>= 1.4.0` (tested `v1.12.0`)
+- **Antigravity (`agy`)**: `>= 1.5.22` *(optional, tested `1.6.6`)*
+
+### Features
+
+- [`d0a1c75`](https://github.com/Faelayis/t3code-jcode-acp/commit/d0a1c75ef63ba8bc346dbf98d2cc403cf6147aca) Add v0.1.18 and v1.12.0 upstream ref submodules (@Faelayis)
+
+### Fixes
+
+- [`8191b0b`](https://github.com/Faelayis/t3code-jcode-acp/commit/8191b0b91c5d896b33b38f22db300d431e3adefa) Fix ACP duplicate events, plan oscillation, and hot-path overhead (@Faelayis)
+- [`7cd91ff`](https://github.com/Faelayis/t3code-jcode-acp/commit/7cd91ff0cf7609f94608ca4e57ede82bf8b6366f) Fix experiment gating, ASAR bounds, and server.asar patching (@Faelayis)
+
+### Changed
+
+- [`cdabd23`](https://github.com/Faelayis/t3code-jcode-acp/commit/cdabd238aeca0d448f0644b354241e3db9a63c05) Update upstream refs and agy 1.6.4 compatibility (@Faelayis)
+
+### Documentation
+
+- [`c8f6cf5`](https://github.com/Faelayis/t3code-jcode-acp/commit/c8f6cf5dfae8c93de71dd84acc34d2b9484df595) Update README and docs for v0.1.18, v1.12.0, and agy-shim parity (@Faelayis)
+
+### Maintenance
+
+- [`3eae61b`](https://github.com/Faelayis/t3code-jcode-acp/commit/3eae61b64bd6a8a27c1f91d17fa5a901481e75db) Harden MCP bridge concurrency, SSE decoding, and agy-shim isolation (@Faelayis)
+- [`3aa6fac`](https://github.com/Faelayis/t3code-jcode-acp/commit/3aa6fac9fbc14761a1a1da27326a7ca222c41d80) Harden updater checksums and persist live quota caches (@Faelayis)
+- [`1f8f272`](https://github.com/Faelayis/t3code-jcode-acp/commit/1f8f2723706436009ecefd454f040cf289494a2a) Harden MCP session re-initialization (@Faelayis)
+
+**Full Changelog**: [`v0.6.0...v0.7.0`](https://github.com/Faelayis/t3code-jcode-acp/compare/v0.6.0...v0.7.0)
 ## [v0.6.0] - 2026-12-23
 
 ### Compatibility
