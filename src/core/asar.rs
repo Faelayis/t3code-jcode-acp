@@ -193,7 +193,28 @@ impl AsarArchive {
         })?;
 
         let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.payload_start + offset))?;
+        let file_len = file.metadata()?.len();
+        let abs_offset = self.payload_start.checked_add(offset).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ASAR entry '{rel_path}' offset overflows u64"),
+            )
+        })?;
+        let end = abs_offset.checked_add(size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ASAR entry '{rel_path}' end offset overflows u64"),
+            )
+        })?;
+        if end > file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "ASAR entry '{rel_path}' ({abs_offset}..{end}) exceeds archive size ({file_len})"
+                ),
+            ));
+        }
+        file.seek(SeekFrom::Start(abs_offset))?;
         let mut buf = vec![0u8; size_usize];
         file.read_exact(&mut buf)?;
         Ok(Some(buf))
@@ -256,7 +277,16 @@ impl AsarArchive {
             if let Some(replacement) = replacements.get(&plan.rel_path) {
                 writer.write_all(replacement)?;
             } else if plan.old_size > 0 {
-                src_file.seek(SeekFrom::Start(self.payload_start + plan.old_offset))?;
+                let src_offset =
+                    self.payload_start
+                        .checked_add(plan.old_offset)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("ASAR entry '{}' offset overflows u64", plan.rel_path),
+                            )
+                        })?;
+                src_file.seek(SeekFrom::Start(src_offset))?;
                 let mut remaining = plan.old_size;
                 while remaining > 0 {
                     let to_read = usize::try_from(remaining.min(copy_buf.len() as u64))
@@ -420,4 +450,55 @@ pub fn write_minimal_asar(files: &[(&str, &[u8], bool)], out_path: &Path) -> io:
     file.write_all(&payload)?;
     file.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn read_file_rejects_out_of_bounds_and_overflow_entries() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "t3j-asar-bounds-{}-{nanos}.asar",
+            std::process::id()
+        ));
+        let header = json!({
+            "files": {
+                "too_big.txt": { "size": 999_999_999_u64, "offset": "0" },
+                "overflow.txt": { "size": 16_u64, "offset": u64::MAX.to_string() }
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let aligned = (header_bytes.len() + 3) & !3;
+        let pad = aligned - header_bytes.len();
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&4u32.to_le_bytes()).unwrap();
+        f.write_all(&((8 + aligned) as u32).to_le_bytes()).unwrap();
+        f.write_all(&((4 + aligned) as u32).to_le_bytes()).unwrap();
+        f.write_all(&(header_bytes.len() as u32).to_le_bytes())
+            .unwrap();
+        f.write_all(&header_bytes).unwrap();
+        if pad > 0 {
+            f.write_all(&vec![0u8; pad]).unwrap();
+        }
+        f.write_all(b"tiny").unwrap();
+        drop(f);
+
+        let archive = AsarArchive::open(&path).expect("open crafted asar");
+        let err_big = archive
+            .read_file("too_big.txt")
+            .expect_err("out-of-bounds size must fail before allocation");
+        assert_eq!(err_big.kind(), io::ErrorKind::UnexpectedEof);
+        let err_ovf = archive
+            .read_file("overflow.txt")
+            .expect_err("u64::MAX offset must fail with InvalidData");
+        assert_eq!(err_ovf.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_file(&path);
+    }
 }

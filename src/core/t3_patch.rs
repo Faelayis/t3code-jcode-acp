@@ -45,11 +45,12 @@ impl QuotaPatchContext {
     /// Builds the patch context from resolved host paths and T3 `userdata/settings.json`.
     pub fn from_paths(paths: &AppPaths) -> Self {
         let cfg = read_acp_config(&paths.jcode_dir);
-        let global_enabled = cfg.experiments.enabled && cfg.experiments.quota;
+        let quota_global_enabled = cfg.experiments.enabled || cfg.experiments.quota;
+        let any_asar_experiment = cfg.experiments.to_effective().needs_asar_patch();
         Self {
             cache_path: crate::core::quota::quota_cache_path(&paths.jcode_dir),
-            instance_ids: read_quota_instance_ids(&paths.t3_dir, global_enabled),
-            global_enabled,
+            instance_ids: read_quota_instance_ids(&paths.t3_dir, quota_global_enabled),
+            global_enabled: any_asar_experiment,
         }
     }
 }
@@ -1249,6 +1250,24 @@ fn patch_snapshot_and_maintenance_hooks(
     }
 }
 
+/// Returns the largest UTF-8 character boundary `<= index` within `s` (MSRV 1.85-safe).
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Returns the smallest UTF-8 character boundary `>= index` within `s` (MSRV 1.85-safe).
+fn ceil_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 /// Patches `normalizeModels` (`256 -> 1024`) when a 256 cap is present (T3 `<= 0.1.17`;
 /// T3 `>= 0.1.18` removed `MAX_MODELS = 256` and the second `currentModelId` parameter natively).
 fn patch_normalize_models_limit(source: &str) -> Result<String, String> {
@@ -1256,7 +1275,7 @@ fn patch_normalize_models_limit(source: &str) -> Result<String, String> {
     let Some(norm_start) = out.find("function normalizeModels(") else {
         return Err("Could not find normalizeModels in server.asar".to_string());
     };
-    let norm_end = (norm_start + 500).min(out.len());
+    let norm_end = ceil_char_boundary(&out, norm_start.saturating_add(500));
     let norm_slice = &out[norm_start..norm_end];
     if norm_slice.contains("===256") && norm_slice.contains("[255]=") {
         let norm_patched = norm_slice
@@ -1283,7 +1302,7 @@ fn patch_session_config_limits(source: &str) -> Result<String, String> {
     let sel_start = out
         .find("function selectChoices(")
         .ok_or_else(|| "Could not find selectChoices in server.asar".to_string())?;
-    let sel_end = (sel_start + 500).min(out.len());
+    let sel_end = ceil_char_boundary(&out, sel_start.saturating_add(500));
     let sel_slice = &out[sel_start..sel_end];
     let sel_patched = if sel_slice.contains("===64)") {
         sel_slice.replacen("===64)", "===256)", 1)
@@ -1579,7 +1598,7 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
     else {
         return Err("Could not locate modelOptionsByInstance block in ChatView chunk".to_string());
     };
-    let opts_window_start = map_start.saturating_sub(500);
+    let opts_window_start = floor_char_boundary(source, map_start.saturating_sub(500));
     let opts_re = Regex::new(r"([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.modelOptionsForDispatch")
         .map_err(|e| e.to_string())?;
     let opts_var = opts_re
@@ -1589,7 +1608,7 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
         .ok_or_else(|| {
             "Could not locate modelOptionsForDispatch near modelOptionsByInstance".to_string()
         })?;
-    let all_opts_window_start = map_start.saturating_sub(4000);
+    let all_opts_window_start = floor_char_boundary(source, map_start.saturating_sub(4000));
     let all_opts_re =
         Regex::new(r"composerModelOptions:([A-Za-z0-9_$]+)").map_err(|e| e.to_string())?;
     let all_opts_var = all_opts_re
@@ -1597,7 +1616,7 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
         .last()
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| "null".to_string());
-    let select_fn_window_start = map_start.saturating_sub(14000);
+    let select_fn_window_start = floor_char_boundary(source, map_start.saturating_sub(14000));
     let select_fn_re =
         Regex::new(r"onProviderModelSelect:([A-Za-z0-9_$]+)").map_err(|e| e.to_string())?;
     let select_fn_var = select_fn_re
@@ -1678,7 +1697,7 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
     if let Some(usage_match) = usage_prop_re.find(&out) {
         let usage_start = usage_match.start();
         let usage_end = usage_match.end();
-        let before_win_start = usage_start.saturating_sub(3500);
+        let before_win_start = floor_char_boundary(&out, usage_start.saturating_sub(3500));
         let check_re = Regex::new(&format!(
             r"([A-Za-z0-9_$]+\[\d+\])!=={}",
             regex::escape(&providers_var)
@@ -1695,7 +1714,7 @@ pub fn patch_chat_view_account_scope(source: &str) -> Result<String, String> {
                     c[1].to_string(),
                 )
             });
-        let after_win_end = (usage_end + 2500).min(out.len());
+        let after_win_end = ceil_char_boundary(&out, usage_end.saturating_add(2500));
         let store_span = memo_slot.as_ref().and_then(|(_, _, slot)| {
             let needle = format!("{slot}={providers_var}");
             out[usage_end..after_win_end].find(&needle).map(|rel| {
@@ -1751,27 +1770,30 @@ fn find_disk_usage_limits_chunk(assets_dir: &Path) -> Option<(PathBuf, String)> 
     None
 }
 
-/// Locates T3's `UsageLimitsPooled` client chunk inside `server.asar` (`dist/client/assets/`).
+/// Locates T3's `UsageLimitsPooled` client chunk inside `server.asar`
+/// (`apps/server/dist/client/assets/` on Electron or `dist/client/assets/` fallback).
 fn find_usage_limits_chunk(archive: &AsarArchive) -> Option<(String, String)> {
-    let dir = "dist/client/assets";
-    let mut files: Vec<String> = archive
-        .list_dir(dir)
-        .into_iter()
-        .filter(|name| name.ends_with(".js"))
-        .collect();
-    files.sort_by_key(|name| (!name.starts_with("Usage"), name.clone()));
-    for name in files {
-        let rel = format!("{dir}/{name}");
-        let Ok(Some(bytes)) = archive.read_file(&rel) else {
-            continue;
-        };
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        if text.contains("No provider on the selected environments reports subscription limits.")
-            && text.contains("usageLimitSources")
-        {
-            return Some((rel, text));
+    for dir in ["apps/server/dist/client/assets", "dist/client/assets"] {
+        let mut files: Vec<String> = archive
+            .list_dir(dir)
+            .into_iter()
+            .filter(|name| name.ends_with(".js"))
+            .collect();
+        files.sort_by_key(|name| (!name.starts_with("Usage"), name.clone()));
+        for name in files {
+            let rel = format!("{dir}/{name}");
+            let Ok(Some(bytes)) = archive.read_file(&rel) else {
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if text
+                .contains("No provider on the selected environments reports subscription limits.")
+                && text.contains("usageLimitSources")
+            {
+                return Some((rel, text));
+            }
         }
     }
     None
@@ -1791,7 +1813,7 @@ pub fn patch_usage_limits_pooled(source: &str) -> Result<String, String> {
     let anchor = source
         .find("No provider on the selected environments reports subscription limits.")
         .ok_or_else(|| "Could not locate UsageLimitsPooled anchor in client chunk".to_string())?;
-    let win_start = anchor.saturating_sub(600);
+    let win_start = floor_char_boundary(source, anchor.saturating_sub(600));
     let pool_re = Regex::new(
         r"let ([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\),([A-Za-z0-9_$]+)\),",
     )
@@ -3031,6 +3053,78 @@ mod tests {
         assert!(patched.contains("let e=A(__t3jcodeScopeUsageAccounts(E(n)),r),"));
         let again = patch_usage_limits_pooled(&patched).expect("re-patch should be idempotent");
         assert_eq!(patched, again);
+    }
+
+    #[test]
+    fn utf8_char_boundary_helpers_and_usage_limits_chunk_discovery_work() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let sample = format!(
+            "{}function yt(e){{let e=A(E(n),r),g=k(n);return `No provider on the selected environments reports subscription limits. usageLimitSources`;}}",
+            "·—…ไทย".repeat(80)
+        );
+        // Must not panic when saturating_sub(600) lands inside a multi-byte UTF-8 character.
+        let patched = patch_usage_limits_pooled(&sample)
+            .expect("UsageLimitsPooled patch should handle multibyte UTF-8");
+        assert!(patched.contains("__t3jcodeScopeUsageAccounts"));
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let asar_path = std::env::temp_dir().join(format!(
+            "t3j-usage-chunk-{}-{nanos}.asar",
+            std::process::id()
+        ));
+        crate::core::asar::write_minimal_asar(
+            &[(
+                "apps/server/dist/client/assets/UsageAccessDialog-test.js",
+                sample.as_bytes(),
+                false,
+            )],
+            &asar_path,
+        )
+        .expect("write test asar");
+        let archive = AsarArchive::open(&asar_path).expect("open test asar");
+        let found = find_usage_limits_chunk(&archive);
+        assert!(
+            found.is_some(),
+            "find_usage_limits_chunk must locate apps/server/dist/client/assets/UsageAccessDialog-*.js"
+        );
+        let _ = fs::remove_file(&asar_path);
+    }
+
+    #[test]
+    fn quota_patch_context_activates_for_individual_experiments() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp =
+            std::env::temp_dir().join(format!("t3j-quota-ctx-{}-{nanos}", std::process::id()));
+        let jcode_dir = tmp.join(".jcode");
+        let t3_dir = tmp.join(".t3");
+        fs::create_dir_all(&jcode_dir).unwrap();
+        fs::create_dir_all(t3_dir.join("userdata")).unwrap();
+        fs::write(
+            jcode_dir.join("acp-config.json"),
+            r#"{"experiments":{"enabled":false,"quota":true,"subagents":false,"limits":false,"subProviders":false,"mcp":false,"providerUpdates":false,"autoPatch":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            t3_dir.join("userdata").join("settings.json"),
+            r#"{"providerInstances":{"jcode":{"config":{"commandPath":"t3code-jcode-acp","commandArgs":[]}}}}"#,
+        )
+        .unwrap();
+
+        let mut paths = AppPaths::from_env();
+        paths.home_dir = tmp.clone();
+        paths.jcode_dir = jcode_dir;
+        paths.t3_dir = t3_dir;
+        let ctx = QuotaPatchContext::from_paths(&paths);
+        assert!(ctx.global_enabled);
+        assert_eq!(ctx.instance_ids, vec!["jcode".to_string()]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -774,7 +774,7 @@ pub async fn run_experiments(args: &[String]) -> i32 {
         }
         "disable" => {
             let spec = if rest.is_empty() {
-                "all".to_string()
+                "no-all".to_string()
             } else {
                 rest.iter()
                     .map(|t| format!("no-{}", t.trim().trim_start_matches("no-")))

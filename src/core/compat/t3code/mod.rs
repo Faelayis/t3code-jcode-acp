@@ -87,9 +87,9 @@ pub fn patch_strategy_for_tier(tier: T3VersionTier) -> T3PatchStrategy {
 
 /// Detects the installed T3 Code version from:
 /// 1. `T3CODE_JCODE_T3_VERSION` env override
-/// 2. `<t3_dir>/runtime/service-state.json` (`activeVersion`, standalone SEA installs)
-/// 3. `<resources_dir>/server.asar` (`apps/server/package.json` / `package.json`)
-/// 4. `<resources_dir>/package.json`
+/// 2. `<resources_dir>/server.asar` (`apps/server/package.json` / `package.json`)
+/// 3. `<resources_dir>/package.json`
+/// 4. `<t3_dir>/runtime/service-state.json` (`activeVersion`, standalone SEA installs)
 pub fn detect_installed_t3_version(
     resources_dir: Option<&Path>,
     t3_dir: &Path,
@@ -98,20 +98,6 @@ pub fn detect_installed_t3_version(
         && let Some(ver) = SemVer::parse(&raw)
     {
         return Some((ver, raw));
-    }
-
-    let state_path = t3_dir.join("runtime").join("service-state.json");
-    if let Ok(raw) = fs::read_to_string(&state_path)
-        && let Ok(root) = serde_json::from_str::<Value>(&raw)
-        && let Some(active) = root
-            .get("activeVersion")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && let Some(ver) = SemVer::parse(active)
-        && !ver.is_placeholder()
-    {
-        return Some((ver, active.to_string()));
     }
 
     if let Some(res_dir) = resources_dir {
@@ -127,6 +113,20 @@ pub fn detect_installed_t3_version(
         {
             return Some(found);
         }
+    }
+
+    let state_path = t3_dir.join("runtime").join("service-state.json");
+    if let Ok(raw) = fs::read_to_string(&state_path)
+        && let Ok(root) = serde_json::from_str::<Value>(&raw)
+        && let Some(active) = root
+            .get("activeVersion")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(ver) = SemVer::parse(active)
+        && !ver.is_placeholder()
+    {
+        return Some((ver, active.to_string()));
     }
 
     None
