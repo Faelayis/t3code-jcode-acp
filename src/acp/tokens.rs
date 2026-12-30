@@ -691,13 +691,13 @@ impl TokenTracker {
         let (in_tok, out_tok, cached_tok) = result
             .get("usage")
             .and_then(|v| v.as_object())
-            .map(&extract_usage_nums)
+            .map(extract_usage_nums)
             .filter(|(i, o, _)| *i > 0.0 || *o > 0.0)
             .or_else(|| {
                 sideband_usage
                     .as_ref()
                     .and_then(|v| v.as_object())
-                    .map(&extract_usage_nums)
+                    .map(extract_usage_nums)
                     .filter(|(i, o, _)| *i > 0.0 || *o > 0.0)
             })
             .unwrap_or((0.0, 0.0, 0.0));

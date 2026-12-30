@@ -354,6 +354,10 @@ struct PrimaryState {
     session_id: Option<String>,
     /// Negotiated `MCP-Protocol-Version` (initialized from J-Code's request or `2025-06-18`).
     protocol_version: Option<String>,
+    /// Monotonic counter bumped on session reset/re-initialize so stale HTTP responses cannot
+    /// overwrite `session_id` or `protocol_version` from a newer session.
+    /// Ref: refs/t3code/v0.1.18/apps/server/src/mcp/AcpMcpStdioBridge.ts
+    session_generation: u64,
     /// Serialized `(endpoint, headers)` key from `endpoint_session_key` matching the initialized session.
     init_negotiated_key: Option<String>,
     /// Cached `result.capabilities` returned by T3 Code during `initialize` for merging capabilities.
@@ -365,6 +369,26 @@ struct PrimaryState {
 }
 
 impl PrimaryState {
+    /// Bumps `session_generation` and clears session-scoped credentials so in-flight responses from
+    /// an earlier session cannot clobber a newly initialized session.
+    fn bump_session_generation(&mut self) -> u64 {
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.session_id = None;
+        self.init_negotiated_key = None;
+        self.upstream_capabilities = None;
+        self.session_generation
+    }
+
+    /// Records `session_id` only if `request_generation` still matches the active session.
+    fn record_session_id_if_current(&mut self, request_generation: u64, sid: String) -> bool {
+        if request_generation == self.session_generation {
+            self.session_id = Some(sid);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Aborts any active primary `GET` SSE notification task and clears `sse_task`.
     fn stop_sse(&mut self) {
         if let Some((_, handle)) = self.sse_task.take() {
@@ -536,9 +560,12 @@ impl BridgeRuntime {
         body_str: &str,
         timeout_ms: u64,
     ) -> Result<reqwest::Response, String> {
-        let mut hdrs = {
+        let (mut hdrs, request_generation) = {
             let guard = self.primary.lock().await;
-            guard.build_headers(state, "application/json, text/event-stream", true)
+            (
+                guard.build_headers(state, "application/json, text/event-stream", true),
+                guard.session_generation,
+            )
         };
         if let Ok(parsed) = serde_json::from_str::<Value>(body_str) {
             apply_mcp_2026_envelope_headers(&parsed, &mut hdrs);
@@ -552,7 +579,8 @@ impl BridgeRuntime {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        // Capture or refresh the T3 Code Streamable HTTP session ID when provided by the server.
+        // Capture or refresh the T3 Code Streamable HTTP session ID only if this request still
+        // belongs to the active session generation.
         if let Some(sid) = res
             .headers()
             .get("mcp-session-id")
@@ -561,7 +589,7 @@ impl BridgeRuntime {
             .filter(|s| !s.is_empty())
         {
             let mut guard = self.primary.lock().await;
-            guard.session_id = Some(sid.to_string());
+            guard.record_session_id_if_current(request_generation, sid.to_string());
         }
         Ok(res)
     }
@@ -644,9 +672,9 @@ impl BridgeRuntime {
         let req_info = {
             let mut guard = self.primary.lock().await;
             guard.stop_sse();
-            let sid = guard.session_id.take();
-            guard.init_negotiated_key = None;
-            guard.upstream_capabilities = None;
+            let sid = guard.session_id.clone();
+            let pv = guard.protocol_version.clone();
+            guard.bump_session_generation();
             let st = guard.last_state.clone();
             if let (Some(session_id), Some(state)) = (sid, st)
                 && !state.endpoint.is_empty()
@@ -654,7 +682,7 @@ impl BridgeRuntime {
                 // Include T3 auth/custom headers alongside MCP session headers so T3 Code accepts DELETE.
                 let mut hdrs = build_t3_headers_map(&state);
                 hdrs.insert("mcp-session-id".to_string(), session_id);
-                if let Some(ref pv) = guard.protocol_version {
+                if let Some(ref pv) = pv {
                     hdrs.insert("mcp-protocol-version".to_string(), pv.clone());
                 }
                 Some((state.endpoint, hdrs))
@@ -701,16 +729,16 @@ impl BridgeRuntime {
         if needs_terminate {
             self.terminate_primary_session().await;
         }
-        let pv_hint = {
+        let (pv_hint, init_generation) = {
             let mut guard = self.primary.lock().await;
             guard.stop_sse();
-            guard.session_id = None;
-            guard.upstream_capabilities = None;
+            let generation = guard.bump_session_generation();
             guard.last_state = Some(state.clone());
-            guard
+            let pv = guard
                 .protocol_version
                 .clone()
-                .unwrap_or_else(|| MCP_PROTOCOL_VERSION_DEFAULT.to_string())
+                .unwrap_or_else(|| MCP_PROTOCOL_VERSION_DEFAULT.to_string());
+            (pv, generation)
         };
 
         let init_body = json!({
@@ -752,11 +780,13 @@ impl BridgeRuntime {
 
         {
             let mut guard = self.primary.lock().await;
-            if let Some(pv) = new_pv {
-                guard.protocol_version = Some(pv);
-            }
-            if let Some(caps) = new_caps {
-                guard.upstream_capabilities = Some(caps);
+            if guard.session_generation == init_generation {
+                if let Some(pv) = new_pv {
+                    guard.protocol_version = Some(pv);
+                }
+                if let Some(caps) = new_caps {
+                    guard.upstream_capabilities = Some(caps);
+                }
             }
             guard.init_negotiated_key = Some(key);
         }
@@ -1117,8 +1147,8 @@ impl BridgeRuntime {
                 let mut guard = self.primary.lock().await;
                 guard.protocol_version = Some(requested_version.clone());
                 // Clear cached primary session on re-initialize so stale `mcp-session-id` is never reused.
-                // Ref: refs/t3code/main/apps/server/src/mcp/AcpMcpStdioBridge.ts
-                guard.init_negotiated_key = None;
+                // Ref: refs/t3code/v0.1.18/apps/server/src/mcp/AcpMcpStdioBridge.ts
+                guard.bump_session_generation();
             }
             if let Some(state) = read_bridge_state_from_path(state_path)
                 && !state.endpoint.is_empty()
@@ -2607,5 +2637,22 @@ mod tests {
         );
         let name = uri_headers.get("mcp-name").expect("mcp-name");
         assert!(name.starts_with("=?base64?") && name.ends_with("?="));
+    }
+
+    #[test]
+    fn stale_session_generation_does_not_overwrite_active_session_id() {
+        let mut state = PrimaryState::default();
+        let gen1 = state.bump_session_generation();
+        assert!(state.record_session_id_if_current(gen1, "sess-1".to_string()));
+        assert_eq!(state.session_id.as_deref(), Some("sess-1"));
+
+        let gen2 = state.bump_session_generation();
+        assert_eq!(state.session_id, None);
+        // Late response from gen1 must be ignored.
+        assert!(!state.record_session_id_if_current(gen1, "sess-stale".to_string()));
+        assert_eq!(state.session_id, None);
+        // Current gen2 response is accepted.
+        assert!(state.record_session_id_if_current(gen2, "sess-2".to_string()));
+        assert_eq!(state.session_id.as_deref(), Some("sess-2"));
     }
 }

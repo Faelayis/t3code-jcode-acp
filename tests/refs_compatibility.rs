@@ -37,13 +37,14 @@ use t3code_jcode_acp::core::t3_patch::{
 };
 
 // Note: `pingdotgg/t3code` bumps `apps/server/package.json` after tagging (release builds stamp
-// the tag version in CI), so source checkouts of `v0.1.14`..`v0.1.17` carry `0.1.13`..`0.1.16`.
+// the tag version in CI), so source checkouts of `v0.1.14`..`v0.1.18` carry `0.1.13`..`0.1.17`.
 const T3CODE_REF_ROOTS: &[(&str, SemVer)] = &[
     ("refs/t3code/v0.1.14", SemVer::new(0, 1, 13)),
     ("refs/t3code/v0.1.15", SemVer::new(0, 1, 14)),
     ("refs/t3code/v0.1.16", SemVer::new(0, 1, 15)),
     ("refs/t3code/v0.1.17", SemVer::new(0, 1, 16)),
-    ("refs/t3code/main", SemVer::new(0, 1, 17)),
+    ("refs/t3code/v0.1.18", SemVer::new(0, 1, 17)),
+    ("refs/t3code/main", SemVer::new(0, 1, 18)),
 ];
 
 const JCODE_REF_ROOTS: &[(&str, SemVer)] = &[
@@ -51,7 +52,8 @@ const JCODE_REF_ROOTS: &[(&str, SemVer)] = &[
     ("refs/jcode/v1.5.0", SemVer::new(1, 5, 0)),
     ("refs/jcode/v1.6.1", SemVer::new(1, 6, 1)),
     ("refs/jcode/v1.11.8", SemVer::new(1, 11, 8)),
-    ("refs/jcode/master", SemVer::new(1, 11, 8)),
+    ("refs/jcode/v1.12.0", SemVer::new(1, 12, 0)),
+    ("refs/jcode/master", SemVer::new(1, 12, 0)),
 ];
 
 fn read_ref_optional(rel_path: &str) -> Option<String> {
@@ -159,9 +161,15 @@ fn t3code_mcp_bridge_headers_and_env_contract() {
             assert!(bridge_ts.contains("T3_ACP_MCP_AUTHORIZATION"));
             assert!(bridge_ts.contains("2025-06-18"));
             assert!(bridge_ts.contains("DELETE"));
-            if *root == "refs/t3code/v0.1.17" || *root == "refs/t3code/main" {
+            if matches!(
+                *root,
+                "refs/t3code/v0.1.17" | "refs/t3code/v0.1.18" | "refs/t3code/main"
+            ) {
                 assert!(bridge_ts.contains("mcp-method"));
                 assert!(bridge_ts.contains("io.modelcontextprotocol/protocolVersion"));
+            }
+            if matches!(*root, "refs/t3code/v0.1.18" | "refs/t3code/main") {
+                assert!(bridge_ts.contains("sessionGeneration"));
             }
         }
         if let Some(ctx_ts) = read_ref_optional(&format!(
@@ -173,7 +181,10 @@ fn t3code_mcp_bridge_headers_and_env_contract() {
             }
             if matches!(
                 *root,
-                "refs/t3code/v0.1.16" | "refs/t3code/v0.1.17" | "refs/t3code/main"
+                "refs/t3code/v0.1.16"
+                    | "refs/t3code/v0.1.17"
+                    | "refs/t3code/v0.1.18"
+                    | "refs/t3code/main"
             ) {
                 assert!(ctx_ts.contains("threadGroups"));
             }
@@ -290,7 +301,7 @@ fn t3code_probe_catalog_and_command_contract() {
         if let Some(probe_ts) = read_ref_optional(&format!(
             "{root}/packages/provider-acp-registry/src/server/probe.ts"
         )) {
-            if *root == "refs/t3code/main" {
+            if matches!(*root, "refs/t3code/v0.1.18" | "refs/t3code/main") {
                 // T3 Code >= 0.1.18 (#60243) removed the 256-model cap in probe.ts.
                 assert!(!probe_ts.contains("MAX_MODELS"));
             } else {
@@ -440,11 +451,12 @@ fn t3code_antigravity_profile_layout_and_usage_contract() {
         )) {
             assert!(auth_sup_ts.contains("GEMINI_API_KEY"));
         }
-        if matches!(*root, "refs/t3code/v0.1.17" | "refs/t3code/main")
-            && let Some(ag_sup_ts) = read_ref_optional(&format!(
-                "{root}/apps/server/src/provider/acp/AntigravityAcpSupport.ts"
-            ))
-        {
+        if matches!(
+            *root,
+            "refs/t3code/v0.1.17" | "refs/t3code/v0.1.18" | "refs/t3code/main"
+        ) && let Some(ag_sup_ts) = read_ref_optional(&format!(
+            "{root}/apps/server/src/provider/acp/AntigravityAcpSupport.ts"
+        )) {
             assert!(ag_sup_ts.contains("eagerMcpServers"));
         }
     }
@@ -557,7 +569,10 @@ fn jcode_acp_protocol_and_mcp_validation_contract() {
             assert!(session_rt.contains("session/fork"));
             if matches!(
                 *root,
-                "refs/t3code/v0.1.16" | "refs/t3code/v0.1.17" | "refs/t3code/main"
+                "refs/t3code/v0.1.16"
+                    | "refs/t3code/v0.1.17"
+                    | "refs/t3code/v0.1.18"
+                    | "refs/t3code/main"
             ) {
                 assert!(session_rt.contains("readonly newSession:"));
             }
@@ -576,17 +591,21 @@ fn jcode_acp_protocol_and_mcp_validation_contract() {
         }
         if matches!(
             *root,
-            "refs/t3code/v0.1.16" | "refs/t3code/v0.1.17" | "refs/t3code/main"
+            "refs/t3code/v0.1.16"
+                | "refs/t3code/v0.1.17"
+                | "refs/t3code/v0.1.18"
+                | "refs/t3code/main"
         ) && let Some(adapter_ts) = read_ref_optional(&format!(
             "{root}/packages/provider-acp/src/server/adapter.ts"
         )) {
             assert!(adapter_ts.contains("startFreshSession"));
         }
-        if matches!(*root, "refs/t3code/v0.1.17" | "refs/t3code/main")
-            && let Some(reg_adapter_ts) = read_ref_optional(&format!(
-                "{root}/packages/provider-acp-registry/src/server/adapter.ts"
-            ))
-        {
+        if matches!(
+            *root,
+            "refs/t3code/v0.1.17" | "refs/t3code/v0.1.18" | "refs/t3code/main"
+        ) && let Some(reg_adapter_ts) = read_ref_optional(&format!(
+            "{root}/packages/provider-acp-registry/src/server/adapter.ts"
+        )) {
             assert!(reg_adapter_ts.contains("export const makeAcpRegistryAdapter ="));
         }
     }
